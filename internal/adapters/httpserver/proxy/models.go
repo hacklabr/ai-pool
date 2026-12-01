@@ -19,8 +19,11 @@ import (
 //
 // Formatos:
 //   - default: OpenAI {"object":"list","data":[{id,object,created,owned_by}]}
-//   - ?format=opencode: mapa no schema OpenCode (provider.models.{id}), mesmo
+//   - ?format=opencode: mapa no schema OpenCode V1 (provider.models.{id}), mesmo
 //     formato retornado no aceite de convite (modelcatalog.OpenCodeModelsMap).
+//   - ?format=opencode-v2: mapa no schema OpenCode V2 (providers.models.{id} —
+//     capabilities + variants array; ADR-0018), para clientes V2 cujo config
+//     usa o layout "providers"/"settings" (modelcatalog.OpenCodeModelsMapV2).
 //
 // Dedup por nome: se dois providers ativos oferecem o mesmo model, o PRIMEIRO
 // (menor provider id) vence — espelha GetActiveProviderForModel (ORDER BY p.id).
@@ -105,9 +108,12 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	if r.URL.Query().Get("format") == "opencode" {
+	switch r.URL.Query().Get("format") {
+	case "opencode":
 		_ = json.NewEncoder(w).Encode(modelcatalog.OpenCodeModelsMap(deduped))
-		return
+	case "opencode-v2":
+		_ = json.NewEncoder(w).Encode(modelcatalog.OpenCodeModelsMapV2(deduped))
+	default:
+		_ = json.NewEncoder(w).Encode(modelcatalog.OpenAIList(entries))
 	}
-	_ = json.NewEncoder(w).Encode(modelcatalog.OpenAIList(entries))
 }

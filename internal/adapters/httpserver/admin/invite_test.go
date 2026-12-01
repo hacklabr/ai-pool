@@ -1,6 +1,8 @@
 package admin
 
 import (
+	"bytes"
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -72,5 +74,58 @@ func TestRenderInviteScript(t *testing.T) {
 	}
 	if !strings.Contains(scriptStr, "llm-pool") {
 		t.Error("script should configure llm-pool provider")
+	}
+}
+
+// TestRenderInviteScript_OpencodeV2: o instalador detecta o major do OpenCode
+// e contempla os dois layouts (ADR-0018) — V2 nativo (providers/settings/
+// package + models_v2, removendo a entrada V1 legada) e V1 (fallback).
+func TestRenderInviteScript_OpencodeV2(t *testing.T) {
+	data := inviteScriptData{
+		Token:     "inv-AbCdEf12-abc123",
+		AcceptURL: "https://pool.example.com/api/web/invite/inv-AbCdEf12-abc123/accept",
+		PoolURL:   "https://pool.example.com/api",
+	}
+	script, err := renderInviteScript(data)
+	if err != nil {
+		t.Fatalf("renderInviteScript: %v", err)
+	}
+	s := string(script)
+
+	for _, want := range []string{
+		"opencode --version",
+		"OC_MAJOR",
+		"models_v2",
+		"MODELS_V2",
+		"@opencode/ai/providers/openai-compatible",
+		".providers[$provider_name]",
+		"del(.provider[$provider_name])",
+		`configure_provider "${HOME}/.config/opencode/opencode.json" "$OPENCODE_LAYOUT"`,
+		`configure_provider "${HOME}/.config/mimocode/mimocode.json" 'v1'`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("script missing %q", want)
+		}
+	}
+}
+
+// TestRenderInviteScript_BashSyntax: o script renderizado passa em `bash -n`
+// (syntax check). Pulado se bash não estiver disponível.
+func TestRenderInviteScript_BashSyntax(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash não disponível; pulando syntax check")
+	}
+	script, err := renderInviteScript(inviteScriptData{
+		Token:     "inv-AbCdEf12-abc123",
+		AcceptURL: "https://pool.example.com/api/web/invite/inv-AbCdEf12-abc123/accept",
+		PoolURL:   "https://pool.example.com/api",
+	})
+	if err != nil {
+		t.Fatalf("renderInviteScript: %v", err)
+	}
+	cmd := exec.Command("bash", "-n")
+	cmd.Stdin = bytes.NewReader(script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("bash -n failed: %v\n%s\n--- script ---\n%s", err, out, script)
 	}
 }

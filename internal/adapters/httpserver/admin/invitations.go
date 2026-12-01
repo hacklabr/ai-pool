@@ -266,8 +266,12 @@ type acceptInvitationRequest struct {
 }
 
 // acceptInvitationResponse resposta de sucesso do aceite de convite.
+// Models é o catálogo no schema OpenCode V1 (legado); ModelsV2 é o mesmo
+// catálogo no schema V2 (ADR-0018) — o instalador escolhe o par layout/modelos
+// conforme o major do OpenCode detectado no cliente.
 type acceptInvitationResponse struct {
 	User     userPublic     `json:"user"`
 	APIToken string         `json:"api_token"`
 	Models   map[string]any `json:"models"`
+	ModelsV2 map[string]any `json:"models_v2"`
 }
