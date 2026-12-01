@@ -1,6 +1,6 @@
 module github.com/hacklabr/ai-pool
 
-go 1.26.6
+go 1.26.11
 
 require (
 	github.com/alexedwards/argon2id v1.0.0
