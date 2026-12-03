@@ -49,6 +49,17 @@ cliente, sem misturar formatos no mesmo bloco:
   correspondente e só grava após validar que o payload é um mapa de modelos
   não-vazio — rejeita a lista OpenAI `{"object":"list"}` de servidores sem
   suporte ao format pedido (fail-safe: nunca produzir config inválido).
+- **Migração V1→V2 pelo próprio update-models.sh:** config em layout V1 com
+  OpenCode V2 instalado (major ≥ 2 via `opencode --version`) tem o provider
+  migrado para o layout nativo V2 — TODAS as `options` viram `settings`
+  (preserva apiKey/baseURL e customizações como `headerTimeout`), `npm` →
+  `package` nativo V2, modelos já no schema V2, entrada V1 removida (bloco
+  `provider` removido se esvaziar) e `$schema` garantido. Se o pool não
+  suportar `opencode-v2`, o script faz **fallback para o fluxo V1 sem
+  migrar** (atualizar os modelos é o objetivo principal); OpenCode V1 ou
+  versão indetectável → layout V1 mantido. Ou seja: após o deploy, usuários
+  com config antiga que rodarem o comando de atualização ficam
+  automaticamente no layout V2 válido — sem edição manual.
 
 **Consequências:**
 - Positivas: clientes V2 (layout nativo ou migrado) voltam a instalar/atualizar

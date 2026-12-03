@@ -211,6 +211,13 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   token. Fail-safe: só grava se o payload for um mapa de modelos não-vazio
   (rejeita a lista OpenAI de servidores sem suporte ao format pedido) —
   nunca produz um `opencode.json` inválido.
+- **Migração V1→V2 (ADR-0018):** config V1 com OpenCode V2 instalado
+  (major ≥ 2 via `opencode --version`) tem o provider migrado para o layout
+  nativo V2 na mesma execução: todas as `options` viram `settings`
+  (preservando customizações como `headerTimeout`), `npm` → `package`
+  nativo V2, modelos no schema V2 e entrada V1 removida. Pool sem suporte a
+  `opencode-v2` → fallback para o fluxo V1 sem migrar; OpenCode V1 ou
+  versão indetectável → layout V1 mantido.
 
 ## 3. Requisitos não-funcionais
 

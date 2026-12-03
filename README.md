@@ -129,6 +129,11 @@ do provider `llm-pool` via `jq` (requer `jq` instalado), buscando os modelos
 no schema correspondente à sua versão do OpenCode. Se o pool responder algo
 inesperado, o script aborta **sem alterar** o config.
 
+**Migração automática V1→V2:** se seu config ainda está no layout antigo e
+você já tem o OpenCode V2 instalado, o mesmo comando também **migra o
+provider para o layout V2** (suas `options` viram `settings`, preservando
+token, URL e customizações como `headerTimeout`) — sem editar nada na mão.
+
 ---
 
 ## Planos e cotas por chave

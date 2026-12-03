@@ -34,11 +34,17 @@ func TestRenderUpdateModelsScript(t *testing.T) {
 		".bak-",
 		`FORMAT='opencode'`,
 		`FORMAT='opencode-v2'`,
-		"/models?format=$FORMAT",
+		"/models?format=$1",
 		`provider["llm-pool"].models = $models`,
 		`providers["llm-pool"].models = $models`,
 		"command -v jq",
 		`.object != "list"`,
+		"MIGRATE_V2",
+		"opencode --version",
+		"@opencode/ai/providers/openai-compatible",
+		`.provider["llm-pool"].options // {}`,
+		`del(.provider["llm-pool"])`,
+		`.["$schema"] //=`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("script missing %q", want)
