@@ -237,6 +237,76 @@ func TestListModels_OpenCodeFormat(t *testing.T) {
 	}
 }
 
+// TestListModels_OpenCodeV2Format: ?format=opencode-v2 devolve o mapa no
+// schema OpenCode V2 (ADR-0018): capabilities no lugar de modalities, e
+// nenhum campo V1 — o V2 descarta o provider inteiro se houver mistura.
+func TestListModels_OpenCodeV2Format(t *testing.T) {
+	srv := newModelsTestServer(t)
+	rec := doModelsRequest(t, srv, "/v1/models?format=opencode-v2", "Bearer sk-aipp-valid")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+
+	var body map[string]map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if len(body) != 2 {
+		t.Fatalf("len(models) = %d, want 2", len(body))
+	}
+
+	vision, ok := body["vision-model"]
+	if !ok {
+		t.Fatal("vision-model missing from opencode-v2 map")
+	}
+	if vision["name"] != "Vision Model" {
+		t.Errorf("vision-model name = %v, want DisplayName 'Vision Model'", vision["name"])
+	}
+	if _, hasV1 := vision["modalities"]; hasV1 {
+		t.Error("campo V1 'modalities' não pode aparecer no schema V2")
+	}
+	caps, ok := vision["capabilities"].(map[string]any)
+	if !ok {
+		t.Fatalf("vision-model missing capabilities block: %+v", vision)
+	}
+	if caps["tools"] != true {
+		t.Errorf("capabilities.tools = %v, want true", caps["tools"])
+	}
+	input, ok := caps["input"].([]any)
+	if !ok || len(input) != 2 {
+		t.Errorf("capabilities.input = %v, want [text image]", caps["input"])
+	}
+	limit, ok := vision["limit"].(map[string]any)
+	if !ok {
+		t.Fatal("vision-model missing limit block")
+	}
+	if limit["context"] != float64(128000) || limit["output"] != float64(8192) {
+		t.Errorf("limit = %v, want {context:128000 output:8192}", limit)
+	}
+
+	// Modelo sem enriquecimento: limit completo com defaults (issue #29) e
+	// sem capabilities (fallbacks do V2 valem para texto puro).
+	shared, ok := body["shared-model"]
+	if !ok {
+		t.Fatal("shared-model missing from opencode-v2 map")
+	}
+	sharedLimit, ok := shared["limit"].(map[string]any)
+	if !ok {
+		t.Fatal("shared-model missing limit block (must always be present, issue #29)")
+	}
+	if sharedLimit["context"] != float64(modelcatalog.DefaultContextWindow) {
+		t.Errorf("shared-model limit.context = %v, want default %d",
+			sharedLimit["context"], modelcatalog.DefaultContextWindow)
+	}
+	if sharedLimit["output"] != float64(modelcatalog.DefaultOutputLimit) {
+		t.Errorf("shared-model limit.output = %v, want default %d",
+			sharedLimit["output"], modelcatalog.DefaultOutputLimit)
+	}
+	if _, hasCaps := shared["capabilities"]; hasCaps {
+		t.Error("shared-model (texto puro) should not have capabilities block")
+	}
+}
+
 // TestListModels_NoCatalog: sem catálogo configurado (dev sem DB) → 503.
 func TestListModels_NoCatalog(t *testing.T) {
 	srv, _ := newTestServer(t, "http://unused")

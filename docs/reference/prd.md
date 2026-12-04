@@ -186,20 +186,38 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
 - Formato OpenAI: `{"object":"list","data":[{"id","object":"model","created",
   "owned_by":<provider slug>}]}`, com dedup por nome (primeiro provedor ativo
   vence — mesma precedência do hot path).
-- Variante `?format=opencode`: mapa no schema OpenCode
+- Variante `?format=opencode`: mapa no schema OpenCode V1
   (`provider.models.{id} = {name, modalities?, limit?}`), mesmo formato do
   aceite de convite (lógica compartilhada em
   `internal/adapters/httpserver/modelcatalog`).
+- Variante `?format=opencode-v2` (ADR-0018): mapa no schema OpenCode V2
+  (`providers.models.{id} = {name, capabilities?, limit, variants?}` —
+  `capabilities` com tools/input/output/reasoning e `variants` como array de
+  `{id, settings}`). O aceite de convite retorna os dois mapas (`models` e
+  `models_v2`).
 
 ### RF-13 — Script de atualização do cliente OpenCode
 - Rota pública `GET /setup/update-models.sh` (admin mux, junto a `/invite`)
   serve script bash (`curl | bash`) com `set -euo pipefail`, exigindo `jq`.
-- O script lê `$OPENCODE_CONFIG` ou `~/.config/opencode/opencode.json`,
-  extrai `apiKey`/`baseURL` do provider `llm-pool` (ausentes → mensagem
-  amigável instruindo rodar o instalador), faz backup
-  (`opencode.json.bak-<timestamp>`), chama `GET {baseURL}/models?format=opencode`
-  e reescreve **apenas** `provider["llm-pool"].models` via jq, preservando
-  todo o restante da configuração. Nunca ecoa o token.
+- O script lê `$OPENCODE_CONFIG` ou `~/.config/opencode/opencode.json` e
+  detecta o layout do provider `llm-pool` pelo próprio arquivo (ADR-0018):
+  **V2** (`providers`/`settings`) ou **V1** (`provider`/`options`). Extrai
+  `apiKey`/`baseURL` do caminho correspondente (ausentes → mensagem amigável
+  instruindo rodar o instalador), faz backup
+  (`opencode.json.bak-<timestamp>`), chama
+  `GET {baseURL}/models?format=opencode-v2` (layout V2) ou
+  `?format=opencode` (layout V1) e reescreve **apenas** a chave `models` do
+  provider via jq, preservando todo o restante da configuração. Nunca ecoa o
+  token. Fail-safe: só grava se o payload for um mapa de modelos não-vazio
+  (rejeita a lista OpenAI de servidores sem suporte ao format pedido) —
+  nunca produz um `opencode.json` inválido.
+- **Migração V1→V2 (ADR-0018):** config V1 com OpenCode V2 instalado
+  (major ≥ 2 via `opencode --version`) tem o provider migrado para o layout
+  nativo V2 na mesma execução: todas as `options` viram `settings`
+  (preservando customizações como `headerTimeout`), `npm` → `package`
+  nativo V2, modelos no schema V2 e entrada V1 removida. Pool sem suporte a
+  `opencode-v2` → fallback para o fluxo V1 sem migrar; OpenCode V1 ou
+  versão indetectável → layout V1 mantido.
 
 ## 3. Requisitos não-funcionais
 

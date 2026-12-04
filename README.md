@@ -114,16 +114,25 @@ provedores de três formas complementares:
   com o catálogo populado).
 
 Clientes consultam o catálogo agregado em **`GET /v1/models`** (formato
-OpenAI; `?format=opencode` devolve o schema do OpenCode). E para atualizar a
+OpenAI; `?format=opencode` devolve o schema do OpenCode V1 e
+`?format=opencode-v2` o schema do OpenCode V2 — ADR-0018). E para atualizar a
 lista de modelos no cliente OpenCode sem editar arquivo nem digitar token:
 
 ```bash
 curl -fsSL https://seu-pool.exemplo/setup/update-models.sh | bash
 ```
 
-O script lê o token do próprio `opencode.json` do usuário, faz backup do
-arquivo e reescreve apenas `provider["llm-pool"].models` via `jq` (requer
-`jq` instalado).
+O script detecta automaticamente o layout do seu config (V1 `provider`/
+`options` ou V2 `providers`/`settings`), lê o token do próprio
+`opencode.json`, faz backup do arquivo e reescreve apenas a chave `models`
+do provider `llm-pool` via `jq` (requer `jq` instalado), buscando os modelos
+no schema correspondente à sua versão do OpenCode. Se o pool responder algo
+inesperado, o script aborta **sem alterar** o config.
+
+**Migração automática V1→V2:** se seu config ainda está no layout antigo e
+você já tem o OpenCode V2 instalado, o mesmo comando também **migra o
+provider para o layout V2** (suas `options` viram `settings`, preservando
+token, URL e customizações como `headerTimeout`) — sem editar nada na mão.
 
 ---
 

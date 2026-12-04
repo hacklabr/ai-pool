@@ -121,6 +121,120 @@ func TestOpenCodeModelsMap_Empty(t *testing.T) {
 	}
 }
 
+// TestOpenCodeModelsMapV2: schema OpenCode V2 (ADR-0018) — NENHUM campo V1
+// (modalities/reasoning solto/variants-objeto) pode vazar, pois o V2 descarta
+// o provider inteiro como malformado. Multimodal ganha capabilities com
+// tools+input/output; limit segue sempre completo com os mesmos defaults.
+func TestOpenCodeModelsMapV2(t *testing.T) {
+	models := []domain.Model{
+		{Name: "plain", IsActive: true},
+		{Name: "rich", DisplayName: strPtr("Rich Model"), ContextWindow: intPtr(128000),
+			OutputLimit: intPtr(4096), Modalities: []string{"text", "image"}, IsActive: true},
+		{Name: "off", IsActive: false},
+	}
+
+	out := OpenCodeModelsMapV2(models)
+	if len(out) != 2 {
+		t.Fatalf("len = %d, want 2 (inactive excluded)", len(out))
+	}
+
+	plain := out["plain"].(map[string]any)
+	if _, ok := plain["capabilities"]; ok {
+		t.Error("plain (texto puro, sem efforts) não deve ter capabilities")
+	}
+	if _, ok := plain["modalities"]; ok {
+		t.Error("campo V1 'modalities' não pode aparecer no schema V2")
+	}
+	limitP := plain["limit"].(map[string]any)
+	if limitP["context"] != DefaultContextWindow || limitP["output"] != DefaultOutputLimit {
+		t.Errorf("plain limit = %v, want defaults", limitP)
+	}
+
+	rich := out["rich"].(map[string]any)
+	if rich["name"] != "Rich Model" {
+		t.Errorf("rich name = %v, want DisplayName", rich["name"])
+	}
+	caps, ok := rich["capabilities"].(map[string]any)
+	if !ok {
+		t.Fatalf("rich (multimodal) missing capabilities: %+v", rich)
+	}
+	if caps["tools"] != true {
+		t.Errorf("rich capabilities.tools = %v, want true", caps["tools"])
+	}
+	input, ok := caps["input"].([]string)
+	if !ok || len(input) != 2 || input[0] != "text" || input[1] != "image" {
+		t.Errorf("rich capabilities.input = %v, want [text image]", caps["input"])
+	}
+	output, ok := caps["output"].([]string)
+	if !ok || len(output) != 1 || output[0] != "text" {
+		t.Errorf("rich capabilities.output = %v, want [text]", caps["output"])
+	}
+	if _, ok := rich["modalities"]; ok {
+		t.Error("campo V1 'modalities' não pode aparecer no schema V2")
+	}
+}
+
+// TestOpenCodeModelsMapV2_Variants: ReasoningEfforts viram
+// capabilities.reasoning.supported + variants ARRAY de {id, settings}
+// (no V1 era objeto com options). Ordem dos efforts preservada.
+func TestOpenCodeModelsMapV2_Variants(t *testing.T) {
+	models := []domain.Model{
+		{Name: "kimi-k3", ReasoningEfforts: []string{"low", "high", "max"}, IsActive: true},
+		{Name: "glm-4.5", IsActive: true},
+	}
+
+	out := OpenCodeModelsMapV2(models)
+
+	k3 := out["kimi-k3"].(map[string]any)
+	if _, ok := k3["reasoning"]; ok {
+		t.Error("campo V1 'reasoning' solto não pode aparecer no schema V2")
+	}
+	caps, ok := k3["capabilities"].(map[string]any)
+	if !ok {
+		t.Fatalf("kimi-k3 missing capabilities: %+v", k3)
+	}
+	reasoning, ok := caps["reasoning"].(map[string]any)
+	if !ok || reasoning["supported"] != true {
+		t.Errorf("kimi-k3 capabilities.reasoning = %v, want {supported:true}", caps["reasoning"])
+	}
+	variants, ok := k3["variants"].([]map[string]any)
+	if !ok {
+		t.Fatalf("kimi-k3 variants deve ser ARRAY (schema V2): %+v", k3["variants"])
+	}
+	if len(variants) != 3 {
+		t.Fatalf("variants = %d, want 3 (low/high/max)", len(variants))
+	}
+	for i, effort := range []string{"low", "high", "max"} {
+		v := variants[i]
+		if v["id"] != effort {
+			t.Errorf("variants[%d].id = %v, want %q", i, v["id"], effort)
+		}
+		settings, ok := v["settings"].(map[string]any)
+		if !ok || settings["reasoningEffort"] != effort {
+			t.Errorf("variants[%d].settings = %v, want {reasoningEffort:%q}", i, v["settings"], effort)
+		}
+		if _, ok := v["options"]; ok {
+			t.Error("campo V1 'options' não pode aparecer na variant V2 (usar settings)")
+		}
+	}
+
+	glm := out["glm-4.5"].(map[string]any)
+	if _, ok := glm["variants"]; ok {
+		t.Error("glm-4.5 (sem efforts) não deve ter 'variants'")
+	}
+	if _, ok := glm["capabilities"]; ok {
+		t.Error("glm-4.5 (sem efforts, texto puro) não deve ter 'capabilities'")
+	}
+}
+
+// TestOpenCodeModelsMapV2_Empty: entrada vazia → mapa vazio (nunca nil).
+func TestOpenCodeModelsMapV2_Empty(t *testing.T) {
+	out := OpenCodeModelsMapV2(nil)
+	if out == nil || len(out) != 0 {
+		t.Errorf("out = %v, want empty non-nil map", out)
+	}
+}
+
 // TestOpenAIList: formato OpenAI — data é sempre array (nunca null).
 func TestOpenAIList(t *testing.T) {
 	entries := []Entry{{Name: "m1", ProviderSlug: "deepseek", CreatedUnix: 1700000000}}
