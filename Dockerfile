@@ -4,8 +4,12 @@
 #
 # Estratégia (DevOps spec §3.5.1):
 #   Stage 1 (builder): golang:<ver>-alpine.
-#   Stage 2 (runtime): gcr.io/distroless/base-debian12:debug-nonroot
-#     - CA roots presentes (base-debian12, não static) — HTTPS para provedores.
+#   Stage 2 (runtime): gcr.io/distroless/static-debian13:debug-nonroot
+#     - CA roots presentes (static também embute ca-certificates) — HTTPS para
+#       provedores.
+#     - SEM libssl/openssl: o binário Go (CGO_ENABLED=0) usa crypto/tls próprio;
+#       a variante "base" arrastava CVEs HIGH de openssl no Trivy sem nenhum
+#       consumo real da biblioteca pelo binário.
 #     - UID/GID 65532 pré-configurado (nonroot) — runAsNonRoot sem UID manual.
 #     - Variante debug: busybox sh + coreutils embutidos para diagnóstico em
 #       produção (ADR-0016); sem package manager — sem apt/apk.
@@ -84,7 +88,7 @@ RUN test -f /out/aipp && ls -lh /out/aipp
 # kubectl/kubelet procuram /bin/bash e /bin/sh LITERAIS ao abrir shell —
 # sem os symlinks abaixo, `kubectl exec -it <pod> -- sh` falha com
 # "stat /bin/sh: no such file or directory".
-FROM gcr.io/distroless/base-debian12:debug-nonroot AS runtime
+FROM gcr.io/distroless/static-debian13:debug-nonroot AS runtime
 
 # Stage auxiliar MINIMALISTA: só para criar /bin com symlinks (o stage final
 # roda como nonroot e não pode escrever em /). Copiamos o DIRETÓRIO inteiro:
