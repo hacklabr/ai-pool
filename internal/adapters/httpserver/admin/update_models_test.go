@@ -10,8 +10,9 @@ import (
 )
 
 // TestRenderUpdateModelsScript: o script interpola apenas POOL_URL e contém
-// os passos essenciais (jq, backup, endpoint ?format=opencode, reescrita
-// cirúrgica da chave models).
+// os passos essenciais (detecção de layout V1/V2, jq, backup, endpoint
+// ?format=opencode[-v2], fail-safe de payload e reescrita cirúrgica da chave
+// models) — ADR-0018.
 func TestRenderUpdateModelsScript(t *testing.T) {
 	script, err := renderUpdateModelsScript(updateModelsScriptData{
 		PoolURL: "https://pool.example.com",
@@ -28,10 +29,22 @@ func TestRenderUpdateModelsScript(t *testing.T) {
 		".config/opencode/opencode.json",
 		`provider["llm-pool"].options.apiKey`,
 		`provider["llm-pool"].options.baseURL`,
+		`providers["llm-pool"].settings.apiKey`,
+		`providers["llm-pool"].settings.baseURL`,
 		".bak-",
-		"/models?format=opencode",
+		`FORMAT='opencode'`,
+		`FORMAT='opencode-v2'`,
+		"/models?format=$1",
 		`provider["llm-pool"].models = $models`,
+		`providers["llm-pool"].models = $models`,
 		"command -v jq",
+		`.object != "list"`,
+		"MIGRATE_V2",
+		"opencode --version",
+		"@opencode/ai/providers/openai-compatible",
+		`.provider["llm-pool"].options // {}`,
+		`del(.provider["llm-pool"])`,
+		`.["$schema"] //=`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("script missing %q", want)

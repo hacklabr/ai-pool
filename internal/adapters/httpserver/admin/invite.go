@@ -124,10 +124,11 @@ func (a *App) handleInviteAccept(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Carrega modelos ativos para retorno.
-	models, err := a.activeModels(r.Context(), result.OrgID)
+	// Carrega modelos ativos para retorno (schemas V1 e V2 — ADR-0018).
+	models, modelsV2, err := a.activeModels(r.Context(), result.OrgID)
 	if err != nil {
 		models = map[string]any{}
+		modelsV2 = map[string]any{}
 	}
 
 	// Auditoria.
@@ -156,6 +157,7 @@ func (a *App) handleInviteAccept(w http.ResponseWriter, r *http.Request) {
 		},
 		APIToken: result.APITokenRaw,
 		Models:   models,
+		ModelsV2: modelsV2,
 	})
 }
 
@@ -193,15 +195,15 @@ func writeRateLimited(w http.ResponseWriter, message string, retrySec int) {
 	writeAPIError(w, http.StatusTooManyRequests, "rate_limited", message)
 }
 
-// activeModels retorna os modelos ativos da organização no formato do OpenCode.
-// A conversão (modalities + bloco "limit") vive no pacote modelcatalog,
-// compartilhado com o endpoint agregado GET /v1/models?format=opencode (RF-12).
-func (a *App) activeModels(ctx context.Context, orgID domain.OrganizationID) (map[string]any, error) {
+// activeModels retorna os modelos ativos da organização nos formatos OpenCode
+// V1 (legado) e V2 (nativo, ADR-0018). A conversão vive no pacote modelcatalog,
+// compartilhado com o endpoint agregado GET /v1/models?format=... (RF-12).
+func (a *App) activeModels(ctx context.Context, orgID domain.OrganizationID) (map[string]any, map[string]any, error) {
 	all, err := a.modelRepo.ListAll(ctx, orgID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return modelcatalog.OpenCodeModelsMap(all), nil
+	return modelcatalog.OpenCodeModelsMap(all), modelcatalog.OpenCodeModelsMapV2(all), nil
 }
 
 // inviteScriptData é o contexto para renderização do script bash.
@@ -293,18 +295,71 @@ fi
 
 echo "Usuário '$USERNAME' criado com sucesso."
 
+# Catálogo nos dois schemas: V1 (legado) e V2 (nativo — ADR-0018). Servidores
+# antigos não enviam models_v2; nesse caso caímos no layout V1, que o
+# OpenCode V2 normaliza automaticamente na leitura do config.
+MODELS_V1=$(echo "$RESPONSE" | jq '.models // {}')
+MODELS_V2=$(echo "$RESPONSE" | jq '.models_v2 // empty')
+
+# Detecta o major do OpenCode instalado (ex.: "opencode v2.4.2" -> 2).
+# Vazio (binário ausente ou versão irreconhecível) -> layout V1 por segurança.
+OC_MAJOR=''
+if command -v opencode >/dev/null 2>&1; then
+  OC_MAJOR=$(opencode --version 2>/dev/null | sed -nE 's/^[^0-9]*([0-9]+)\..*/\1/p' | head -n 1)
+fi
+
 # -----------------------------------------------------------------------------
 # Função: configura o provider 'llm-pool' em um arquivo de config JSON.
+# Uso: configure_provider <arquivo> <v1|v2>
 # Cria o arquivo se não existir; sobrescreve o provider se já existir.
+#   v1: provider/options/npm (legado; OpenCode V2 normaliza na leitura)
+#   v2: providers/settings/package (nativo V2 — ADR-0018); remove a entrada
+#       V1 legada do mesmo provider para não ficar duplicada.
 # -----------------------------------------------------------------------------
 configure_provider() {
   local config_file="$1"
+  local layout="$2"
   local config_dir
   config_dir=$(dirname "$config_file")
   mkdir -p "$config_dir"
 
   local models
-  models=$(echo "$RESPONSE" | jq '.models // {}')
+  if [ "$layout" = 'v2' ]; then
+    models="$MODELS_V2"
+  else
+    models="$MODELS_V1"
+  fi
+
+  if [ "$layout" = 'v2' ]; then
+    if [ -f "$config_file" ]; then
+      echo "Atualizando $config_file (schema OpenCode V2)"
+      jq --arg provider_name "llm-pool" \
+         --arg base_url "$POOL_URL" \
+         --arg api_key "$API_TOKEN" \
+         --argjson models "$models" \
+         'del(.provider[$provider_name]) |
+          .providers[$provider_name] = {
+            "package": "@opencode/ai/providers/openai-compatible",
+            "name": $provider_name,
+            "settings": { "baseURL": $base_url, "apiKey": $api_key },
+            "models": $models
+          }' "$config_file" > "$config_file.tmp" && mv "$config_file.tmp" "$config_file"
+    else
+      echo "Criando $config_file (schema OpenCode V2)"
+      jq -n --arg provider_name "llm-pool" \
+            --arg base_url "$POOL_URL" \
+            --arg api_key "$API_TOKEN" \
+            --argjson models "$models" \
+            '{"$schema": "https://opencode.ai/config.json",
+              providers: {($provider_name): {
+                "package": "@opencode/ai/providers/openai-compatible",
+                "name": $provider_name,
+                "settings": { "baseURL": $base_url, "apiKey": $api_key },
+                "models": $models
+              }}}' > "$config_file"
+    fi
+    return
+  fi
 
   if [ -f "$config_file" ]; then
     echo "Atualizando $config_file"
@@ -334,12 +389,16 @@ configure_provider() {
 }
 
 if [ "$DO_OPENCODE" = 'true' ]; then
-  configure_provider "${HOME}/.config/opencode/opencode.json"
-  echo "OpenCode configurado com o provider 'llm-pool'."
+  OPENCODE_LAYOUT='v1'
+  if [ -n "$OC_MAJOR" ] && [ "$OC_MAJOR" -ge 2 ] && [ -n "$MODELS_V2" ]; then
+    OPENCODE_LAYOUT='v2'
+  fi
+  configure_provider "${HOME}/.config/opencode/opencode.json" "$OPENCODE_LAYOUT"
+  echo "OpenCode configurado com o provider 'llm-pool' (layout $OPENCODE_LAYOUT)."
 fi
 
 if [ "$DO_MIMOCODE" = 'true' ]; then
-  configure_provider "${HOME}/.config/mimocode/mimocode.json"
+  configure_provider "${HOME}/.config/mimocode/mimocode.json" 'v1'
   echo "MiMo-Code configurado com o provider 'llm-pool'."
 fi
 

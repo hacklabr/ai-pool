@@ -23,8 +23,12 @@ uma chave de provedor.
    (nome "opencode"), retornando o catálogo de modelos ativos.
 4. Se aceito, o script grava o provider `llm-pool` em
    `~/.config/opencode/opencode.json` e/ou `~/.config/mimocode/mimocode.json`
-   (`baseURL: <pool>/api`, `apiKey: sk-aipp-...`, modelos com `modalities` e
-   `limit` context/output).
+   (`baseURL: <pool>/api`, `apiKey: sk-aipp-...`). No OpenCode V2 (major
+   detectado via `opencode --version`), grava o layout nativo
+   `providers`/`settings`/`package` com modelos no schema V2
+   (`capabilities`, `variants` array — ADR-0018) e remove a entrada V1
+   legada; no V1/MiMo-Code, grava `provider`/`options` com modelos
+   `modalities` e `limit` context/output.
 5. O token é exibido **uma única vez** (prefixo mascarado) — o usuário o guarda.
 6. Abre o OpenCode e usa. Pronto.
 

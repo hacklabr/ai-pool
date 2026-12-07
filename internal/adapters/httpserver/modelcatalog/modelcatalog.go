@@ -11,8 +11,9 @@ import (
 	"github.com/hacklabr/ai-pool/internal/domain"
 )
 
-// OpenCodeModelsMap converte modelos para o schema esperado pelo OpenCode
-// (provider.{id}.models.{model}):
+// OpenCodeModelsMap converte modelos para o schema V1 (legado) esperado pelo
+// OpenCode (provider.{id}.models.{model}) — para o OpenCode V2 use
+// OpenCodeModelsMapV2 (ADR-0018):
 //
 //	{ "<model-name>": { "name": <display>, "modalities"?: {...}, "limit": {...},
 //	                    "reasoning"?: true, "variants"?: {...} } }
@@ -49,34 +50,43 @@ const DefaultContextWindow = 131072
 // ficar abaixo só limita o máximo por resposta).
 const DefaultOutputLimit = 32768
 
+// displayName resolve o nome de exibição (DisplayName com fallback para Name).
+func displayName(m domain.Model) string {
+	if m.DisplayName != nil && *m.DisplayName != "" {
+		return *m.DisplayName
+	}
+	return m.Name
+}
+
+// limitMap monta o bloco "limit" COMPLETO e sempre presente (issue #29): o
+// OpenCode exige limit.output — config sem ele é rejeitada no startup.
+// Valores desconhecidos caem nos defaults conservadores de schema.
+func limitMap(m domain.Model) map[string]any {
+	context := DefaultContextWindow
+	if m.ContextWindow != nil && *m.ContextWindow > 0 {
+		context = *m.ContextWindow
+	}
+	output := DefaultOutputLimit
+	if m.OutputLimit != nil && *m.OutputLimit > 0 {
+		output = *m.OutputLimit
+	}
+	return map[string]any{"context": context, "output": output}
+}
+
 func OpenCodeModelsMap(models []domain.Model) map[string]any {
 	out := make(map[string]any, len(models))
 	for _, m := range models {
 		if !m.IsActive {
 			continue
 		}
-		display := m.Name
-		if m.DisplayName != nil && *m.DisplayName != "" {
-			display = *m.DisplayName
-		}
-		model := map[string]any{"name": display}
+		model := map[string]any{"name": displayName(m)}
 		if m.IsMultimodal() {
 			model["modalities"] = map[string]any{
 				"input":  []string{"text", "image"},
 				"output": []string{"text"},
 			}
 		}
-		// Bloco "limit" COMPLETO e sempre presente (issue #29): o OpenCode
-		// exige limit.output — config sem ele é rejeitada no startup.
-		context := DefaultContextWindow
-		if m.ContextWindow != nil && *m.ContextWindow > 0 {
-			context = *m.ContextWindow
-		}
-		output := DefaultOutputLimit
-		if m.OutputLimit != nil && *m.OutputLimit > 0 {
-			output = *m.OutputLimit
-		}
-		model["limit"] = map[string]any{"context": context, "output": output}
+		model["limit"] = limitMap(m)
 
 		// Variações de effort (ADR-0017): uma variant por nível suportado.
 		// O OpenCode alterna entre elas no picker (keybind variant_cycle)
@@ -91,6 +101,58 @@ func OpenCodeModelsMap(models []domain.Model) map[string]any {
 			}
 			model["variants"] = variants
 		}
+		out[m.Name] = model
+	}
+	return out
+}
+
+// OpenCodeModelsMapV2 converte modelos para o schema do OpenCode V2
+// (providers.{id}.models.{model}) — ADR-0018:
+//
+//	{ "<model-name>": { "name": <display>, "capabilities"?: {...},
+//	                    "limit": {...}, "variants"?: [...] } }
+//
+// Diferenças em relação ao V1 (OpenCodeModelsMap):
+//   - "modalities" vira "capabilities": {"tools": true, "input": [...], "output": [...]}
+//   - "reasoning": true vira "capabilities.reasoning": {"supported": true}
+//   - "variants" vira ARRAY [{"id": effort, "settings": {"reasoningEffort": effort}}]
+//     (no V1 era um objeto indexado pelo effort, com "options" em vez de "settings").
+//
+// Motivo: o OpenCode V2 DESCARTA o provider inteiro como malformado quando
+// encontra campos V1 misturados num bloco "providers" (log: "configuration
+// normalization diagnostic ... skipped malformed recognized value"), fazendo
+// o provider sumir do seletor de modelos. Nenhum campo V1 é emitido aqui.
+//
+// As regras de limit (sempre completo, defaults da issue #29), DisplayName,
+// filtro de inativos e dedup (última ocorrência vence) são as mesmas do V1.
+func OpenCodeModelsMapV2(models []domain.Model) map[string]any {
+	out := make(map[string]any, len(models))
+	for _, m := range models {
+		if !m.IsActive {
+			continue
+		}
+		model := map[string]any{"name": displayName(m)}
+		capabilities := map[string]any{}
+		if m.IsMultimodal() {
+			capabilities["tools"] = true
+			capabilities["input"] = []string{"text", "image"}
+			capabilities["output"] = []string{"text"}
+		}
+		if len(m.ReasoningEfforts) > 0 {
+			capabilities["reasoning"] = map[string]any{"supported": true}
+			variants := make([]map[string]any, 0, len(m.ReasoningEfforts))
+			for _, e := range m.ReasoningEfforts {
+				variants = append(variants, map[string]any{
+					"id":       e,
+					"settings": map[string]any{"reasoningEffort": e},
+				})
+			}
+			model["variants"] = variants
+		}
+		if len(capabilities) > 0 {
+			model["capabilities"] = capabilities
+		}
+		model["limit"] = limitMap(m)
 		out[m.Name] = model
 	}
 	return out
