@@ -531,19 +531,24 @@ func TestTemplateRenderer_RenderKeyQuotaPartial(t *testing.T) {
 	}
 }
 
-// TestTemplateRenderer_RenderKeys_QuotaHook valida que a página de chaves
-// tem um contêiner por chave apontando para a rota de cota, depois do bloco
-// de uso estimado (que continua intacto).
+// TestTemplateRenderer_RenderKeys_QuotaHook valida que a página de chaves tem
+// um contêiner por chave apontando para a rota de cota — com o bloco de carga
+// "lendo cota…" dentro —, depois do bloco de uso estimado (que continua
+// intacto), e a nova grade do cartão: cabeçalho, status + retorno em destaque,
+// meta, cota e rodapé (motivo + ações).
 func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 	r, err := NewTemplateRenderer(webassets.TemplatesFS())
 	if err != nil {
 		t.Fatalf("NewTemplateRenderer failed: %v", err)
 	}
 	sess := &sessionContext{UserID: 1, OrgID: 1, Username: "admin", Role: "admin", CSRFToken: "csrf"}
+	until := time.Now().Add(time.Hour) // futuro: "↻ volta em 60 min"
 	data := pageData{Title: "Chaves", ActiveNav: "keys", User: sess, CSRFToken: "csrf", Content: keysContent{
 		Keys: []keyListItem{
 			{ID: 5, ProviderID: 3, Label: "principal", Status: "enabled", PlanName: ptrS("Lite"), PlanRenewalDate: ptrS("2026-12-20")},
-			{ID: 6, ProviderID: 3, Label: "secundária", Status: "auto_disabled"},
+			{ID: 6, ProviderID: 3, Label: "secundária", Status: "auto_disabled", DisabledUntil: &until,
+				DisabledReason: ptrS("quota_exceeded"), ErrorCount: 3},
+			{ID: 8, ProviderID: 3, Label: "terciária", Status: "auto_disabled"},
 		},
 		Providers: map[int64]string{3: "zai"},
 		KeyUsage:  map[int64]postgres.KeyUsageRow{},
@@ -559,7 +564,11 @@ func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 	for _, want := range []string{
 		`id="key-quota-5" hx-get="/web/admin/keys/5/quota" hx-trigger="load" hx-swap="innerHTML"`,
 		`id="key-quota-6" hx-get="/web/admin/keys/6/quota" hx-trigger="load" hx-swap="innerHTML"`,
-		`cota no provedor: <span class="u-text-muted">carregando…</span>`,
+		// Bloco de carga: mesmo rótulo do fragmento, spinner + texto.
+		`class="c-key-row__quota" id="key-quota-5"`,
+		`c-quota c-quota--loading`,
+		`c-quota__spinner" aria-hidden="true"`,
+		"lendo cota…",
 		"uso do plano:", // bloco estimado preservado
 	} {
 		if !strings.Contains(out, want) {
@@ -572,6 +581,48 @@ func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 	if planBlock < 0 || quotaHook < planBlock {
 		t.Errorf("contêiner de cota (%d) deveria vir depois do bloco de uso estimado (%d)", quotaHook, planBlock)
 	}
+
+	// Chave 6 (auto-desativada com data): retorno em destaque, no alto à
+	// direita (dentro do bloco de status, antes da meta), com horário absoluto.
+	row6 := out[strings.Index(out, `id="key-row-6"`):]
+	row6 = row6[:strings.Index(row6, `id="key-row-8"`)]
+	for _, want := range []string{
+		`c-key-row__status`,
+		`c-status-badge c-status-badge--warning">Auto-desativada</span>`,
+		`<span class="c-key-row__return-in">↻ volta `,
+		`<time class="c-key-row__return-at" datetime="` + until.UTC().Format("2006-01-02T15:04:05Z") + `">`,
+		`>` + until.Local().Format("02/01/2006 15:04") + `</time>`,
+		`motivo: quota_exceeded · 3 erros`,
+		`c-key-row__foot`,
+		`c-key-row__actions`,
+	} {
+		if !strings.Contains(row6, want) {
+			t.Errorf("cartão 6 sem %q; cartão=%s", want, row6)
+		}
+	}
+	if i := strings.Index(row6, "c-key-row__return-in"); i < 0 || i > strings.Index(row6, "c-key-row__meta-group") {
+		t.Errorf("linha de retorno deveria vir antes da meta (alto do cartão): %s", row6)
+	}
+	if i, j := strings.Index(row6, `id="key-quota-6"`), strings.Index(row6, "motivo:"); i < 0 || j < i {
+		t.Errorf("motivo deveria vir depois do bloco de cota (rodapé): %s", row6)
+	}
+	// Data vencida: o texto não diz "volta vencido".
+	data.Content.(keysContent).Keys[1].DisabledUntil = ptrT(time.Now().Add(-time.Hour))
+	buf.Reset()
+	if err := r.pages["pages/keys.html"].ExecuteTemplate(&buf, "layouts/base.html", data); err != nil {
+		t.Fatalf("render keys failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "↻ reativação pendente") {
+		t.Errorf("data vencida deveria mostrar 'reativação pendente': %s", buf.String())
+	}
+
+	// Chave 8 (auto-desativada sem data): mantém o aviso; sem linha de retorno.
+	row8 := out[strings.Index(out, `id="key-row-8"`):]
+	if !strings.Contains(row8, "⚠ sem data de reativação agendada") || strings.Contains(row8, "c-key-row__return") {
+		t.Errorf("cartão 8 deveria manter só o aviso sem data: %s", row8)
+	}
 }
+
+func ptrT(v time.Time) *time.Time { return &v }
 
 func ptrS(s string) *string { return &s }

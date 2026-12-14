@@ -295,20 +295,39 @@
 }
 
 /* === c-key-row (tela de chaves — a mais complexa) ======================== */
+/* Grade de duas colunas: cabeçalho (rótulo + provedor) e, à direita, o status
+ * com a data de retorno em destaque; abaixo, em largura total, o grupo de meta
+ * (uso 7d, user agent, plano), o bloco de cota (c-quota) e o rodapé (motivo +
+ * ações). Em telas estreitas tudo empilha (fim do bloco). */
 .c-key-row {
   display: grid;
-  grid-template-columns: 1fr auto auto;
-  gap: var(--spacing-3);
-  align-items: center;
-  padding: var(--spacing-3) var(--spacing-4);
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "head   status"
+    "meta   meta"
+    "quota  quota"
+    "foot   foot";
+  gap: var(--spacing-2) var(--spacing-4);
+  align-items: start;
+  padding: var(--spacing-4);
   border-bottom: 1px solid var(--color-border);
 }
 
 .c-key-row:last-child { border-bottom: none; }
 
+.c-key-row__head {
+  grid-area: head;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--spacing-1) var(--spacing-3);
+  min-width: 0;
+}
+
 .c-key-row__label {
   font-weight: var(--font-weight-medium);
   color: var(--color-text);
+  overflow-wrap: anywhere;
 }
 
 .c-key-row__provider {
@@ -318,15 +337,61 @@
   letter-spacing: 0.05em;
 }
 
+.c-key-row__status {
+  grid-area: status;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--spacing-1);
+  max-width: 18rem;
+  text-align: right;
+}
+
+/* Data de retorno da chave auto-desativada: a informação que o olho deve
+ * achar primeiro — fonte maior que o corpo do cartão, peso médio, tom de
+ * alerta legível (contraste AA). O horário absoluto fica discreto abaixo. */
+.c-key-row__return {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  font-size: var(--font-size-xl);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--line-height-tight);
+  color: var(--color-warning-text);
+}
+
+.c-key-row__return-at {
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-normal);
+  color: var(--color-text-muted);
+}
+
+.c-key-row__meta-group { grid-area: meta; min-width: 0; }
+
 .c-key-row__meta {
   font-size: var(--font-size-xs);
   color: var(--color-text-muted);
   margin-top: 0.125rem;
+  overflow-wrap: anywhere;
+}
+
+.c-key-row__quota { grid-area: quota; min-width: 0; }
+
+.c-key-row__foot {
+  grid-area: foot;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-2) var(--spacing-3);
+  margin-top: var(--spacing-1);
 }
 
 .c-key-row__actions {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--spacing-2);
+  margin-left: auto;
 }
 
 /* Estados visuais (4 estados — Frontend §2.6) */
@@ -336,6 +401,21 @@
 .c-key-row--backoff { border-left: 3px solid var(--color-neutral-accent); }
 
 .c-key-row.is-loading { opacity: 0.5; pointer-events: none; }
+
+@media (max-width: 48rem) {
+  .c-key-row {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "head"
+      "status"
+      "meta"
+      "quota"
+      "foot";
+  }
+  .c-key-row__status { align-items: flex-start; max-width: none; text-align: left; }
+  .c-key-row__return { align-items: flex-start; }
+  .c-key-row__actions { margin-left: 0; }
+}
 
 /* === c-provider-card ===================================================== */
 .c-provider-card {
