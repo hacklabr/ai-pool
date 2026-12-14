@@ -1,6 +1,6 @@
 # PRD — AI Provider Pool (documento vivo)
 
-> Criado em: 2026-08-13 · Última revisão: 2026-08-13
+> Criado em: 2026-08-13 · Última revisão: 2026-12-14 (round R12 — cota real dos planos, RF-14 a RF-17)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo de referência: descreve **como o produto é hoje**, derivado do código.
 > Fontes: `README.md`, `DECISIONS.md`, `ROADMAP.md`, `internal/`, `web/`, `migrations/`.
@@ -34,7 +34,13 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   1. **Afinidade de cache de contexto** — header `X-Session-Id`/`X-Conversation-ID`
      preferido; fallback hash SHA-256 do prefixo normalizado das mensagens
      (hash nunca logado/persistido). TTL 30 min, máx. 50 entradas/usuário.
-  2. **LRU** (least-recently-used) entre chaves habilitadas.
+     Afinidade vence a cota: sessão existente continua na chave lembrada mesmo
+     que a leitura da cota a dê como cheia.
+  2. **Sessão nova: folga na cota real** (RF-16) — entre as chaves habilitadas, as
+     que constam com janela estourada ficam fora e ganha a de maior folga na
+     última leitura em memória (sem I/O); o **LRU** (least-recently-used) é o
+     desempate e o plano B (sem leitura fresca, todas cheias ou interruptor
+     desligado). Nenhuma chamada de rede ou banco entra na escolha.
 - **Failover transparente** entre chaves do mesmo provedor em 401/403/429/5xx/
   erro de rede/timeout; **não** faz failover em 400/404/413 nem após o primeiro
   chunk útil do stream. Backoff 200 ms–5 s com full jitter (`crypto/rand`).
@@ -55,8 +61,15 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   configuráveis), com motivo classificado (`quota_exceeded`, `rate_limited`,
   `error_threshold`, `auth_failed`, `parse_failed_retry`).
 - **Parse da mensagem de erro do provedor** (registry de parsers por provedor)
-  para extrair a data de liberação de cota → `disabled_until` preciso.
-- Se o parse falha: backoff crescente 1m/5m/15m/1h/6h/24h por ciclo consecutivo.
+  para extrair a data de liberação de cota → `disabled_until`. Essa data é
+  **provisória** (auditoria `disabled_until_source: error_text`).
+- Se o parse falha: backoff crescente 1m/5m/15m/1h/6h/24h por ciclo consecutivo
+  (`disabled_until_source: backoff`).
+- Em provedores com leitor de cota (`api.z.ai`, `api.kimi.com`), a data de
+  desbloqueio vem da **renovação real** da janela esgotada, lida fora do
+  caminho do request após a transição vencer o CAS (RF-15); o parse e a espera
+  progressiva ficam como data provisória e plano B. A chave também pode sair do
+  pool **antes do primeiro erro**, pela leitura periódica da cota (RF-17).
 - **Reativação dupla:** scheduler a cada 30 s (`FOR UPDATE SKIP LOCKED`) +
   reativação lazy no próximo request; LRU store notificado.
 - Admin pode **force-disable/force-enable** (`manual_disabled` ignora `disabled_until`).
@@ -65,7 +78,8 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   (provedor aplica o default); 200 reabilita, 401 marca `auth_failed`; 403
   marca `auth_failed` EXCETO quando o corpo indica limite concorrente
   transitório (ex.: "concurrent request limit") — não altera o status, apenas
-  reporta; 429 marca `quota_exceeded` com `Retry-After`.
+  reporta; 429 marca `quota_exceeded` com `Retry-After` (ou 1 h como fallback),
+  data também corrigível pela leitura da cota (RF-15).
 
 ### RF-04 — Tokens de API para usuários (`sk-aipp-...`)
 - Formato `sk-aipp-<key_id 8>-<secret 48>`; valor completo exibido **uma única vez**.
@@ -79,7 +93,8 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
 ### RF-05 — Painel admin (server-rendered)
 - Telas: login (multi-step com slots MFA/OAuth reservados), dashboard, usuários,
   detalhe de usuário, provedores, modelos, chaves (4 estados visuais +
-  force enable/disable), tokens, meus tokens, meu uso, auditoria.
+  force enable/disable + a linha **"cota no provedor"** por chave, carregada
+  sob demanda — RF-14), tokens, meus tokens, meu uso, auditoria.
 - RBAC `admin`/`user`: `/web/admin/*` e `/api/web/admin/*` exigem role admin;
   `/web/me/*` e `/web/dashboard` para qualquer role (user vê só o próprio uso).
 - Sessão cookie `aipp_sess` HttpOnly + SameSite=Lax + Secure (prod), TTL 12 h;
@@ -133,14 +148,16 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
 - `audit_log` **append-only** por convenção de aplicação (só `Append`/`List` no
   repositório; enforcement por GRANTs de banco é responsabilidade de IaC, não
   aplicado na migration); tela admin com filtros e JSON paginado.
-- **Cobertura atual:** apenas ações de convites gravam auditoria. CRUDs de
+- **Cobertura atual:** ações de convites e as transições de chave
+  (`provider_key.auto_disable`, `.manual_disable`, `.manual_enable`,
+  `.reactivate`, `.test_disable`, `.quota_adjust`) gravam auditoria. CRUDs de
   usuários/provedores/chaves/modelos/tokens ainda não auditam (dívida conhecida).
 
 ### RF-10 — Saúde e operação
 - `/healthz` (liveness) e `/readyz` (hoje sempre 200 — não checa dependências);
   graceful shutdown (drena streams; deploys RollingUpdate zero-downtime);
   `/metrics` Prometheus **gateado** por `ENABLE_METRICS` (instrumentação sempre
-  ativa — 6 métricas).
+  ativa — 8 métricas).
 - Bootstrap de admin via CLI one-shot idempotente (`aipp --bootstrap-admin-...`,
   senha ≥ 12 chars); migrations via `aipp --migrate-only` (Helm post-install Job).
 
@@ -219,6 +236,130 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   `opencode-v2` → fallback para o fluxo V1 sem migrar; OpenCode V1 ou
   versão indetectável → layout V1 mantido.
 
+### RF-14 — Leitura da cota real por chave
+- Os planos usados pelo pool (Z.ai GLM Coding Plan, Kimi Code) expõem uma **API
+  de uso** autenticada pela própria chave do plano. O pool lê essa API por
+  chave (`internal/quota`, porta `domain.QuotaReader` em
+  `internal/domain/quota.go`) e guarda uma **fotografia** por chave
+  (`domain.QuotaSnapshot`): janelas normalizadas (`5h`, `weekly`, `monthly`,
+  `other` — rótulos "5h", "semanal", "mensal", "MCP Tools" ou a duração por
+  extenso), % usado (0..100; ausente quando o provedor não informa — nunca
+  0%), data da renovação, unidade e valores usado/total/resto quando informados,
+  nome do plano e horário da leitura (ADR-0019).
+- **Hosts com leitor** (`internal/adapters/providerquota`, tabela FIXA host →
+  URL de uso; qualquer outro host → `not_supported`, sem decifrar nem chamar
+  rede): `api.z.ai` → `GET https://api.z.ai/api/monitor/usage/quota/limit`
+  (envelope `{code, success, msg, data}`; janelas `TOKENS_LIMIT`,
+  `CREDIT_LIMIT`, `TIME_LIMIT`); `api.kimi.com` →
+  `GET https://api.kimi.com/coding/v1/usages` (formato novo
+  `usages.limit_5h|limit_7d|limit_month_total`; cai para o formato antigo
+  `usage` + `limits[]` quando `usages` não rende janela). A chave vai só no
+  header `Authorization: Bearer`, é zeroizada depois da leitura e é removida de
+  qualquer mensagem de erro ecoada pelo provedor.
+- **Falhas classificadas** (`domain.QuotaErrorKind`, mesmos valores do rótulo
+  `result` da métrica): `not_supported`, `auth_failed` (HTTP 401/403; na Z.ai
+  também envelope com `code` 1001–1004, 401 ou 403), `provider_error`,
+  `malformed_response` (nenhuma janela legível, corpo inválido ou grande
+  demais), `network_error`. Formato desconhecido é erro explícito, nunca zero.
+- **Painel:** cada cartão da tela de chaves carrega, sob demanda (HTMX
+  `hx-trigger="load"`), a linha **"cota no provedor"** (`partials/key_quota.html`
+  — uma janela por item com % usado, "esgotada", valores e "renova …", plano,
+  "lido HH:MM" e botão atualizar): `GET /web/admin/keys/{id}/quota` (sessão +
+  papel admin, grupo de páginas); `?refresh=1` ignora a última leitura em
+  memória. Erros aparecem como texto claro dentro do fragmento ("sem leitura de
+  cota para este provedor", "autenticação recusada pelo provedor", "provedor
+  indisponível", "resposta do provedor não reconhecida", "falha de rede") —
+  nunca como 0%. Sem DB, o fragmento diz "leitura de cota não configurada".
+- **Última leitura em memória** (`store.MemoryQuotaView`, porta
+  `domain.QuotaView`): `Put` só substitui por leitura mais recente; `Get` é
+  O(1), sem I/O — pode ser consultada no caminho da escolha de chave. Perde-se
+  a cada restart. O painel reaproveita a leitura por até
+  `AIPP_QUOTA_SNAPSHOT_TTL` (15m; `> 0` — a orientação de operação é mantê-la
+  acima do intervalo da leitura periódica); cada leitura tem no máximo
+  `AIPP_QUOTA_READ_TIMEOUT` (8s; > 0 — o leitor HTTP aplica ainda um teto fixo
+  de 8 s por chamada).
+- **Métrica** `aipp_quota_reads_total{source,result}` (`source` em
+  `zai|kimi|unknown`; `result` = `ok` ou a classe do erro): uma por tentativa
+  — painel, leitura periódica (RF-17) e correção do desbloqueio (RF-15).
+- A **estimativa local** do uso do plano (rodadas R02–R04: ciclo do plano,
+  calibração empírica, subutilização) continua existindo, inclusive para
+  provedores sem leitura; a leitura real é o complemento, não a substitui.
+
+### RF-15 — Data de desbloqueio pela leitura da cota
+- Toda desativação por cota grava uma data **provisória**: a parseada do texto
+  do erro (`disabled_until_source: error_text`), a espera progressiva
+  (`backoff`) ou, no teste de chaves, `Retry-After`/1 h. Depois que a
+  transição vence o CAS, o `routing.QuotaUnlockCorrector`
+  (`internal/routing/quota_unlock.go`) dispara — **sem esperar o request** —
+  uma resolução em segundo plano (`context.WithoutCancel` + timeout de
+  `AIPP_QUOTA_READ_TIMEOUT`, semáforo de 16 slots; cheio → pula com log de
+  depuração). Vale para o auto-disable do motor (`AutoDisableManager.RecordError`)
+  e para o 429 do teste de chaves (`admin/key_tester.go`) — mesma instância.
+- A resolução (`quota.Resolver` → `Service.ReadKeyByID`, sempre leitura nova →
+  `QuotaSnapshot.BlockedReset`) devolve, entre as janelas com % usado ≥ 100 e
+  renovação futura, a **renovação mais tardia**. Precedência: **leitura da API >
+  texto do erro > espera progressiva**. Data no passado ou acima de 35 dias é
+  ignorada; falha na leitura (provedor sem leitor, autenticação recusada,
+  rede, chave não carregada) mantém a data provisória — nunca pior que o
+  comportamento anterior, e nenhum erro propaga para o request.
+- Data aceita e diferente da provisória → `KeyRepo.AdjustAutoDisabled`
+  (`UPDATE` só em chave `auto_disabled`: motivo `quota_exceeded`, data, dica
+  RFC3339 UTC) + evento de auditoria próprio `provider_key.quota_adjust`
+  (`trigger: quota_api`, `previous_reason`, `previous_disabled_until`,
+  `disabled_until`, `limit_layer`); a desativação original não é reescrita.
+- Interruptor `AIPP_QUOTA_UNLOCK_ENABLED` (ligado; desligado = só a data
+  provisória vale até a reativação).
+
+### RF-16 — Escolha de chave pela folga em sessão nova
+- Só o motor muda (`internal/routing/engine.go`, `SetQuotaView`): a escolha
+  consulta a view em memória — **nenhuma chamada de rede ou banco** entra no
+  caminho. **Afinidade vence folga**: sessão existente continua na chave
+  lembrada mesmo que a leitura a dê como cheia; se a chamada falhar por cota, o
+  failover existente resolve e RF-15/RF-17 agem.
+- **Sessão nova** (depois de errar a afinidade), entre as chaves utilizáveis e
+  não excluídas (já tentadas no failover):
+  1. Leitura **fresca** (idade ≤ `AIPP_QUOTA_SNAPSHOT_TTL`) e com percentual;
+     sem nenhuma → LRU de antes.
+  2. **Cheias** = alguma janela com % usado ≥ `AIPP_QUOTA_SELECT_SKIP_PCT`
+     (100; 50..100) → ficam fora da escolha, do LRU e do fallback final. Se
+     **todas** constarem cheias, o filtro é ignorado — o pool nunca recusa nem
+     degrada um pedido por causa da leitura.
+  3. Entre as abertas com leitura, ganha a de **maior folga** (100 − maior %
+     usado); empate (ε = 0,01 p.p.) → LRU entre as empatadas.
+  4. Se a escolha falhar (LRU sem resultado entre as empatadas ou store fora
+     do contrato), cai no LRU de hoje já excluindo as cheias; falha de
+     descriptografia devolve erro, como nos demais caminhos.
+- Log `CONTEXT CACHE MISS` com `reason=quota` (ou `reason=lru`); depuração com
+  `key_id`, folga e corte — nenhum segredo.
+- Interruptores: `AIPP_QUOTA_SELECT_ENABLED` (ligado; desligado = só LRU),
+  `AIPP_QUOTA_SELECT_SKIP_PCT`.
+
+### RF-17 — Desativação antecipada por leitura periódica
+- Tarefa in-process `quota.Poller` (`internal/quota/poller.go`, padrão do
+  RollupJob: primeira rodada imediata, depois ticker; para no shutdown; erro de
+  uma chave nunca derruba a rodada). `AIPP_QUOTA_POLL_INTERVAL` (5m; `0`
+  desliga), `AIPP_QUOTA_POLL_CONCURRENCY` (4; ≥ 1 com a tarefa ligada), timeout
+  por leitura = `AIPP_QUOTA_READ_TIMEOUT`.
+- Cada rodada lista as chaves da organização: ignora `manual_disabled`, chaves
+  de provedor inativo e de provedor sem leitor; lê as demais em paralelo e
+  **alimenta a view** (mantém o painel e RF-16 frescos). Sobre a leitura:
+  - Chave **ativa** com janela esgotada (% usado ≥ 100 e renovação futura) →
+    `TransitionToAutoDisabled(quota_exceeded, renovação real, contadores
+    atuais da chave)` **antes do primeiro erro** → `aipp_keys_disabled_total`
+    + `aipp_quota_poll_disables_total` → auditoria `provider_key.auto_disable`
+    com `trigger: quota_poll` (motivo, data, `limit_layer` no vocabulário de
+    `ClassifyLimitLayer`, `window_kind`, `source`, `read_at`) →
+    `LRUStore.OnKeyDisabled`.
+  - Chave **auto-desativada** por `quota_exceeded` ou `parse_failed_retry`:
+    leitura ainda esgotada → a data vira a renovação real (motivo
+    `quota_exceeded`); leitura sem janela esgotada e motivo `quota_exceeded` →
+    a data vira **agora** (só se ainda bloqueada) e o scheduler de reativação
+    existente (30 s) devolve a chave. Evento `provider_key.quota_adjust` com
+    `trigger: quota_poll`.
+  - Qualquer outra razão (`auth_failed`, `rate_limited`, `error_threshold`,
+    manual), leitura recusada ou com erro → **nenhum estado muda** (no Kimi,
+    uma chave comum é recusada no endpoint de uso e ainda assim conversa).
+
 ## 3. Requisitos não-funcionais
 
 ### RNF-S — Segurança
@@ -231,6 +372,10 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   link-local, metadata cloud 169.254.x; https obrigatório fora de dev).
 - Logs JSON estruturados **sanitizados** (`SanitizingLogger`); segredos decifrados
   zeroizados após uso e jamais logados; hash de afinidade jamais persistido.
+- A chave de provedor também é decifrada pela leitura de cota (RF-14): vai só
+  no header `Authorization` de uma URL fixa por host (nunca montada a partir de
+  entrada), é zeroizada em seguida, removida das mensagens de erro do provedor e
+  nunca logada (logs só com `key_id`, host, tipo de erro e duração).
 - UI: `html/template` (escape automático), JS via CDN com **SRI**, cookies
   HttpOnly/SameSite, CSRF double-submit, tokens mascarados (`sk-aipp-AB12CD34-•••`).
 - DB least-privilege recomendado (role app sem UPDATE/DELETE em `audit_log`);
@@ -238,15 +383,18 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
 
 ### RNF-P — Performance
 - 1 réplica, stores in-memory (`LRUStore`, `AffinityStore`, `RateLimiter`,
-  `SessionStore`) — decisão consciente (ADR-0001) para 30 usuários; interfaces
-  prontas para Redis futuro.
+  `SessionStore`, `MemoryQuotaView`) — decisão consciente (ADR-0001) para 30
+  usuários; interfaces prontas para Redis futuro.
 - Validação de token: lookup O(1) por `key_id` (índice parcial); dashboard lê só
   rollups; persistência de uso fora do hot path; body limite 10 MB; streaming
-  sem buffering de framework.
+  sem buffering de framework. A escolha de chave pela folga (RF-16) consulta só
+  a view de cota em memória — nenhuma chamada de rede ou banco no hot path; a
+  correção da data de desbloqueio (RF-15) roda fora do request.
 
 ### RNF-O — Observabilidade
-- Logs JSON com níveis; logs CONTEXT CACHE HIT/MISS; 6 métricas Prometheus no
-  código (endpoint gated); preparado para OpenTelemetry (request_id/trace_id);
+- Logs JSON com níveis; logs CONTEXT CACHE HIT/MISS; 8 métricas Prometheus no
+  código (endpoint gated), entre elas `aipp_quota_reads_total{source,result}` e
+  `aipp_quota_poll_disables_total`; preparado para OpenTelemetry (request_id/trace_id);
   stack recomendada Loki + Fluent-bit + Grafana.
 
 ### RNF-R — Confiabilidade e retenção
@@ -283,7 +431,11 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
 - CronJob de pré-criação de partições mensais de `usage_logs` e retenção 90d
   (pendência crítica — partições pré-criadas só até 2026-09).
 - Resolução de **model aliasing** (campo `model_aliases` existe) e modelo "auto".
-- Health check periódico de chaves em background (hoje: teste manual na UI).
+- Health check periódico de chaves em background (hoje: teste manual na UI; a
+  leitura periódica da cota real, RF-17, não é um teste de saúde da chave).
+- Provedores de cota além de `api.z.ai` e `api.kimi.com`; "gift reset" da Z.ai
+  (escrita na conta do provedor); saldo pay-as-you-go; histórico persistido de
+  leituras de cota, alertas e notificações; retirar a estimativa local do plano.
 - Times, quotas de tokens por usuário/time, limitação de horário.
 - Multi-tenancy real (`organization_id` pavimentado em todas as tabelas).
 - Login OAuth (slot reservado no login multi-step).
