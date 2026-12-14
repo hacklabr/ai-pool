@@ -155,7 +155,12 @@ leitura, autenticação recusada, provedor indisponível, resposta não
 reconhecida, rede), nunca como 0%. A última leitura de cada chave fica em
 memória por até `AIPP_QUOTA_SNAPSHOT_TTL` (15m por padrão) e cada consulta
 tem no máximo `AIPP_QUOTA_READ_TIMEOUT` (8s por padrão); a estimativa local do
-ciclo continua como plano B para provedores sem leitura.
+ciclo continua como plano B para provedores sem leitura. A mesma leitura
+orienta a escolha de chave para **sessão nova** — vai para a de mais folga,
+com o LRU como desempate e plano B; sessão em andamento continua na mesma
+chave. Liga-se por `AIPP_QUOTA_SELECT_ENABLED` (ligada por padrão) e o corte
+de "chave cheia" ajusta-se com `AIPP_QUOTA_SELECT_SKIP_PCT` (100 por padrão;
+50..100).
 
 Depois de uma desativação por cota (auto-disable ou teste de chaves com 429), a
 data de desbloqueio gravada é provisória (texto do erro ou espera progressiva)
