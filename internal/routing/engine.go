@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"time"
 
 	"github.com/hacklabr/ai-pool/internal/domain"
@@ -13,20 +14,35 @@ import (
 // =============================================================================
 // RoutingEngine — implementa domain.RoutingEngine.
 //
-// Integra LRUStore + AffinityStore + KeyRepo (via portas) para resolver a chave
-// ideal para uma requisição, considerando:
+// Integra LRUStore + AffinityStore + KeyRepo (via portas) e, opcionalmente, a
+// QuotaView para resolver a chave ideal para uma requisição, considerando:
 //
-//	1. Afinidade de cache de contexto (X-Conversation-ID preferido, hash fallback).
-//	2. LRU (least-recently-used) entre as chaves habilitadas do provider.
-//	3. Lazy reativação de chaves auto_disabled cujo disabled_until passou.
-//	4. Exclusão de chaves já tentadas (failover chain).
+//  1. Afinidade de cache de contexto (X-Conversation-ID preferido, hash fallback).
+//  2. Sessão nova: maior folga na leitura fresca da cota real (RF-16), com o
+//     LRU como desempate e como plano B.
+//  3. LRU (least-recently-used) entre as chaves habilitadas do provider.
+//  4. Lazy reativação de chaves auto_disabled cujo disabled_until passou.
+//  5. Exclusão de chaves já tentadas (failover chain).
 //
 // Decisões:
 //   - DecryptedValue é populado pelo decryptor injetado (Identity dev, AES-GCM prod).
 //   - Afinidade é best-effort: se a chave alvo está em cooldown/desabilitada,
-//     cai para LRU.
+//     cai para a escolha de sessão nova.
+//   - Afinidade vence a cota: sessão existente continua na chave lembrada mesmo
+//     se a leitura a dá como cheia — o cache de contexto precisa ser mantido.
+//   - Cota nunca recusa: sem leitura fresca, ou com todas as candidatas cheias,
+//     a escolha é a de antes (LRU). A view é consultada só em memória (sem I/O).
 //   - LRU é heurística pura (não persistida); o store in-memory cuida do ranking.
 // =============================================================================
+
+// quotaTieEpsilon é a diferença máxima (em pontos percentuais de folga) para
+// duas candidatas contarem como empate e o desempate ir para o LRU. A
+// comparação ganha uma folga mínima (quotaTieNoise) para o ruído de ponto
+// flutuante não transformar um empate nominal em "folga maior".
+const (
+	quotaTieEpsilon = 0.01
+	quotaTieNoise   = 1e-9
+)
 
 // EngineDeps Porta mínima dos repositórios necessários ao engine.
 // Permite mock em testes.
@@ -51,6 +67,12 @@ type RoutingEngine struct {
 	now         func() time.Time
 	// auditor registra reativações lazy no audit_log (issue #19). nil-safe.
 	auditor KeyTransitionAuditor
+	// quotaView orienta a escolha de chave para sessão nova pela folga real do
+	// plano (RF-16). nil = comportamento desligado (só LRU). Configurada uma
+	// vez no boot (SetQuotaView), antes de o motor receber requisições.
+	quotaView    domain.QuotaView
+	quotaSkipPct float64       // percentual usado a partir do qual a chave é "cheia"
+	quotaMaxAge  time.Duration // idade máxima de uma leitura reaproveitada
 }
 
 // EngineOption configura o RoutingEngine no construtor.
@@ -70,6 +92,24 @@ func WithEngineClock(now func() time.Time) EngineOption {
 // (nil-safe): usado para auditar a reativação lazy (ReactivateExpiredKeys).
 func (e *RoutingEngine) SetTransitionAuditor(a KeyTransitionAuditor) {
 	e.auditor = a
+}
+
+// SetQuotaView habilita a escolha de chave pela folga real do plano (RF-16)
+// para sessões novas. view nil desliga o comportamento (default do engine).
+//
+//   - skipUsedPct: percentual usado a partir do qual a chave é tratada como
+//     cheia e fica fora da escolha (50..100; validado na config).
+//   - maxAge: idade máxima de uma leitura reaproveitada, medida no relógio
+//     injetado do engine (WithEngineClock).
+//
+// A escolha só consulta a view em memória — nunca faz I/O nem retorna erro
+// por causa da leitura: sem leitura fresca, ou com todas as candidatas
+// cheias, o motor cai no LRU de antes. Afinidade não é afetada: sessão
+// existente continua na chave lembrada mesmo que a leitura a dê como cheia.
+func (e *RoutingEngine) SetQuotaView(view domain.QuotaView, skipUsedPct float64, maxAge time.Duration) {
+	e.quotaView = view
+	e.quotaSkipPct = skipUsedPct
+	e.quotaMaxAge = maxAge
 }
 
 // NewRoutingEngine cria o engine com todos os adapters.
@@ -116,9 +156,13 @@ func (e *RoutingEngine) ResolveKey(ctx context.Context, orgID domain.Organizatio
 //  3. Se há conversationKey, tenta afinidade:
 //     a. AffinityStore.Lookup(userID, conversationKey) → keyID alvo.
 //     b. Se keyID alvo está na lista de chaves usable E não está em exclude → usa.
-//     c. Senão (indisponível/excluída) → cai para LRU.
-//  4. LRU: ListUsableByProvider + PickLeastUsed(exclude).
-//  5. Decrypt valor.
+//     c. Senão (indisponível/excluída) → cai para a escolha de sessão nova.
+//  4. Sessão nova, com a view de cota configurada: entre as chaves usable e
+//     não excluídas, as que a leitura fresca dá como cheias ficam fora; entre
+//     as demais, ganha a de maior folga (empate → LRU entre as empatadas).
+//     Sem nenhuma leitura fresca (ou todas cheias) → passo 5 puro.
+//  5. LRU: ListUsableByProvider + PickLeastUsed(exclude ∪ cheias).
+//  6. Decrypt valor.
 func (e *RoutingEngine) ResolveKeyWithAffinity(
 	ctx context.Context,
 	orgID domain.OrganizationID,
@@ -130,10 +174,10 @@ func (e *RoutingEngine) ResolveKeyWithAffinity(
 	if model == "" {
 		return nil, fmt.Errorf("routing engine: empty model")
 	}
+	now := e.now()
 
 	// 1. Lazy reativação — best-effort (erros são logados mas não fatais).
 	if e.deps != nil {
-		now := e.now()
 		if reactivated, err := e.deps.ReactivateExpiredKeys(ctx, orgID, now); err == nil {
 			for _, kid := range reactivated {
 				// Auditoria da reativação lazy (issue #19, RF-03).
@@ -197,7 +241,8 @@ func (e *RoutingEngine) ResolveKeyWithAffinity(
 		excluded[id] = struct{}{}
 	}
 
-	// 4. Tenta afinidade PRIMEIRO (se conversationKey presente).
+	// 3. Tenta afinidade PRIMEIRO (se conversationKey presente). A leitura de
+	//    cota NÃO participa aqui: sessão existente fica na chave lembrada.
 	if conversationKey != "" && e.affinity != nil && userID != 0 {
 		affKeyID, err := e.affinity.Lookup(ctx, userID, conversationKey)
 		if err == nil && affKeyID != 0 {
@@ -225,15 +270,57 @@ func (e *RoutingEngine) ResolveKeyWithAffinity(
 					}, nil
 				}
 			}
-			// A chave alvo foi desabilitada ou excluída — invalida afinidade e cai p/ LRU.
+			// A chave alvo foi desabilitada ou excluída — invalida afinidade e cai
+			// para a escolha de sessão nova.
 			_ = e.affinity.Invalidate(ctx, userID, conversationKey)
 			e.logger.Debug("affinity stale, falling back to LRU", "key_id", affKeyID)
 		}
 	}
 
-	// 5. LRU: PickLeastUsed com exclusões.
+	// 4. Sessão nova: escolha pela folga (RF-16). Uma consulta em memória por
+	//    candidata; sem view configurada não faz nada.
+	rank := e.rankByQuota(now, usableIDs, excluded)
+	if pick, headroom, ok := e.pickByHeadroom(ctx, provider.ID, usableIDs, exclude, rank); ok {
+		if k, usable := keyByID[pick]; usable {
+			decrypted, derr := e.decryptor.Decrypt(ctx, *k)
+			if derr != nil {
+				return nil, fmt.Errorf("routing engine: quota decrypt: %w", derr)
+			}
+			// Marca como usada no LRU (atualiza last_used_at), como na afinidade.
+			if e.lru != nil {
+				_ = e.lru.MarkUsed(ctx, pick)
+			}
+			e.logger.Info("CONTEXT CACHE MISS",
+				"key_id", pick,
+				"reason", "quota",
+				"affinity_skipped", conversationKey == "",
+			)
+			e.logger.Debug("quota-aware key selection",
+				"key_id", pick,
+				"headroom_pct", math.Round(headroom*100)/100,
+				"skip_used_pct", e.quotaSkipPct,
+				"full_skipped", len(rank.full),
+			)
+			return &domain.KeyResolution{
+				Provider:       *provider,
+				Key:            *k,
+				DecryptedValue: decrypted,
+			}, nil
+		}
+	}
+
+	// 5. LRU: PickLeastUsed com exclusões — e com as cheias, quando o filtro
+	//    de cota está ativo e sobrou alguma aberta.
+	lruExclude := exclude
+	if len(rank.full) > 0 {
+		lruExclude = make([]domain.ID, 0, len(exclude)+len(rank.full))
+		lruExclude = append(lruExclude, exclude...)
+		for id := range rank.full {
+			lruExclude = append(lruExclude, id)
+		}
+	}
 	if e.lru != nil {
-		cand, err := e.lru.PickLeastUsed(ctx, provider.ID, exclude)
+		cand, err := e.lru.PickLeastUsed(ctx, provider.ID, lruExclude)
 		if err == nil && cand != nil {
 			// Verifica se ainda está usable (LRU pode ter entry stale).
 			if k, ok := keyByID[cand.KeyID]; ok {
@@ -259,9 +346,13 @@ func (e *RoutingEngine) ResolveKeyWithAffinity(
 		}
 	}
 
-	// 6. Fallback: primeira chave usable não excluída (sem LRU ou LRU vazio).
+	// 6. Fallback: primeira chave usable não excluída (nem cheia) — sem LRU
+	//    ou LRU vazio.
 	for _, id := range usableIDs {
 		if _, isExcluded := excluded[id]; isExcluded {
+			continue
+		}
+		if _, isFull := rank.full[id]; isFull {
 			continue
 		}
 		k := keyByID[id]
@@ -281,6 +372,121 @@ func (e *RoutingEngine) ResolveKeyWithAffinity(
 
 	// Todas foram excluídas → esgotou.
 	return nil, domain.ErrNoKeysAvailable
+}
+
+// quotaRank é o resultado de classificar as candidatas de uma resolução pela
+// leitura fresca da QuotaView. O zero value (sem view) não filtra nada.
+type quotaRank struct {
+	// full são as chaves cuja leitura fresca dá como cheias: ficam fora da
+	// escolha de sessão nova (LRU e fallback final). nil quando o filtro está
+	// desligado ou foi ignorado.
+	full map[domain.ID]struct{}
+	// headroom é a folga (100 − maior percentual usado) das candidatas abertas
+	// com leitura fresca e percentual informado — as únicas que concorrem na
+	// escolha pela folga.
+	headroom map[domain.ID]float64
+}
+
+// rankByQuota classifica as candidatas utilizáveis e não excluídas pela
+// leitura FRESCA da view: uma consulta em memória por candidata, sem I/O.
+//
+//   - Leitura ausente, velha (além de quotaMaxAge) ou sem percentual não
+//     classifica a chave: ela nem fica fora nem é preferida.
+//   - Leitura com alguma janela em percentual usado >= quotaSkipPct → cheia.
+//   - As demais abertas com percentual → folga para a escolha.
+//
+// Se TODAS as candidatas constam cheias, o filtro é ignorado (full = nil): o
+// pool nunca recusa nem degrada um pedido por causa da leitura.
+func (e *RoutingEngine) rankByQuota(now time.Time, usableIDs []domain.ID, excluded map[domain.ID]struct{}) quotaRank {
+	var r quotaRank
+	if e.quotaView == nil {
+		return r
+	}
+	candidates := 0
+	for _, id := range usableIDs {
+		if _, isExcluded := excluded[id]; isExcluded {
+			continue
+		}
+		candidates++
+		snap, ok := e.quotaView.Get(id)
+		if !ok || !snap.IsFresh(now, e.quotaMaxAge) {
+			continue
+		}
+		used := snap.MaxUsedPct()
+		if used == nil {
+			continue
+		}
+		if *used >= e.quotaSkipPct {
+			if r.full == nil {
+				r.full = make(map[domain.ID]struct{})
+			}
+			r.full[id] = struct{}{}
+			continue
+		}
+		if r.headroom == nil {
+			r.headroom = make(map[domain.ID]float64)
+		}
+		r.headroom[id] = *snap.HeadroomPct()
+	}
+	if candidates > 0 && len(r.full) == candidates {
+		r.full = nil
+	}
+	return r
+}
+
+// pickByHeadroom devolve a candidata aberta com a maior folga no ranking.
+// Empates até quotaTieEpsilon pontos percentuais são desempatados pelo LRU
+// entre as empatadas: PickLeastUsed recebe exclude ∪ tudo o que não está
+// empatado (já tentadas, cheias e abertas de menor folga). ok=false quando
+// não há candidata elegível — aí o caller segue para o LRU de antes.
+func (e *RoutingEngine) pickByHeadroom(
+	ctx context.Context,
+	providerID domain.ID,
+	usableIDs []domain.ID,
+	exclude []domain.ID,
+	rank quotaRank,
+) (pick domain.ID, headroom float64, ok bool) {
+	if len(rank.headroom) == 0 {
+		return 0, 0, false
+	}
+	best := -1.0
+	for _, h := range rank.headroom {
+		if h > best {
+			best = h
+		}
+	}
+	// tied preserva a ordem de usableIDs (determinística sem LRU).
+	var tied []domain.ID
+	for _, id := range usableIDs {
+		if h, found := rank.headroom[id]; found && best-h <= quotaTieEpsilon+quotaTieNoise {
+			tied = append(tied, id)
+		}
+	}
+	if len(tied) == 1 || e.lru == nil {
+		return tied[0], rank.headroom[tied[0]], true
+	}
+	tiedSet := make(map[domain.ID]struct{}, len(tied))
+	for _, id := range tied {
+		tiedSet[id] = struct{}{}
+	}
+	lruExclude := make([]domain.ID, 0, len(exclude)+len(usableIDs)-len(tied))
+	lruExclude = append(lruExclude, exclude...)
+	for _, id := range usableIDs {
+		if _, isTied := tiedSet[id]; !isTied {
+			lruExclude = append(lruExclude, id)
+		}
+	}
+	cand, err := e.lru.PickLeastUsed(ctx, providerID, lruExclude)
+	if err != nil || cand == nil {
+		return 0, 0, false
+	}
+	// Um store fora do contrato pode devolver chave que não está empatada:
+	// ignora e deixa o caller cair para o LRU de antes.
+	h, found := rank.headroom[cand.KeyID]
+	if !found {
+		return 0, 0, false
+	}
+	return cand.KeyID, h, true
 }
 
 // OnKeySucceeded implementa domain.RoutingEngine.

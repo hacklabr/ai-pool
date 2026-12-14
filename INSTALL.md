@@ -136,6 +136,35 @@ Acesse a UI: `https://ia.hacklab.com.br/web/login`
 Cadastre **provedores → modelos → chaves**, gere um token `sk-aipp-...` e aponte
 seus clientes (OpenAI-compatible) para `https://ia.hacklab.com.br`.
 
+### Cota real dos planos (opcional)
+
+O pool lê a cota real dos planos (Z.ai GLM Coding Plan, Kimi Code) na API de
+uso do provedor, com a própria chave de cada plano, e mostra a linha "cota no
+provedor" no cartão de cada chave. Uma tarefa periódica relê a cota de todas
+as chaves e desativa, antes do primeiro erro, a que estourou a janela. O chart
+usa os defaults; para ajustar, passe por `extraEnv` (tempos são Go durations
+— timeout e TTL > 0; o corte da escolha vai de 50..100;
+`AIPP_QUOTA_POLL_INTERVAL=0` desliga a tarefa periódica):
+
+| Variável | Default | Efeito |
+|---|---|---|
+| `AIPP_QUOTA_READ_TIMEOUT` | `8s` | tempo máximo de cada leitura no provedor |
+| `AIPP_QUOTA_SNAPSHOT_TTL` | `15m` | idade máxima de uma leitura reaproveitada no painel |
+| `AIPP_QUOTA_UNLOCK_ENABLED` | `true` | corrige em segundo plano a data de desbloqueio de uma chave desativada por cota (auto-disable e teste de chaves) pela renovação real lida no provedor |
+| `AIPP_QUOTA_SELECT_ENABLED` | `true` | sessão nova escolhe a chave com mais folga na leitura da cota; `false` = só LRU |
+| `AIPP_QUOTA_SELECT_SKIP_PCT` | `100` | percentual usado a partir do qual a chave fica fora da escolha de sessão nova (50..100) |
+| `AIPP_QUOTA_POLL_INTERVAL` | `5m` | intervalo da leitura periódica que desativa a chave com a janela estourada (`0` desliga) |
+| `AIPP_QUOTA_POLL_CONCURRENCY` | `4` | leituras em paralelo por rodada da tarefa periódica (>= 1 com a tarefa ligada) |
+| `AIPP_QUOTA_NO_PLAN_DISABLE` | `true` | tira do pool, sem retorno agendado, a chave cuja conta não tem plano de código ativo (2 leituras consecutivas); `false` só desliga a desativação automática — reativar, testar ou cadastrar continua bloqueado quando o provedor diz `no_plan` |
+
+`AIPP_QUOTA_SNAPSHOT_TTL` deve ser maior que o intervalo da leitura periódica (`AIPP_QUOTA_POLL_INTERVAL`), senão a leitura envelhece entre rodadas e a escolha de chave volta ao critério de menos usada recentemente.
+
+```bash
+helm upgrade hacklab-ai-pool deploy/helm/ai-pool -n hacklab-ai-pool \
+  -f deploy/helm/ai-pool/values-<ambiente>.yaml \
+  --set 'extraEnv[0].name=AIPP_QUOTA_SNAPSHOT_TTL' --set 'extraEnv[0].value=5m'
+```
+
 ---
 
 ## Alternativa: DB gerenciado (CloudSQL/RDS) — produção

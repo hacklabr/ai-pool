@@ -77,6 +77,14 @@ type App struct {
 	// quotaMeasurementRepo lê as medições empíricas de cota (issue #20,
 	// RF-05) para o denominador calibrado na página de chaves.
 	quotaMeasurementRepo *postgres.KeyQuotaMeasurementRepo
+	// keyQuotaService lê a cota REAL da chave na API de uso do provedor
+	// (RF-14) para o trecho "cota no provedor" do cartão de chaves.
+	// nil-safe: sem o serviço, o trecho diz que a leitura não está configurada.
+	keyQuotaService KeyQuotaService
+	// quotaUnlock corrige, em segundo plano, a data de desbloqueio de uma
+	// chave desativada pelo teste (429) pela leitura da cota real (RF-15).
+	// nil-safe: sem o corretor, a data provisória fica valendo.
+	quotaUnlock QuotaUnlockScheduler
 	// Thresholds de subutilização (issue #20, RF-04) — defaults 30%/2 dias;
 	// injetados via SetUnderutilizationThresholds a partir da config.
 	underutilizationThresholdPct float64
@@ -182,6 +190,14 @@ func (a *App) SetModelSyncRunner(r ModelSyncRunner) {
 	a.modelSyncRunner = r
 }
 
+// SetKeyQuotaService injeta o leitor da cota real (RF-14) usado pelo trecho
+// "cota no provedor" dos cartões de chaves. Deve ser a MESMA instância da
+// leitura periódica (mesma view em memória). Nil-safe: sem o serviço, o
+// trecho exibe "leitura de cota não configurada".
+func (a *App) SetKeyQuotaService(s KeyQuotaService) {
+	a.keyQuotaService = s
+}
+
 // SetTemplates injeta o renderizador de templates HTML (F8). Sem isto, os
 // handlers HTML respondem 503 (permite que o App funcione sem templates em
 // ambientes de teste ou se o embed.FS falhar ao carregar).
@@ -222,6 +238,7 @@ func (a *App) SetStaticFS(s fs.FS) {
 //	  GET  /web/admin/users      → gestão de usuários (HTML)
 //	  GET  /web/admin/providers  → gestão de provedores (HTML)
 //	  GET  /web/admin/keys       → gestão de chaves (HTML)
+//	    GET  /web/admin/keys/{id}/quota → trecho "cota no provedor" (fragmento HTMX, RF-14)
 //	  GET  /web/admin/audit      → auditoria (HTML)
 //
 //	API JSON autenticada (Session + CSRF em mutações):
@@ -281,6 +298,9 @@ func (a *App) Handler() http.Handler {
 	adminPages.HandleFunc("GET /web/admin/providers", a.handlePageAdminProviders)
 	adminPages.HandleFunc("GET /web/admin/models", a.handlePageAdminModels)
 	adminPages.HandleFunc("GET /web/admin/keys", a.handlePageAdminKeys)
+	// Cota real por chave (RF-14): fragmento HTML carregado sob demanda por
+	// cartão (HTMX). GET no grupo de páginas — sessão + papel admin, sem CSRF.
+	adminPages.HandleFunc("GET /web/admin/keys/{id}/quota", a.handleAdminKeyQuota)
 	adminPages.HandleFunc("GET /web/admin/tokens", a.handlePageAdminTokens)
 	adminPages.HandleFunc("GET /web/admin/audit", a.handlePageAdminAudit)
 	adminPages.HandleFunc("GET /web/admin/usage", a.handlePageAdminUsageStats)

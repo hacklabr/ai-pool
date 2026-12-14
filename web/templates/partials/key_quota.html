@@ -1,0 +1,55 @@
+{{/*
+  Partial: cota real da chave no provedor (RF-14).
+  Fragmento devolvido por GET /web/admin/keys/{id}/quota e trocado pelo HTMX
+  dentro de div#key-quota-{id} (hx-swap="innerHTML"). Textos vêm pré-formatados
+  do view-model (keyQuotaView); datas usam os helpers fmtTime/fmtTimeUntil.
+  Erros aparecem como texto claro — nunca como 0%.
+
+  Bloco .c-quota:
+    head    → rótulo "cota no provedor" + plano (título pequeno) | "lido HH:MM" + botão ↻
+    windows → uma linha compacta por janela: rótulo · barra decorativa curta
+              (largura = --pct, único estilo inline) · % usado (número
+              proeminente, role="meter") · créditos usados/total · "renova …"
+    error   → texto do erro no tom do view-model (warning / muted / neutro)
+*/}}
+{{define "partials/key_quota.html"}}<div class="c-quota{{if .ErrorText}} c-quota--error{{end}}">
+  <div class="c-quota__head">
+    <p class="c-quota__heading">
+      <span class="c-quota__title">cota no provedor</span>
+      {{if .PlanLabel}}<span class="c-quota__plan">{{.PlanLabel}}</span>{{end}}
+    </p>
+    <div class="c-quota__tools">
+      {{if .ReadAtText}}<span class="c-quota__readat">lido {{.ReadAtText}}</span>{{end}}
+      {{if gt .KeyID 0}}<button type="button" class="c-button c-button--ghost c-button--sm c-quota__refresh"
+              title="Ler a cota de novo no provedor" aria-label="Atualizar cota no provedor"
+              hx-get="/web/admin/keys/{{.KeyID}}/quota?refresh=1"
+              hx-target="#key-quota-{{.KeyID}}"
+              hx-swap="innerHTML">↻</button>{{end}}
+    </div>
+  </div>
+  {{if .ErrorText}}
+    <p class="c-quota__error{{if .ErrorTone}} c-quota__error--{{.ErrorTone}}{{end}}">{{if ne .ErrorTone "muted"}}<span aria-hidden="true">⚠</span> {{end}}{{.ErrorText}}</p>
+  {{else if .Windows}}
+    <ul class="c-quota__windows">
+      {{range $w := .Windows}}
+      <li class="c-quota__window{{if $w.HasPct}} c-quota__window--{{$w.Band}}{{end}}">
+        <span class="c-quota__label">{{$w.Label}}</span>
+        {{if $w.HasPct}}<span class="c-quota__meter" aria-hidden="true"><span class="c-quota__bar" style="--pct: {{$w.BarPct}}%"></span></span>{{end}}
+        <span class="c-quota__value">
+          {{if $w.HasPct}}
+            <span class="c-quota__pct" role="meter" aria-valuemin="0" aria-valuemax="100"
+                  aria-valuenow="{{$w.BarPct}}" aria-valuetext="{{$w.UsedText}}%"
+                  aria-label="Cota {{$w.Label}} usada">{{$w.UsedText}}%</span>
+            {{if $w.Exhausted}}<span class="c-status-badge c-status-badge--danger c-quota__badge">esgotada</span>{{end}}
+          {{else}}
+            <span class="c-quota__pct c-quota__pct--none">sem percentual</span>
+          {{end}}
+        </span>
+        {{if or $w.DetailText $w.ResetAt}}
+          <span class="c-quota__detail">{{if $w.DetailText}}<span>{{$w.DetailText}}</span>{{end}}{{if $w.ResetAt}}<span>{{if $w.DetailText}} · {{end}}renova {{fmtTimeUntil $w.ResetAt}} ({{fmtTime $w.ResetAt}})</span>{{end}}</span>
+        {{end}}
+      </li>
+      {{end}}
+    </ul>
+  {{end}}
+</div>{{end}}

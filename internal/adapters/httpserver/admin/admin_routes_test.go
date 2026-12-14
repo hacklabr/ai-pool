@@ -42,6 +42,7 @@ func TestAdminRoutes_RequireAuth(t *testing.T) {
 		{"PATCH", "/api/web/admin/invitations/1/revoke", http.StatusForbidden},
 		{"DELETE", "/api/web/admin/invitations/1", http.StatusForbidden},
 		{"GET", "/web/admin/tokens", http.StatusUnauthorized},
+		{"GET", "/web/admin/keys/1/quota", http.StatusUnauthorized},
 	}
 
 	for _, tc := range tests {
