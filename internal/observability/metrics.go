@@ -25,6 +25,10 @@
 //   - aipp_key_reactivations_total
 //     Conta reativações pelo scheduler (chaves cujo disabled_until expirou).
 //
+//   - aipp_quota_reads_total{source,result}
+//     Conta cada leitura da cota real na API de uso do provedor (RF-14).
+//     source = leitor (zai|kimi|unknown); result = ok ou a classe do erro.
+//
 // Filosofia (DevOps T1 §7.3):
 //   - Instrumentação sempre presente (custo baixo, pavimenta ROADMAP).
 //   - Endpoint /metrics GATEADO por env (default false no MVP). Quando chegar
@@ -104,6 +108,17 @@ var keyReactivationsTotal = promauto.NewCounter(
 	},
 )
 
+// quotaReadsTotal conta cada leitura da cota real na API de uso do provedor
+// (RF-14). Labels: source (zai|kimi|unknown) e result (ok|not_supported|
+// auth_failed|provider_error|malformed_response|network_error).
+var quotaReadsTotal = promauto.NewCounterVec(
+	prometheus.CounterOpts{
+		Name: "aipp_quota_reads_total",
+		Help: "Total quota reads against provider usage APIs, by source and result.",
+	},
+	[]string{"source", "result"},
+)
+
 // =============================================================================
 // Helpers públicos — ponto ÚNICO de uso para cada métrica.
 //
@@ -157,6 +172,16 @@ func IncKeyDisabled(reason string) {
 // IncKeyReactivation registra uma reativação pelo scheduler.
 func IncKeyReactivation() {
 	keyReactivationsTotal.Inc()
+}
+
+// IncQuotaRead conta UMA tentativa de leitura de cota (bem-sucedida ou não).
+// Chamado pelo serviço de cota a cada leitura, sem exceção.
+//
+// source é o leitor que respondeu ("zai", "kimi"); vazio quando o provedor não
+// chegou a ser consultado ou não respondeu → "unknown". result é "ok" no
+// sucesso ou a classe do erro (mesmos valores de domain.QuotaErrorKind).
+func IncQuotaRead(source, result string) {
+	quotaReadsTotal.WithLabelValues(sanitizeQuotaSource(source), sanitizeQuotaResult(result)).Inc()
 }
 
 // =============================================================================
@@ -217,6 +242,30 @@ func sanitizeTokenType(t string) string {
 func sanitizeDisableReason(r string) string {
 	switch r {
 	case "auto", "manual":
+		return r
+	default:
+		return "unknown"
+	}
+}
+
+// sanitizeQuotaSource fecha o conjunto de origens da leitura de cota
+// (aipp_quota_reads_total). Qualquer outro valor vira "unknown" — nunca uma
+// label nova por erro de caller.
+func sanitizeQuotaSource(s string) string {
+	switch s {
+	case "zai", "kimi":
+		return s
+	default:
+		return "unknown"
+	}
+}
+
+// sanitizeQuotaResult fecha o conjunto de resultados da leitura de cota. Os
+// valores de erro são os mesmos de domain.QuotaErrorKind; um resultado fora da
+// lista é bug do caller e cai em "unknown" (nunca cria label nova).
+func sanitizeQuotaResult(r string) string {
+	switch r {
+	case "ok", "not_supported", "auth_failed", "provider_error", "malformed_response", "network_error":
 		return r
 	default:
 		return "unknown"

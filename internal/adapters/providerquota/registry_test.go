@@ -1,0 +1,451 @@
+package providerquota
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/hacklabr/ai-pool/internal/domain"
+)
+
+// =============================================================================
+// Testes do Registry de leitura de cota (RF-14) com httptest.Server.
+// =============================================================================
+
+const testKey = "sk-REGISTRY-SECRET-123"
+
+// recordedRequest captura o que o servidor de teste recebeu.
+type recordedRequest struct {
+	method string
+	path   string
+	auth   string
+	accept string
+	hits   atomic.Int32
+}
+
+// echoRead é um interpretador mínimo: devolve o corpo como rótulo do plano e
+// marca a origem, para provar que o Registry devolve a fotografia como veio.
+var echoRead ReadFunc = func(status int, body []byte) (*domain.QuotaSnapshot, error) {
+	if status != http.StatusOK {
+		err := statusError(status, body)
+		err.Source = "fake"
+		return nil, err
+	}
+	return &domain.QuotaSnapshot{Source: "fake", PlanLabel: string(body)}, nil
+}
+
+// newTestRegistry sobe um servidor que responde com status/body (ou handler)
+// e registra o host dele na tabela apontando para path.
+func newTestRegistry(t *testing.T, path string, h http.HandlerFunc, opts ...Option) (*Registry, *httptest.Server, *recordedRequest) {
+	t.Helper()
+	rec := &recordedRequest{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec.hits.Add(1)
+		rec.method = r.Method
+		rec.path = r.URL.Path
+		rec.auth = r.Header.Get("Authorization")
+		rec.accept = r.Header.Get("Accept")
+		h(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	opts = append([]Option{WithHost(hostKey(srv.URL), srv.URL+path, echoRead)}, opts...)
+	return NewRegistry(nil, opts...), srv, rec
+}
+
+func respond(status int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}
+}
+
+// TestRegistry_Supports valida o casamento por host do endereço-base.
+func TestRegistry_Supports(t *testing.T) {
+	r := NewRegistry(nil, WithHost("API.Exemplo.com", "https://api.exemplo.com/usage", echoRead))
+	cases := []struct {
+		name    string
+		baseURL string
+		want    bool
+	}{
+		{"host exato", "https://api.exemplo.com", true},
+		{"com caminho", "https://api.exemplo.com/v4", true},
+		{"com porta (o host decide)", "https://api.exemplo.com:8443/v4", true},
+		{"maiúsculas no host", "https://API.EXEMPLO.COM/v4", true},
+		{"outro host", "https://api.outro.com/v4", false},
+		{"subdomínio não casa", "https://x.api.exemplo.com", false},
+		{"sem esquema (sem host)", "api.exemplo.com/v4", false},
+		{"vazio", "", false},
+		{"lixo", "://", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := r.Supports(c.baseURL); got != c.want {
+				t.Errorf("Supports(%q) = %v, want %v", c.baseURL, got, c.want)
+			}
+		})
+	}
+}
+
+// TestRegistry_WithHost_ignoraVazios: host/URL/leitor vazios não registram.
+func TestRegistry_WithHost_ignoraVazios(t *testing.T) {
+	r := NewRegistry(nil,
+		WithHost("", "https://a.com/u", echoRead),
+		WithHost("a.com", "", echoRead),
+		WithHost("b.com", "https://b.com/u", nil),
+	)
+	if r.Supports("https://a.com") || r.Supports("https://b.com") {
+		t.Error("linha vazia não deveria ser registrada")
+	}
+}
+
+// TestRegistry_ReadQuota_Requisicao valida o pedido (GET, Bearer, Accept), o
+// repasse de status/corpo ao interpretador e que KeyID/ProviderID/ReadAt
+// ficam para o caller carimbar.
+func TestRegistry_ReadQuota_Requisicao(t *testing.T) {
+	r, srv, rec := newTestRegistry(t, "/usages", respond(200, `{"limits":[]}`))
+
+	snap, err := r.ReadQuota(context.Background(), srv.URL+"/v1", testKey)
+	if err != nil {
+		t.Fatalf("ReadQuota: %v", err)
+	}
+	if snap.Source != "fake" || snap.PlanLabel != `{"limits":[]}` {
+		t.Errorf("fotografia inesperada: %+v", snap)
+	}
+	if snap.KeyID != 0 || snap.ProviderID != 0 || !snap.ReadAt.IsZero() {
+		t.Errorf("Registry não deveria carimbar KeyID/ProviderID/ReadAt: %+v", snap)
+	}
+
+	if rec.hits.Load() != 1 || rec.method != http.MethodGet || rec.path != "/usages" {
+		t.Errorf("pedido inesperado: hits=%d method=%s path=%s", rec.hits.Load(), rec.method, rec.path)
+	}
+	if rec.auth != "Bearer "+testKey {
+		t.Errorf("Authorization = %q, want Bearer <chave>", rec.auth)
+	}
+	if rec.accept != "application/json" {
+		t.Errorf("Accept = %q, want application/json", rec.accept)
+	}
+}
+
+// TestRegistry_ReadQuota_HostDesconhecido: sem linha na tabela não há rede.
+func TestRegistry_ReadQuota_HostDesconhecido(t *testing.T) {
+	r, _, rec := newTestRegistry(t, "/usages", respond(200, "{}"))
+
+	_, err := r.ReadQuota(context.Background(), "https://nao-registrado.example/v1", testKey)
+	kind, ok := domain.QuotaErrorKindOf(err)
+	if !ok || kind != domain.QuotaErrNotSupported {
+		t.Fatalf("err = %v, want not_supported", err)
+	}
+	if rec.hits.Load() != 0 {
+		t.Errorf("rede foi tocada para host desconhecido: %d hits", rec.hits.Load())
+	}
+}
+
+// TestRegistry_ReadQuota_StatusErro valida o fluxo de status ≠ 200: o
+// interpretador recebe status e corpo e classifica (401/403 → auth_failed).
+func TestRegistry_ReadQuota_StatusErro(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		want   domain.QuotaErrorKind
+	}{
+		{401, domain.QuotaErrAuthFailed},
+		{403, domain.QuotaErrAuthFailed},
+		{429, domain.QuotaErrProvider},
+		{500, domain.QuotaErrProvider},
+		{302, domain.QuotaErrProvider},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			r, srv, _ := newTestRegistry(t, "/usages", respond(tc.status, `{"error":"nope"}`))
+			_, err := r.ReadQuota(context.Background(), srv.URL, testKey)
+
+			kind, ok := domain.QuotaErrorKindOf(err)
+			if !ok || kind != tc.want {
+				t.Fatalf("status %d: err = %v, want %s", tc.status, err, tc.want)
+			}
+			var qe *domain.QuotaError
+			errors.As(err, &qe)
+			if qe.Status != tc.status {
+				t.Errorf("Status = %d, want %d", qe.Status, tc.status)
+			}
+			if qe.Source != "fake" || qe.Msg != `{"error":"nope"}` {
+				t.Errorf("Source/Msg = %q/%q; o Registry não deve reescrever o erro do leitor", qe.Source, qe.Msg)
+			}
+		})
+	}
+}
+
+// TestRegistry_ReadQuota_StatusErroSemErroDoLeitor: interpretador que devolve
+// fotografia para um status ≠ 200 é ignorado — falha HTTP nunca vira número.
+func TestRegistry_ReadQuota_StatusErroSemErroDoLeitor(t *testing.T) {
+	srv := httptest.NewServer(respond(503, `{"level":"pro"}`))
+	defer srv.Close()
+	r := NewRegistry(nil, WithHost(hostKey(srv.URL), srv.URL, func(int, []byte) (*domain.QuotaSnapshot, error) {
+		return &domain.QuotaSnapshot{Source: "fake", PlanLabel: "pro"}, nil
+	}))
+
+	snap, err := r.ReadQuota(context.Background(), srv.URL, testKey)
+	if snap != nil {
+		t.Fatalf("status 503 virou fotografia: %+v", snap)
+	}
+	kind, ok := domain.QuotaErrorKindOf(err)
+	if !ok || kind != domain.QuotaErrProvider {
+		t.Fatalf("err = %v, want provider_error", err)
+	}
+	var qe *domain.QuotaError
+	errors.As(err, &qe)
+	if qe.Status != 503 || qe.Msg != `{"level":"pro"}` {
+		t.Errorf("erro defensivo = %+v; want Status 503 e msg sanitizada do corpo", qe)
+	}
+}
+
+// TestRegistry_ReadQuota_Rede: servidor fechado → network_error.
+func TestRegistry_ReadQuota_Rede(t *testing.T) {
+	srv := httptest.NewServer(respond(200, "{}"))
+	url := srv.URL
+	srv.Close()
+	r := NewRegistry(nil, WithHost(hostKey(url), url, echoRead))
+
+	_, err := r.ReadQuota(context.Background(), url, testKey)
+	kind, ok := domain.QuotaErrorKindOf(err)
+	if !ok || kind != domain.QuotaErrNetwork {
+		t.Fatalf("err = %v, want network_error", err)
+	}
+	// O erro de transporte não é propagado (pode trazer a URL).
+	var qe *domain.QuotaError
+	errors.As(err, &qe)
+	if strings.Contains(err.Error(), url) {
+		t.Errorf("erro de rede expôs a URL: %v", err)
+	}
+	if qe.Status != 0 {
+		t.Errorf("Status = %d, want 0 (sem resposta)", qe.Status)
+	}
+}
+
+// TestRegistry_ReadQuota_Timeout: provedor lento → network_error pelo
+// timeout do contexto (WithTimeout).
+func TestRegistry_ReadQuota_Timeout(t *testing.T) {
+	release := make(chan struct{})
+	r, srv, _ := newTestRegistry(t, "/usages", func(w http.ResponseWriter, req *http.Request) {
+		select {
+		case <-release:
+		case <-req.Context().Done():
+		}
+		_, _ = io.WriteString(w, "{}")
+	}, WithTimeout(50*time.Millisecond))
+	defer close(release)
+
+	start := time.Now()
+	_, err := r.ReadQuota(context.Background(), srv.URL, testKey)
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("leitura levou %v; o timeout não foi aplicado", took)
+	}
+	kind, ok := domain.QuotaErrorKindOf(err)
+	if !ok || kind != domain.QuotaErrNetwork {
+		t.Fatalf("err = %v, want network_error (timeout)", err)
+	}
+}
+
+// TestRegistry_ReadQuota_TimeoutRespeitaCaller: um deadline do caller mais
+// curto que o timeout do Registry prevalece.
+func TestRegistry_ReadQuota_TimeoutRespeitaCaller(t *testing.T) {
+	release := make(chan struct{})
+	r, srv, _ := newTestRegistry(t, "/usages", func(w http.ResponseWriter, req *http.Request) {
+		select {
+		case <-release:
+		case <-req.Context().Done():
+		}
+	}, WithTimeout(5*time.Second))
+	defer close(release)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := r.ReadQuota(ctx, srv.URL, testKey)
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("leitura levou %v; o deadline do caller não prevaleceu", took)
+	}
+	if kind, ok := domain.QuotaErrorKindOf(err); !ok || kind != domain.QuotaErrNetwork {
+		t.Fatalf("err = %v, want network_error", err)
+	}
+}
+
+// TestRegistry_ReadQuota_CorpoGrande: 200 acima de MaxBody → malformed, sem
+// chamar o interpretador.
+func TestRegistry_ReadQuota_CorpoGrande(t *testing.T) {
+	var readCalls atomic.Int32
+	srv := httptest.NewServer(respond(200, strings.Repeat("x", 1024)))
+	defer srv.Close()
+	r := NewRegistry(nil,
+		WithHost(hostKey(srv.URL), srv.URL, func(status int, body []byte) (*domain.QuotaSnapshot, error) {
+			readCalls.Add(1)
+			return echoRead(status, body)
+		}),
+		WithMaxBody(256),
+	)
+
+	_, err := r.ReadQuota(context.Background(), srv.URL, testKey)
+	kind, ok := domain.QuotaErrorKindOf(err)
+	if !ok || kind != domain.QuotaErrMalformed {
+		t.Fatalf("err = %v, want malformed_response", err)
+	}
+	if readCalls.Load() != 0 {
+		t.Errorf("interpretador chamado com corpo acima do limite: %d", readCalls.Load())
+	}
+}
+
+// TestRegistry_ReadQuota_CorpoGrandeEmErro: em status ≠ 200 o corpo é
+// truncado para a mensagem e o interpretador ainda classifica o erro.
+func TestRegistry_ReadQuota_CorpoGrandeEmErro(t *testing.T) {
+	var gotLen atomic.Int64
+	r, srv, _ := newTestRegistry(t, "/usages", respond(500, strings.Repeat("y", 64*1024)), WithMaxBody(64))
+	// Substitui o interpretador para medir o corpo recebido.
+	r.hosts[hostKey(srv.URL)] = hostEntry{usageURL: srv.URL, read: func(status int, body []byte) (*domain.QuotaSnapshot, error) {
+		gotLen.Store(int64(len(body)))
+		return echoRead(status, body)
+	}}
+
+	_, err := r.ReadQuota(context.Background(), srv.URL, testKey)
+	if kind, ok := domain.QuotaErrorKindOf(err); !ok || kind != domain.QuotaErrProvider {
+		t.Fatalf("err = %v, want provider_error", err)
+	}
+	if n := gotLen.Load(); n != int64(errorBodyMax) {
+		t.Errorf("corpo passado ao interpretador = %d bytes, want %d", n, errorBodyMax)
+	}
+}
+
+// TestRegistry_ReadQuota_ErroForaDoContrato: erro comum do interpretador vira
+// malformed com mensagem genérica (o texto original pode trazer a chave).
+func TestRegistry_ReadQuota_ErroForaDoContrato(t *testing.T) {
+	srv := httptest.NewServer(respond(200, "{}"))
+	defer srv.Close()
+	r := NewRegistry(nil, WithHost(hostKey(srv.URL), srv.URL, func(int, []byte) (*domain.QuotaSnapshot, error) {
+		return nil, errors.New("boom " + testKey)
+	}))
+
+	_, err := r.ReadQuota(context.Background(), srv.URL, testKey)
+	kind, ok := domain.QuotaErrorKindOf(err)
+	if !ok || kind != domain.QuotaErrMalformed {
+		t.Fatalf("err = %v, want malformed_response", err)
+	}
+	if strings.Contains(err.Error(), testKey) || strings.Contains(err.Error(), "boom") {
+		t.Errorf("texto original propagado: %v", err)
+	}
+}
+
+// TestRegistry_ReadQuota_SnapshotNil: (nil, nil) é erro.
+func TestRegistry_ReadQuota_SnapshotNil(t *testing.T) {
+	srv := httptest.NewServer(respond(200, "{}"))
+	defer srv.Close()
+	r := NewRegistry(nil, WithHost(hostKey(srv.URL), srv.URL, func(int, []byte) (*domain.QuotaSnapshot, error) {
+		return nil, nil
+	}))
+
+	snap, err := r.ReadQuota(context.Background(), srv.URL, testKey)
+	if snap != nil || err == nil {
+		t.Fatalf("esperava erro para (nil, nil); got (%+v, %v)", snap, err)
+	}
+	if kind, ok := domain.QuotaErrorKindOf(err); !ok || kind != domain.QuotaErrMalformed {
+		t.Fatalf("err = %v, want malformed_response", err)
+	}
+}
+
+// TestRegistry_ReadQuota_StatusPreenchido: erro do interpretador sem Status
+// recebe o status HTTP da resposta.
+func TestRegistry_ReadQuota_StatusPreenchido(t *testing.T) {
+	srv := httptest.NewServer(respond(418, "teapot"))
+	defer srv.Close()
+	r := NewRegistry(nil, WithHost(hostKey(srv.URL), srv.URL, func(int, []byte) (*domain.QuotaSnapshot, error) {
+		return nil, &domain.QuotaError{Kind: domain.QuotaErrProvider, Source: "fake", Msg: "sem status"}
+	}))
+
+	_, err := r.ReadQuota(context.Background(), srv.URL, testKey)
+	var qe *domain.QuotaError
+	if !errors.As(err, &qe) || qe.Status != 418 {
+		t.Fatalf("Status = %+v, want 418", qe)
+	}
+}
+
+// TestRegistry_LogSemSegredo prova que a chave nunca aparece nos logs do
+// Registry (sucesso e falha de rede).
+func TestRegistry_LogSemSegredo(t *testing.T) {
+	var logs bytes.Buffer
+	r, srv, _ := newTestRegistry(t, "/usages", respond(200, `{"ok":true}`), WithLogger(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))))
+
+	if _, err := r.ReadQuota(context.Background(), srv.URL, testKey); err != nil {
+		t.Fatalf("ReadQuota: %v", err)
+	}
+	srv.Close()
+	if _, err := r.ReadQuota(context.Background(), srv.URL, testKey); err == nil {
+		t.Fatal("esperava erro de rede após fechar o servidor")
+	}
+
+	out := logs.String()
+	if strings.Contains(out, testKey) {
+		t.Fatalf("SEGREDO VAZOU NO LOG:\n%s", out)
+	}
+	for _, want := range []string{"quota usage response", "quota usage request failed", `"status":200`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log deveria conter %s; logs:\n%s", want, out)
+		}
+	}
+}
+
+// TestStatusError valida a classificação de status e a sanitização da msg.
+func TestStatusError(t *testing.T) {
+	cases := map[int]domain.QuotaErrorKind{
+		401: domain.QuotaErrAuthFailed,
+		403: domain.QuotaErrAuthFailed,
+		400: domain.QuotaErrProvider,
+		404: domain.QuotaErrProvider,
+		429: domain.QuotaErrProvider,
+		500: domain.QuotaErrProvider,
+	}
+	for status, want := range cases {
+		err := statusError(status, []byte("  linha 1\n\tlinha 2  "))
+		if err.Kind != want || err.Status != status {
+			t.Errorf("statusError(%d) = {%s, %d}, want {%s, %d}", status, err.Kind, err.Status, want, status)
+		}
+		if err.Msg != "linha 1 linha 2" {
+			t.Errorf("statusError(%d).Msg = %q, want sanitizada em uma linha", status, err.Msg)
+		}
+		if err.Source != "" {
+			t.Errorf("statusError não deveria preencher Source (papel do interpretador): %q", err.Source)
+		}
+	}
+	if err := statusError(500, nil); err.Msg != "" {
+		t.Errorf("corpo vazio deveria gerar Msg vazia: %q", err.Msg)
+	}
+	if got := statusError(500, []byte(strings.Repeat("z", 1000))).Msg; len(got) > 210 {
+		t.Errorf("Msg longa não foi truncada: %d chars", len(got))
+	}
+}
+
+// TestHostKey valida a extração e canonicalização do host.
+func TestHostKey(t *testing.T) {
+	cases := map[string]string{
+		"https://api.z.ai/api/coding/paas/v4": "api.z.ai",
+		"https://API.KIMI.COM:443/coding/v1":  "api.kimi.com",
+		"http://127.0.0.1:8080":               "127.0.0.1",
+		"http://[::1]:8080/x":                 "::1",
+		"  https://a.com  ":                   "a.com",
+		"a.com":                               "",
+		"":                                    "",
+		"not a url":                           "",
+	}
+	for in, want := range cases {
+		if got := hostKey(in); got != want {
+			t.Errorf("hostKey(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := normalizeHost("Example.COM:8443"); got != "example.com" {
+		t.Errorf("normalizeHost(Example.COM:8443) = %q, want example.com", got)
+	}
+}

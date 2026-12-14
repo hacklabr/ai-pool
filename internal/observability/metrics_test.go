@@ -42,6 +42,12 @@ func TestMetrics_HelpersDoNotPanic(t *testing.T) {
 
 	IncKeyReactivation()
 	IncKeyReactivation()
+
+	IncQuotaRead("zai", "ok")
+	IncQuotaRead("kimi", "auth_failed")
+	IncQuotaRead("", "not_supported")      // source vazia → "unknown"
+	IncQuotaRead("bogus", "network_error") // source inválida → "unknown"
+	IncQuotaRead("zai", "qualquer")        // result inválida → "unknown"
 }
 
 // TestMetrics_SanitizeHelpers valida o comportamento dos sanitizers de labels.
@@ -79,6 +85,55 @@ func TestMetrics_SanitizeHelpers(t *testing.T) {
 	if got := sanitizeDisableReason("xxx"); got != "unknown" {
 		t.Errorf("sanitizeDisableReason(xxx) = %q, want %q", got, "unknown")
 	}
+
+	for _, s := range []string{"zai", "kimi"} {
+		if got := sanitizeQuotaSource(s); got != s {
+			t.Errorf("sanitizeQuotaSource(%s) = %q, want %q", s, got, s)
+		}
+	}
+	if got := sanitizeQuotaSource(""); got != "unknown" {
+		t.Errorf("sanitizeQuotaSource(empty) = %q, want %q", got, "unknown")
+	}
+	if got := sanitizeQuotaSource("deepseek"); got != "unknown" {
+		t.Errorf("sanitizeQuotaSource(deepseek) = %q, want %q (conjunto fechado)", got, "unknown")
+	}
+
+	for _, r := range []string{"ok", "not_supported", "auth_failed", "provider_error", "malformed_response", "network_error"} {
+		if got := sanitizeQuotaResult(r); got != r {
+			t.Errorf("sanitizeQuotaResult(%s) = %q, want %q", r, got, r)
+		}
+	}
+	if got := sanitizeQuotaResult("bogus"); got != "unknown" {
+		t.Errorf("sanitizeQuotaResult(bogus) = %q, want %q", got, "unknown")
+	}
+}
+
+// TestMetrics_IncQuotaRead_SeriesFechadas valida que IncQuotaRead só produz
+// séries do conjunto fechado (source × result) — inclusive com entradas
+// inválidas. CounterVec só oferece lookup não-criador via DeleteLabelValues
+// (que devolve se a série existia e a remove); por isso Reset antes, para o
+// estado global não influenciar a asserção.
+func TestMetrics_IncQuotaRead_SeriesFechadas(t *testing.T) {
+	quotaReadsTotal.Reset()
+	IncQuotaRead("zai", "ok")
+	IncQuotaRead("kimi", "network_error")
+	IncQuotaRead("", "not_supported")
+	IncQuotaRead("qualquer", "tambem_qualquer")
+
+	for _, tc := range []struct{ source, result string }{
+		{"zai", "ok"},
+		{"kimi", "network_error"},
+		{"unknown", "not_supported"},
+		{"unknown", "unknown"},
+	} {
+		if !quotaReadsTotal.DeleteLabelValues(tc.source, tc.result) {
+			t.Errorf("série {%s,%s} deveria existir após IncQuotaRead", tc.source, tc.result)
+		}
+	}
+	// Entradas inválidas NÃO criam séries fora do conjunto.
+	if quotaReadsTotal.DeleteLabelValues("qualquer", "tambem_qualquer") {
+		t.Error("série {qualquer,tambem_qualquer} não deveria existir (labels sanitizadas)")
+	}
 }
 
 // TestMetrics_Itoa testa o fallback de statusLabel para inteiros não cobertos
@@ -110,6 +165,7 @@ func TestMetrics_NamesStable(t *testing.T) {
 		"aipp_tokens_total",
 		"aipp_keys_disabled_total",
 		"aipp_key_reactivations_total",
+		"aipp_quota_reads_total",
 	}
 	for _, name := range expected {
 		// Checa que o descritor foi criado (lookup direto no descritor).
@@ -139,6 +195,10 @@ func TestMetrics_NamesStable(t *testing.T) {
 			if keyReactivationsTotal == nil {
 				t.Errorf("metric %s is nil", name)
 			}
+		case "aipp_quota_reads_total":
+			if quotaReadsTotal == nil {
+				t.Errorf("metric %s is nil", name)
+			}
 		default:
 			t.Errorf("unknown metric name in test: %s", name)
 		}
@@ -146,7 +206,7 @@ func TestMetrics_NamesStable(t *testing.T) {
 
 	// Sanity: se este teste quebrar, ABORT — alguém renomeou métrica sem
 	// atualizar dashboards/alertas.
-	if len(expected) != 6 {
+	if len(expected) != 7 {
 		t.Fatalf("expected metric count drift: %d", len(expected))
 	}
 	_ = strings.TrimSpace // keep import (defensive)
