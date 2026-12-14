@@ -192,6 +192,12 @@ func TestKeyQuotaRoute_Erros(t *testing.T) {
 		{"não suportado", &domain.QuotaError{Kind: domain.QuotaErrNotSupported}, "sem leitura de cota para este provedor"},
 		{"autenticação", &domain.QuotaError{Kind: domain.QuotaErrAuthFailed, Status: 401, Msg: "Invalid Authentication"}, "autenticação recusada pelo provedor"},
 		{"provedor", &domain.QuotaError{Kind: domain.QuotaErrProvider, Status: 503}, "provedor indisponível"},
+		{"provedor sem mensagem com status 200", &domain.QuotaError{Kind: domain.QuotaErrProvider, Status: 200}, "provedor indisponível"},
+		{"provedor com mensagem: sem plano (Z.ai real)", &domain.QuotaError{Kind: domain.QuotaErrProvider, Status: 200, Msg: "当前用户不存在coding plan"}, "erro do provedor: 当前用户不存在coding plan"},
+		{"provedor com mensagem: payload vazio (Kimi real)", &domain.QuotaError{Kind: domain.QuotaErrProvider, Status: 200, Msg: "empty usage payload"}, "erro do provedor: empty usage payload"},
+		{"provedor com mensagem longa é truncada em 80", &domain.QuotaError{Kind: domain.QuotaErrProvider, Msg: strings.Repeat("x", 100)}, "erro do provedor: " + strings.Repeat("x", 80) + "…"},
+		{"provedor com mensagem multibyte truncada por runa", &domain.QuotaError{Kind: domain.QuotaErrProvider, Msg: strings.Repeat("错", 100)}, "erro do provedor: " + strings.Repeat("错", 80) + "…"},
+		{"provedor com mensagem de 80 runas inteiras", &domain.QuotaError{Kind: domain.QuotaErrProvider, Msg: strings.Repeat("y", 80)}, "erro do provedor: " + strings.Repeat("y", 80) + "<"},
 		{"resposta não reconhecida", &domain.QuotaError{Kind: domain.QuotaErrMalformed}, "resposta do provedor não reconhecida"},
 		{"rede", &domain.QuotaError{Kind: domain.QuotaErrNetwork}, "falha de rede"},
 		{"chave inexistente", fmt.Errorf("quota: load key: %w", postgres.ErrNotFound), "chave não encontrada"},
@@ -215,8 +221,9 @@ func TestKeyQuotaRoute_Erros(t *testing.T) {
 			if strings.Contains(body, "0%") || strings.Contains(body, "lido ") {
 				t.Errorf("erro não deveria exibir percentual nem horário de leitura; body=%s", body)
 			}
-			// A mensagem do provedor (Msg) nunca vai para a tela.
-			if strings.Contains(body, "Invalid Authentication") || strings.Contains(body, "kek antiga") {
+			// Msg só vai para a tela no erro do provedor (sanitizada, sem a
+			// chave); nos demais erros, nunca — nem texto interno de infra.
+			if strings.Contains(body, "Invalid Authentication") || strings.Contains(body, "kek antiga") || strings.Contains(body, "\uFFFD") {
 				t.Errorf("mensagem interna/exposta no fragmento: %s", body)
 			}
 			// Botão de tentar de novo continua disponível.
