@@ -1,6 +1,6 @@
 # Jornadas dos usuários — AI Provider Pool (documento vivo)
 
-> Criado em: 2026-08-13 · Última revisão: 2026-08-13
+> Criado em: 2026-08-13 · Última revisão: 2026-12-14 (jornadas 1c, 2.2, 2.5 e 2.7 — cota real dos planos)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo: descreve as jornadas **como existem hoje** no produto.
 > Atores: **Consumidor da API** (role `user`), **Administrador** (role `admin`),
@@ -46,6 +46,10 @@ uma chave de provedor.
    - se o cliente envia `X-Session-Id`/`X-Conversation-ID` (o OpenCode envia),
      a mesma conversa volta à mesma chave → **cache de contexto do provedor**
      (economia); o header `X-Context-Cache: HIT|MISS` confirma.
+   - sem conversa em andamento (sessão nova), o pool prefere a chave com mais
+     folga na leitura da cota real do plano, quando há leitura fresca, e evita
+     a que consta com a janela estourada; a menos usada recentemente (LRU)
+     desempata e é o plano B. Nada disso atrasa o request (RF-16).
 3. Se uma chave falha (quota, auth, 5xx), o failover tenta a próxima
    **transparentemente**, antes de qualquer byte chegar ao cliente.
 4. Erros legítimos do provedor chegam no formato original — o SDK retenta 429
@@ -76,7 +80,8 @@ visibilidade de uso.
      mais exibido.
    - **Testar**: botão "testar" (uma chave ou todas) faz chamada real
      `max_tokens=1` e atualiza status (200 reabilita; 401 → `auth_failed`;
-     429 → `quota_exceeded` com reativação agendada).
+     429 → `quota_exceeded` com reativação agendada — em provedor com leitor
+     de cota, a data é corrigida em segundo plano pela renovação real, RF-15).
 3. **Convidar usuário:** em Usuários → criar convite (só o username) → copiar o
    comando `curl | bash` exibido uma única vez → enviar ao usuário. Acompanha
    status pending/used; revoga convites não usados (expiram em 24 h).
@@ -85,8 +90,15 @@ visibilidade de uso.
    desabilitar a si mesmo); listar/revogar tokens de qualquer usuário.
 5. **Acompanhar saúde do pool:** tela de Chaves mostra estados
    `enabled / auto_disabled / manual_disabled`, motivo, contadores de erro e
-   `disabled_until`; pode forçar disable/enable. Chaves se auto-desabilitam
-   (5 erros/2 min) e reativam sozinhas na data certa (scheduler 30 s + lazy).
+   `disabled_until`, e, por chave, a linha **"cota no provedor"** (janelas 5h,
+   semanal, mensal e as demais que o provedor informar, % usado, quando
+   renova, plano e horário da leitura — carregada sob demanda, com botão
+   atualizar; em provedor sem leitura ou com falha aparece um texto, nunca 0%;
+   RF-14); pode forçar disable/enable. Chaves se auto-desabilitam (5 erros/2
+   min) ou saem do pool antes do primeiro erro quando a leitura periódica vê a
+   janela estourada (RF-17); em provedores com leitor, a data de desbloqueio é
+   corrigida para a renovação real (RF-15) e reativam sozinhas na data certa
+   (scheduler 30 s + lazy).
 6. **Uso e custos:** Dashboard com KPIs (requests, tokens, **cached_tokens** —
    economia de cache, erros) e gráficos por usuário/provedor/modelo em janela
    de tempo. (Custo em dólar: pavimentado, ainda não calculado — ROADMAP.)
@@ -95,8 +107,11 @@ visibilidade de uso.
    usuário, chave de provedor, provedor e modelo — KPIs, série temporal e
    breakdowns por usuário/chave/modelo. Janela limitada à retenção dos logs
    (90 dias); visões de longo prazo usam o Dashboard (rollups).
-7. **Auditoria:** tela append-only com filtros — hoje cobre apenas ações de
-   convites (cobertura parcial é dívida conhecida).
+7. **Auditoria:** tela append-only com filtros — cobre ações de convites e as
+   transições de chave (`provider_key.auto_disable`, `.manual_disable`,
+   `.manual_enable`, `.reactivate`, `.test_disable`, `.quota_adjust`; a leitura
+   da cota real marca a origem com `trigger: quota_api | quota_poll`); CRUDs
+   ainda não auditam (cobertura parcial é dívida conhecida).
 
 ## Jornada 3 — Operador de plataforma (deploy e operação)
 

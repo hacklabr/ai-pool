@@ -153,33 +153,34 @@ usado, quando renova, o nome do plano e o horário da leitura, carregada sob
 demanda e com botão de atualizar. Falhas aparecem como texto (provedor sem
 leitura, autenticação recusada, provedor indisponível, resposta não
 reconhecida, rede), nunca como 0%. A última leitura de cada chave fica em
-memória por até `AIPP_QUOTA_SNAPSHOT_TTL` (15m por padrão) e cada consulta
-tem no máximo `AIPP_QUOTA_READ_TIMEOUT` (8s por padrão); a estimativa local do
-ciclo continua como plano B para provedores sem leitura.
+memória e é reaproveitada por até `AIPP_QUOTA_SNAPSHOT_TTL` (15m por padrão);
+cada consulta tem no máximo `AIPP_QUOTA_READ_TIMEOUT` (8s por padrão). A
+estimativa local do ciclo continua como plano B para provedores sem leitura.
 
-Depois de uma desativação por cota (auto-disable ou teste de chaves com 429), a
-data de desbloqueio gravada é provisória (texto do erro ou espera progressiva)
-e é corrigida em segundo plano pela renovação real da janela esgotada, lida na
-mesma API — nunca no caminho do request. A leitura vence o texto do erro, que
-vence a espera; várias janelas esgotadas → vale a renovação mais tardia; data
-no passado ou acima de 35 dias é ignorada, e falha na leitura mantém a data
-provisória. `AIPP_QUOTA_UNLOCK_ENABLED` (`true` por padrão) desliga o
-comportamento.
+A mesma leitura alimenta três comportamentos do pool, sempre com o
+comportamento anterior como plano B:
 
-A mesma leitura orienta a escolha de chave para **sessão nova** — vai para a
-de mais folga, com o LRU como desempate e plano B; sessão em andamento
-continua na mesma chave. Liga-se por `AIPP_QUOTA_SELECT_ENABLED` (ligada por
-padrão) e o corte de "chave cheia" ajusta-se com `AIPP_QUOTA_SELECT_SKIP_PCT`
-(100 por padrão; 50..100).
-
-A mesma leitura alimenta a **desativação antecipada**: uma tarefa periódica
-(`AIPP_QUOTA_POLL_INTERVAL`, 5m por padrão; `0` desliga) relê a cota de cada
-chave de provedor com leitor, com até `AIPP_QUOTA_POLL_CONCURRENCY` leituras
-em paralelo (4 por padrão), e tira do pool, antes do primeiro erro, a chave
-ativa cuja janela estourou — a data de desbloqueio é a renovação real
-informada pelo provedor. Chave já desativada por cota tem a data corrigida
-quando a janela renova; leitura recusada ou falha nunca muda o estado de uma
-chave.
+- **Desbloqueio.** Depois de uma desativação por cota (auto-disable ou teste
+  de chaves com 429), a data de desbloqueio gravada é provisória (texto do
+  erro ou espera progressiva) e é corrigida em segundo plano pela renovação
+  real da janela esgotada, lida na mesma API. A leitura vence o texto do
+  erro, que vence a espera; várias janelas esgotadas → vale a renovação mais
+  tardia; data no passado ou acima de 35 dias é ignorada, e falha na leitura
+  mantém a data provisória. `AIPP_QUOTA_UNLOCK_ENABLED` (`true` por padrão)
+  desliga o comportamento.
+- **Escolha de chave.** Sessão **nova** vai para a chave de mais folga, com o
+  LRU como desempate e plano B; sessão em andamento continua na mesma chave.
+  Liga-se por `AIPP_QUOTA_SELECT_ENABLED` (ligada por padrão) e o corte de
+  "chave cheia" ajusta-se com `AIPP_QUOTA_SELECT_SKIP_PCT` (100 por padrão;
+  50..100).
+- **Desativação antecipada.** Uma tarefa periódica
+  (`AIPP_QUOTA_POLL_INTERVAL`, 5m por padrão; `0` desliga) relê a cota de
+  cada chave de provedor com leitor, com até `AIPP_QUOTA_POLL_CONCURRENCY`
+  leituras em paralelo (4 por padrão), e tira do pool, antes do primeiro
+  erro, a chave ativa cuja janela estourou — a data de desbloqueio é a
+  renovação real informada pelo provedor. Chave já desativada por cota tem a
+  data corrigida quando a janela renova; leitura recusada ou falha nunca muda
+  o estado de uma chave.
 
 ---
 
