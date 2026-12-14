@@ -919,6 +919,69 @@ func (r *UsageLogRepo) QueryKeyUsageInWindow(
 	return out, rows.Err()
 }
 
+// UserTokenWindows é o total de tokens (prompt + completion) de um usuário em
+// três janelas móveis terminando agora: 24h, 7d e 30d (issue #59, RF-14).
+type UserTokenWindows struct {
+	Tokens24h int64
+	Tokens7d  int64
+	Tokens30d int64
+}
+
+// QueryUserTokenWindows soma, por usuário, os tokens (prompt + completion) nas
+// janelas [now-24h, now), [now-7d, now) e [now-30d, now) em UMA query sobre
+// usage_logs — sem consulta por usuário (issue #59, RF-14).
+//
+// Lê logs, não rollups: janelas móveis exatas (24h móvel ≠ bucket horário), a
+// retenção de 90d cobre os 30d e é a mesma fonte da página de chaves e do
+// painel de estatísticas. FILTER só se liga a UM agregado — por isso a soma
+// prompt+completion vai DENTRO do SUM(...); `(SUM(a)+SUM(b)) FILTER (...)` é
+// erro de sintaxe no PostgreSQL. COALESCE por linha porque prompt_tokens e
+// completion_tokens são nullable; COALESCE fora do SUM porque um grupo sem
+// linhas na janela do FILTER devolve NULL.
+//
+// Coberta por idx_usage_logs_time (organization_id, created_at) + pruning de
+// partições por created_at. Usuário sem uso no período fica AUSENTE do mapa
+// (zero implícito — mesmo contrato de QueryKeyUsageInWindow).
+func (r *UsageLogRepo) QueryUserTokenWindows(ctx context.Context, orgID int64, now time.Time) (map[int64]UserTokenWindows, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	// Ordem dos placeholders: $1 org, $2 início 30d, $3 início 7d, $4 início
+	// 24h, $5 fim comum das janelas (now, exclusivo).
+	const q = `SELECT user_id,
+		COALESCE(SUM(COALESCE(prompt_tokens,0)+COALESCE(completion_tokens,0)), 0),
+		COALESCE(SUM(COALESCE(prompt_tokens,0)+COALESCE(completion_tokens,0)) FILTER (WHERE created_at >= $3), 0),
+		COALESCE(SUM(COALESCE(prompt_tokens,0)+COALESCE(completion_tokens,0)) FILTER (WHERE created_at >= $4), 0)
+	FROM usage_logs
+	WHERE organization_id = $1 AND created_at >= $2 AND created_at < $5
+	GROUP BY user_id`
+	rows, err := r.pool.Query(ctx, q,
+		orgID,
+		now.Add(-30*24*time.Hour),
+		now.Add(-7*24*time.Hour),
+		now.Add(-24*time.Hour),
+		now,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("UsageLogRepo.QueryUserTokenWindows: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[int64]UserTokenWindows)
+	for rows.Next() {
+		var userID int64
+		var w UserTokenWindows
+		if err := rows.Scan(&userID, &w.Tokens30d, &w.Tokens7d, &w.Tokens24h); err != nil {
+			return nil, fmt.Errorf("UsageLogRepo.QueryUserTokenWindows scan: %w", err)
+		}
+		out[userID] = w
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("UsageLogRepo.QueryUserTokenWindows: %w", err)
+	}
+	return out, nil
+}
+
 // HourlyRow é um ponto da série horária (para o gráfico de utilização por hora).
 type HourlyRow struct {
 	BucketHour   time.Time

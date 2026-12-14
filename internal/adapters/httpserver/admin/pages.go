@@ -213,11 +213,18 @@ func (a *App) handlePageMyUsage(w http.ResponseWriter, r *http.Request) {
 
 // --- Admin: Usuários --------------------------------------------------------
 
+// usersContent é o payload da página de usuários (handlePageAdminUsers).
+type usersContent struct {
+	Users   []userListRow     // linhas já ordenadas (sortUsersRows)
+	Columns []usersSortColumn // cabeçalhos ordenáveis pré-computados (a ordem mora na URL)
+}
+
 // handlePageAdminUsers renderiza a gestão de usuários (CRUD admin).
 //
-// Lista todos os usuários da org (sem password_hash). Inline edit via HTMX:
-// PATCH /api/web/admin/users/{id}/status para habilitar/desabilitar. Criação
-// via modal HTMX: POST /api/web/admin/users.
+// Lista todos os usuários da org (sem password_hash) com os tokens 24h/7d/30d
+// de cada um (issue #59, RF-14), ordenados pela URL (?sort=&order=; padrão
+// Usuário A→Z). Inline edit via HTMX: PATCH /api/web/admin/users/{id}/status
+// para habilitar/desabilitar. Criação via modal HTMX: POST /api/web/admin/users.
 func (a *App) handlePageAdminUsers(w http.ResponseWriter, r *http.Request) {
 	if !a.requireRenderer(w) {
 		return
@@ -228,10 +235,8 @@ func (a *App) handlePageAdminUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	type usersContent struct {
-		Users []userAdminListItem
-	}
-	content := usersContent{}
+	spec := parseUsersSort(r)
+	content := usersContent{Columns: usersSortColumnsFor(spec)}
 
 	rows, err := a.pool.Query(r.Context(), `
 		SELECT id, organization_id, username, role, status, disabled_at, created_at, updated_at, last_login_at
@@ -245,10 +250,27 @@ func (a *App) handlePageAdminUsers(w http.ResponseWriter, r *http.Request) {
 			var lastLogin *time.Time
 			if err := rows.Scan(&u.ID, &u.OrgID, &u.Username, &u.Role, &u.Status, &u.DisabledAt, &u.CreatedAt, &u.UpdatedAt, &lastLogin); err == nil {
 				u.LastLogin = lastLogin
-				content.Users = append(content.Users, u)
+				content.Users = append(content.Users, userListRow{userAdminListItem: u})
 			}
 		}
 	}
+
+	// Tokens 24h/7d/30d por usuário em UMA query agregada (issue #59, RF-14).
+	// Tolerante: repo ausente ou erro de DB → zeros, sem 500 (padrão das
+	// outras páginas). Usuário fora do mapa fica em zero.
+	if a.usageRepo != nil && len(content.Users) > 0 {
+		if windows, err := a.usageRepo.QueryUserTokenWindows(r.Context(), sess.OrgID, time.Now()); err == nil {
+			for i := range content.Users {
+				if w, ok := windows[content.Users[i].ID]; ok {
+					content.Users[i].Tokens24h = w.Tokens24h
+					content.Users[i].Tokens7d = w.Tokens7d
+					content.Users[i].Tokens30d = w.Tokens30d
+				}
+			}
+		}
+	}
+
+	sortUsersRows(content.Users, spec)
 
 	data := a.basePageData(r, "Usuários — AI Provider Pool", "users")
 	data.Content = content

@@ -22,6 +22,17 @@ func insertUsageLog(ctx context.Context, pool *pgxpool.Pool, orgID, keyID int64,
 	return err
 }
 
+// insertUsageLogForUser insere uma linha de usage_logs com user_id explícito
+// (FK lógica — token/provider/key não precisam existir). prompt/completion
+// aceitam nil para exercitar o COALESCE por linha. Retorna erro do INSERT.
+func insertUsageLogForUser(ctx context.Context, pool *pgxpool.Pool, orgID, userID int64, prompt, completion any, createdAt time.Time) error {
+	const q = `INSERT INTO usage_logs
+		(organization_id, user_id, token_id, provider_id, key_id, model, prompt_tokens, completion_tokens, cached_tokens, status_code, created_at)
+	VALUES ($1, $2, 1, 1, 1, 'glm-4.6', $3, $4, 0, 200, $5)`
+	_, err := pool.Exec(ctx, q, orgID, userID, prompt, completion, createdAt)
+	return err
+}
+
 // TestUsageLogRepo_QueryKeyUsageInWindow valida a soma por chave numa janela
 // [from, to) (issue #20, RF-02): batching de várias chaves em UMA query,
 // exclusão dos limites (>= from, < to) e isolamento por org. Requer
@@ -95,6 +106,84 @@ func TestUsageLogRepo_QueryKeyUsageInWindow(t *testing.T) {
 	empty, err := repo.QueryKeyUsageInWindow(ctx, 1, nil, from, now)
 	if err != nil || len(empty) != 0 {
 		t.Errorf("batch vazio: got %v err=%v, want mapa vazio sem erro", empty, err)
+	}
+}
+
+// TestUsageLogRepo_QueryUserTokenWindows valida as três janelas móveis de
+// tokens por usuário em UMA query (issue #59, RF-14): 24h ⊂ 7d ⊂ 30d com
+// valores distintos por janela, limite exclusivo em now, COALESCE por linha
+// (prompt NULL), isolamento por org e ausência do mapa para quem não tem uso
+// nas janelas. Requer AIPP_TEST_DB.
+func TestUsageLogRepo_QueryUserTokenWindows(t *testing.T) {
+	dsn := os.Getenv("AIPP_TEST_DB")
+	if dsn == "" {
+		t.Skip("AIPP_TEST_DB não definido; pulando teste de integração")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if err := execRaw(ctx, dsn, `DROP SCHEMA public CASCADE; CREATE SCHEMA public;`); err != nil {
+		t.Fatalf("setup drop: %v", err)
+	}
+	if err := RunMigrations(ctx, dsn, migrations.FS); err != nil {
+		t.Fatalf("run migrations: %v", err)
+	}
+
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool: %v", err)
+	}
+	defer pool.Close()
+
+	repo := NewUsageLogRepo(pool)
+
+	now := time.Now().UTC()
+	day := 24 * time.Hour
+	logs := []struct {
+		user               int64
+		prompt, completion any
+		at                 time.Time
+	}{
+		// Usuário 1: uma linha em cada janela (soma distinta por janela).
+		{1, 100, 50, now.Add(-2 * time.Hour)}, // 24h + 7d + 30d → 150
+		{1, 1000, 500, now.Add(-3 * day)},     // 7d + 30d → +1500
+		{1, nil, 5000, now.Add(-20 * day)},    // só 30d → +5000 (prompt NULL = 0)
+		{1, 7, 7, now},                        // exatamente em now → FORA (< now)
+		// Usuário 2: uso só FORA das janelas → ausente do mapa.
+		{2, 999, 999, now.Add(-40 * day)},
+		// Usuário 3: nenhum log → ausente do mapa.
+		// Usuário 4: uso só na janela de 7d → 24h = 0.
+		{4, 10, 5, now.Add(-3 * day)},
+	}
+	for _, l := range logs {
+		if err := insertUsageLogForUser(ctx, pool, 1, l.user, l.prompt, l.completion, l.at); err != nil {
+			t.Fatalf("insert user %d: %v", l.user, err)
+		}
+	}
+	// Outra org com o mesmo user_id — não pode vazar.
+	if err := insertUsageLogForUser(ctx, pool, 2, 1, 500, 500, now.Add(-time.Hour)); err != nil {
+		t.Fatalf("insert outra org: %v", err)
+	}
+
+	got, err := repo.QueryUserTokenWindows(ctx, 1, now)
+	if err != nil {
+		t.Fatalf("QueryUserTokenWindows: %v", err)
+	}
+
+	if len(got) != 2 {
+		t.Fatalf("usuários retornados = %d, want 2 (usuários 1 e 4; sem uso não contam)", len(got))
+	}
+	if u := got[1]; u.Tokens24h != 150 || u.Tokens7d != 1650 || u.Tokens30d != 6650 {
+		t.Errorf("user 1 = %+v, want 24h=150 7d=1650 30d=6650", u)
+	}
+	if u := got[4]; u.Tokens24h != 0 || u.Tokens7d != 15 || u.Tokens30d != 15 {
+		t.Errorf("user 4 = %+v, want 24h=0 7d=15 30d=15", u)
+	}
+	for _, id := range []int64{2, 3} {
+		if _, ok := got[id]; ok {
+			t.Errorf("user %d sem uso nas janelas não deve aparecer no mapa", id)
+		}
 	}
 }
 
