@@ -184,13 +184,17 @@ func main() {
 		routingEngine domain.RoutingEngine
 		scheduler     *routing.ReactivationScheduler
 		schedCancel   context.CancelFunc
+		// routingLRU é o mesmo LRU em memória do engine — o poller de cota
+		// (#42) o notifica ao tirar uma chave do pool antes do primeiro erro.
+		routingLRU domain.LRUStore
 	)
 	if pool != nil {
-		engine, engScheduler, _, engCancel := buildRoutingEngine(cfg, logger, pool, quotaUnlock) // (#40): LRU store descartado aqui; issue irmã usa depois
+		engine, engScheduler, engLRU, engCancel := buildRoutingEngine(cfg, logger, pool, quotaUnlock)
 		keyResolver = engine
 		routingEngine = engine
 		scheduler = engScheduler
 		schedCancel = engCancel
+		routingLRU = engLRU
 		// (#41) Sessão nova escolhe a chave com mais folga na leitura da cota
 		// real (RF-16); sessão existente continua na chave da afinidade.
 		if cfg.QuotaSelectEnabled && quotaView != nil {
@@ -373,7 +377,8 @@ func main() {
 	// Tarefa periódica (RF-17): relê a cota de cada chave de provedor com
 	// leitor, mantém a view fresca (painel + escolha de chave) e tira do pool,
 	// antes do primeiro erro, a chave cuja janela estourou. O repositório de
-	// chaves serve como fonte (ListAll) e como destino das transições.
+	// chaves serve como fonte (ListAll) e como destino das transições; o LRU
+	// do engine recebe a notificação para descartar a chave das candidatas.
 	// AIPP_QUOTA_POLL_INTERVAL=0 desliga a tarefa.
 	var quotaPoller *quota.Poller
 	if pool != nil && quotaService != nil && cfg.QuotaPollInterval > 0 {
@@ -383,7 +388,7 @@ func main() {
 			keyRepo,
 			postgres.NewProviderRepo(pool),
 			keyRepo,
-			nil, // (#42) lru: notificação direta fica para o ajuste pós-integração; o motor descarta o candidato vencido na próxima escolha
+			routingLRU,
 			postgres.NewKeyTransitionAuditorAdapter(postgres.NewAuditRepo(pool)),
 			domain.OrganizationID(cfg.DefaultOrgID),
 			quota.PollerConfig{Interval: cfg.QuotaPollInterval, Concurrency: cfg.QuotaPollConcurrency},
