@@ -81,8 +81,9 @@ func ptrString(s string) *string { return &s }
 
 // RecordProxyUsage é a forma EXPORTADA de registro de uso, usada pelo wrapper
 // failover (pacote failover) para registrar o resultado FINAL enviado ao
-// cliente. O chain chama HandleResponse no máximo uma vez (só na tentativa que
-// produz a resposta ao cliente), então não há dupla contagem.
+// cliente. Com o failover pré-commit (#43) o chain chama HandleResponse uma
+// vez por tentativa que chega a 2xx; o wrapper só chama este método quando a
+// resposta foi entregue (committed), então não há dupla contagem.
 //
 // Diferente de recordUsage, recebe providerID/keyID do KeyResolution (para
 // alimentar os rollups por provedor no dashboard). tok é omitido (nil) — o

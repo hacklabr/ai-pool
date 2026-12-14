@@ -8,24 +8,25 @@
     </div>
   </div>
 
-  {{/* KPIs pessoais — sempre renderizados (com IDs) p/ o JS atualizar. */}}
+  {{/* KPIs pessoais — sempre renderizados (com IDs) p/ o JS atualizar.
+       Tokens em MILHÕES (MTokens) — legibilidade; valor exato no title. */}}
   <div class="o-grid o-grid--stats">
     <div class="c-stat-card">
       <span class="c-stat-card__label">Minhas requisições</span>
       <span class="c-stat-card__value" id="kpi-requests">{{if $c.Totals}}{{fmtNumber $c.Totals.RequestCount}}{{else}}0{{end}}</span>
     </div>
     <div class="c-stat-card c-stat-card--featured">
-      <span class="c-stat-card__label">Tokens economizados</span>
-      <span class="c-stat-card__value" id="kpi-cached">{{if $c.Totals}}{{fmtNumber $c.Totals.CachedTokens}}{{else}}0{{end}}</span>
+      <span class="c-stat-card__label">MTokens economizados</span>
+      <span class="c-stat-card__value" id="kpi-cached" title="{{if $c.Totals}}{{fmtNumber $c.Totals.CachedTokens}} tokens{{else}}0 tokens{{end}}">{{if $c.Totals}}{{fmtMTokens $c.Totals.CachedTokens}}{{else}}0{{end}}</span>
       <span class="c-stat-card__hint">via cache de contexto</span>
     </div>
     <div class="c-stat-card">
-      <span class="c-stat-card__label">Tokens consumidos</span>
-      <span class="c-stat-card__value" id="kpi-total">{{if $c.Totals}}{{fmtNumber $c.Totals.TotalTokens}}{{else}}0{{end}}</span>
+      <span class="c-stat-card__label">MTokens consumidos</span>
+      <span class="c-stat-card__value" id="kpi-total" title="{{if $c.Totals}}{{fmtNumber $c.Totals.TotalTokens}} tokens{{else}}0 tokens{{end}}">{{if $c.Totals}}{{fmtMTokens $c.Totals.TotalTokens}}{{else}}0{{end}}</span>
     </div>
     <div class="c-stat-card">
-      <span class="c-stat-card__label">Tokens não cacheados</span>
-      <span class="c-stat-card__value" id="kpi-noncached">{{if $c.Totals}}{{fmtNumber $c.Totals.NonCachedTokens}}{{else}}0{{end}}</span>
+      <span class="c-stat-card__label">MTokens não cacheados</span>
+      <span class="c-stat-card__value" id="kpi-noncached" title="{{if $c.Totals}}{{fmtNumber $c.Totals.NonCachedTokens}} tokens{{else}}0 tokens{{end}}">{{if $c.Totals}}{{fmtMTokens $c.Totals.NonCachedTokens}}{{else}}0{{end}}</span>
       <span class="c-stat-card__hint">total − em cache</span>
     </div>
     <div class="c-stat-card" id="kpi-errors-card">
@@ -36,7 +37,7 @@
 
   {{/* Distribuição por modelo — canvas sempre presente (JS desenha/ atualiza). */}}
   <div class="c-chart-card">
-    <h3 class="c-chart-card__title">Distribuição por modelo</h3>
+    <h3 class="c-chart-card__title">Distribuição por modelo (MTokens)</h3>
     <div id="my-usage-chart" class="c-chart-card__canvas"></div>
   </div>
 
@@ -48,14 +49,19 @@
   </div>
 </div>
 
-{{/* Série inicial server-rendered (primeira pintura) — JS assume a partir daqui. */}}
+{{/* Série inicial server-rendered (primeira pintura) — JS assume a partir daqui.
+     O value embutido é o número CRU de tokens; a divisão por 1e6 (MTokens) é
+     feita no JS — a saída pt-BR de fmtMTokens nunca é literal numérico. */}}
 <script id="my-usage-initial" type="application/json">[{{range $i, $row := $c.SeriesByModel}}{{if $i}},{{end}}{"name":"{{$row.GroupKey}}","value":{{$row.TotalTokens}}}{{end}}]</script>
 <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"
         integrity="sha384-Mx5lkUEQPM1pOJCwFtUICyX45KNojXbkWdYhkKUKsbv391mavbfoAmONbzkgYPzR"
         crossorigin="anonymous"></script>
 <script>
 (function() {
+  // nf: inteiros pt-BR (requisições, erros, valor exato no title).
+  // nfM: MTokens com até 1 casa decimal (tokens / 1e6 — divisão sempre no JS).
   const nf = new Intl.NumberFormat('pt-BR');
+  const nfM = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 1 });
   const $ = (id) => document.getElementById(id);
   let chart = null;
   let pollTimer = null;
@@ -66,7 +72,8 @@
     const el = $('my-usage-chart');
     if (!el) return;
     chart = echarts.init(el);
-    const initial = JSON.parse(($('my-usage-initial') || {}).textContent || '[]');
+    const initial = JSON.parse(($('my-usage-initial') || {}).textContent || '[]')
+      .map(r => ({ name: r.name, value: r.value / 1e6 }));
     renderChart(initial);
     window.addEventListener('resize', () => chart && chart.resize());
   }
@@ -83,7 +90,8 @@
     }
     chart.setOption({
       title: null,
-      tooltip: { trigger: 'item', formatter: '{b}: {c} ({d}%)' },
+      tooltip: { trigger: 'item',
+        formatter: (p) => p.name + ': ' + nfM.format(p.value) + ' M (' + p.percent + '%)' },
       series: [{
         type: 'pie', radius: ['40%', '70%'],
         label: { show: true, formatter: '{b}\n{d}%' },
@@ -97,15 +105,22 @@
     if (d.totals) {
       const t = d.totals;
       if ($('kpi-requests')) $('kpi-requests').textContent = nf.format(t.request_count || 0);
-      if ($('kpi-cached')) $('kpi-cached').textContent = nf.format(t.cached_tokens || 0);
-      if ($('kpi-total')) $('kpi-total').textContent = nf.format(t.total_tokens || 0);
-      if ($('kpi-noncached')) $('kpi-noncached').textContent = nf.format(t.non_cached_tokens || 0);
+      // KPIs de tokens em MTokens; o valor exato (tokens) vai no title.
+      const setM = (id, raw) => {
+        const el = $(id);
+        if (!el) return;
+        el.textContent = nfM.format((raw || 0) / 1e6);
+        el.title = nf.format(raw || 0) + ' tokens';
+      };
+      setM('kpi-cached', t.cached_tokens);
+      setM('kpi-total', t.total_tokens);
+      setM('kpi-noncached', t.non_cached_tokens);
       if ($('kpi-errors')) $('kpi-errors').textContent = nf.format(t.error_count || 0);
       const card = $('kpi-errors-card');
       if (card) card.classList.toggle('c-stat-card--danger', (t.error_count || 0) > 0);
     }
     if (d.series_by_model) {
-      renderChart(d.series_by_model.map(r => ({ name: r.group_key, value: r.total_tokens })));
+      renderChart(d.series_by_model.map(r => ({ name: r.group_key, value: r.total_tokens / 1e6 })));
     }
     lastUpdate = Date.now();
     updateLiveTag();
