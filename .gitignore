@@ -58,3 +58,6 @@ coverage.html
 # Mesa SQLite WAL files
 .mesa/state.db-shm
 .mesa/state.db-wal
+
+# Dump local do banco de produção — nunca versionar
+/dump.sql
