@@ -431,3 +431,23 @@
 - **Reference document updated:** `docs/reference/prd.md` (RF-14 e RF-18);
   `docs/reference/architecture.md` §2 e §4; `docs/reference/jornadas.md`
   (Jornada 2, item 5).
+
+## Deviation 21 — Ordem de merge invertida: o PR da #60 entrou primeiro e trouxe a pilha inteira
+- **Planned:** a ordem publicada nos PRs — #50 (fundação) → #52 (#40) → #53
+  (#41) → #54 (#42) → #62 (#60) → #56 (documentação), cada PR com o seu merge
+  próprio.
+- **Implemented:** o PR #62 foi mergeado primeiro (`12c14a4`), trazendo os
+  commits das cinco issues. O GitHub marcou #50 e #54 como mergeados por
+  contenção; #52 e #53 ficaram com o estado "fechado" (sem merge próprio), com
+  todo o conteúdo na `main`.
+- **Reason:** ao "Atualizar branch" de #52 e #53 para renovar o CI, a `main`
+  revelou uma colisão de símbolo — `groupThousands` da #44 em `templates.go` ×
+  o nosso em `key_quota.go` — presente em TODOS os ramos da pilha. As
+  checagens verdes de #50 e #54 eram de uma junção antiga com a `main` e não
+  provavam que a `main` ficaria verde. O ramo da #60 era a única árvore com a
+  pilha inteira, a `main` integrada e a deduplicação, verificada por inteiro.
+  Decisão do facilitador, dentro da autorização do humano ("concluindo faça
+  merge de tudo na main", 2026-12-14).
+- **Decision registered at:** épico #38; PRs #50, #52, #53, #54 e #62.
+- **Reference document updated:** este registro; os PRs #52 e #53 recebem
+  comentário de rastreio.
