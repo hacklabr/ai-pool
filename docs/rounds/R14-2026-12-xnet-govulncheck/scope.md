@@ -15,6 +15,10 @@ minimal
   v0.62.0 → v0.64.0, corrigindo GO-2026-7051 (consumo excessivo de CPU no
   processamento IDNA do `net/http`), acusada pelo `govulncheck` com traço
   chamado a partir de `internal/usage/collector.go:100`. Nenhum código alterado.
+- Go 1.26.11 → 1.26.12 (`go.mod` + `Dockerfile`), corrigindo na stdlib as cinco
+  vulnerabilidades GO-2026-7051, GO-2026-7052, GO-2026-7049, GO-2026-7039
+  (`mime/multipart`) e GO-2026-7037 (demais em `net/http`). Nenhum código de
+  aplicação alterado.
 
 ## Requirements discontinued
 - (nenhum)
@@ -41,3 +45,13 @@ Espelhados na issue #45.
   veredito por critério e reconciliação registrados no ato. Merge é do humano.
 - **scope.md commitado na branch da issue** (não na `main`): a `main` está com o
   gate vermelho justamente pela vulnerabilidade que esta rodada corrige.
+- **Bump do Go incluído no hotfix**: GO-2026-7051, GO-2026-7052, GO-2026-7049,
+  GO-2026-7039 e GO-2026-7037 são vulnerabilidades da stdlib corrigidas somente
+  no Go 1.26.12. Como `go.mod` e `Dockerfile` pinavam Go 1.26.11, a imagem de
+  produção continuaria vulnerável sem atualizar ambos (precedente: d769e78).
+- **Gate executado com `GOTOOLCHAIN=go1.26.12`**: o gosec v2.27.1 não lê export
+  data v5 do Go 1.27 instalado na máquina; nesse ambiente, a análise fica
+  degradada com 200 erros de import e exit 1. Com o toolchain do `go.mod`, a
+  análise é completa e nenhum check foi desativado. Candidata para retro:
+  alinhar Makefile/tooling ao Go local ou atualizar o gosec quando houver
+  release compatível com export data v5.
