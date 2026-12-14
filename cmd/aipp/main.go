@@ -157,6 +157,25 @@ func main() {
 		)
 	}
 
+	// === Desbloqueio pela leitura (RF-15, #40) ===
+	// Depois de uma desativação por cota (auto-disable ou teste de chaves com
+	// 429), a data gravada é provisória: texto do erro ou espera progressiva.
+	// Este corretor lê a cota real em segundo plano e ajusta a data para a
+	// renovação informada pelo provedor — nunca bloqueia o request. Mesma
+	// instância para o routing engine e o teste de chaves; interruptor
+	// AIPP_QUOTA_UNLOCK_ENABLED.
+	var quotaUnlock *routing.QuotaUnlockCorrector
+	// (#40) construído só com DB, interruptor ligado e serviço de leitura.
+	if pool != nil && cfg.QuotaUnlockEnabled && quotaService != nil {
+		quotaUnlock = routing.NewQuotaUnlockCorrector( // (#40) adapter: quota.Resolver + KeyRepo.AdjustAutoDisabled + audit
+			quota.NewResolver(quotaService),
+			postgres.NewKeyRepo(pool),
+			postgres.NewKeyTransitionAuditorAdapter(postgres.NewAuditRepo(pool)),
+			logger,
+			routing.WithQuotaUnlockTimeout(cfg.QuotaReadTimeout),
+		)
+	}
+
 	// === Routing Engine (F5) ===
 	// Substitui o KeyResolver mínimo do F3 por LRU + Afinidade + Auto-disable +
 	// Scheduler de reativação. Se pool==nil (dev sem DB), usa stub deny-by-default.
@@ -167,7 +186,7 @@ func main() {
 		schedCancel   context.CancelFunc
 	)
 	if pool != nil {
-		engine, engScheduler, engCancel := buildRoutingEngine(cfg, logger, pool)
+		engine, engScheduler, _, engCancel := buildRoutingEngine(cfg, logger, pool, quotaUnlock) // (#40): LRU store descartado aqui; issue irmã usa depois
 		keyResolver = engine
 		routingEngine = engine
 		scheduler = engScheduler
@@ -292,6 +311,11 @@ func main() {
 		// mesma instância do serviço (mesma view em memória).
 		if quotaService != nil {
 			adminApp.SetKeyQuotaService(quotaService)
+			// (#40) desbloqueio pela leitura no teste de chaves (429) — mesmo
+			// corretor do auto-disable.
+			if quotaUnlock != nil {
+				adminApp.SetQuotaUnlockCorrector(quotaUnlock)
+			}
 		}
 		// F8: injeta templates HTML (embed.FS do pacote web) e estáticos.
 		// Em caso de erro de parse, loga mas NÃO derruba o startup — handlers
@@ -779,14 +803,18 @@ func newKeyResolver(pool *pgxpool.Pool, logger *slog.Logger) domain.KeyResolver 
 //   - LRUStore (memoryStore) para distribuição de carga.
 //   - AffinityStore (memoryStore) para cache de contexto por usuário.
 //   - ParserRegistry com DefaultErrorParser para datas de liberação de cota.
-//   - AutoDisableManager com threshold 5/janela 2min/backoff crescente.
+//   - AutoDisableManager com threshold 5/janela 2min/backoff crescente e,
+//     quando informado, o corretor da data de desbloqueio pela leitura da
+//     cota real (RF-15; nil = só a data provisória).
 //   - ReactivationScheduler com tick 30s.
 //   - Boot seeding do LRUStore a partir de last_used_at do DB.
 //   - Flusher periódico de last_used_at (debounce 60s, spec §3.4.4).
 //
-// Retorna (engine, scheduler, schedulerCancelFn).
-func buildRoutingEngine(cfg *config.Config, logger *slog.Logger, pool *pgxpool.Pool) (
-	*routing.RoutingEngine, *routing.ReactivationScheduler, context.CancelFunc,
+// Retorna (engine, scheduler, lruStore, schedulerCancelFn). O lruStore é a
+// mesma instância em memória usada pelo engine — devolvida para quem precisa
+// dela fora do engine.
+func buildRoutingEngine(cfg *config.Config, logger *slog.Logger, pool *pgxpool.Pool, quotaUnlock *routing.QuotaUnlockCorrector) (
+	*routing.RoutingEngine, *routing.ReactivationScheduler, domain.LRUStore, context.CancelFunc,
 ) {
 	// Stores in-memory.
 	lruStore := store.NewLRUStore()
@@ -817,6 +845,10 @@ func buildRoutingEngine(cfg *config.Config, logger *slog.Logger, pool *pgxpool.P
 	// observada (best-effort — nunca derruba o disable).
 	autoDisable.SetQuotaMeasurementRecorder(postgres.NewQuotaCalibrationAdapter(pool))
 	// --- #40 desbloqueio pela leitura (AutoDisableManager) ---
+	// Data de desbloqueio corrigida em segundo plano pela leitura da cota
+	// real (RF-15). nil-safe: sem corretor (sem DB ou interruptor desligado),
+	// vale só a data provisória.
+	autoDisable.SetQuotaUnlockCorrector(quotaUnlock)
 
 	// Engine deps adapter (ModelRepo + KeyRepo).
 	modelRepo := postgres.NewModelRepo(pool)
@@ -853,7 +885,7 @@ func buildRoutingEngine(cfg *config.Config, logger *slog.Logger, pool *pgxpool.P
 	// ranking LRU é perdido a cada restart.
 	go runLastUsedFlusher(bgCtx, lruStore, keyRepo, domain.OrganizationID(cfg.DefaultOrgID), logger)
 
-	return engine, scheduler, bgCancel
+	return engine, scheduler, lruStore, bgCancel
 }
 
 // seedLRUStore carrega last_used_at de todas as chaves enabled do DB e popula

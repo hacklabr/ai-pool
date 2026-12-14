@@ -93,6 +93,11 @@ type Config struct {
 	QuotaReadTimeout time.Duration // AIPP_QUOTA_READ_TIMEOUT (default 8s)
 	QuotaSnapshotTTL time.Duration // AIPP_QUOTA_SNAPSHOT_TTL (default 15m)
 
+	// Desbloqueio pela leitura (RF-15): depois de uma desativação por cota, a
+	// data de desbloqueio provisória é corrigida em segundo plano pela
+	// renovação real lida na API de uso. Desligado, vale só a data provisória.
+	QuotaUnlockEnabled bool // AIPP_QUOTA_UNLOCK_ENABLED (default true)
+
 	// Organização default (multi-tenant ready)
 	DefaultOrgID int64
 
@@ -154,6 +159,9 @@ func Load() (*Config, error) {
 		// Go duration ("8s", "15m").
 		QuotaReadTimeout: getduration("AIPP_QUOTA_READ_TIMEOUT", 8*time.Second),
 		QuotaSnapshotTTL: getduration("AIPP_QUOTA_SNAPSHOT_TTL", 15*time.Minute),
+
+		// Interruptor do desbloqueio pela leitura (RF-15).
+		QuotaUnlockEnabled: getbool("AIPP_QUOTA_UNLOCK_ENABLED", true),
 
 		DefaultOrgID: getenvInt64("DEFAULT_ORG_ID", 1),
 
