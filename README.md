@@ -147,13 +147,16 @@ cota contratada está sobrando.
 
 A **cota real** também vem do provedor: para os planos Z.ai GLM Coding Plan e
 Kimi Code, o pool consulta a API de uso com a própria chave de cada plano e
-mostra, no cartão de cada chave da tela de chaves, a linha "cota no provedor" —
+mostra, no cartão de cada chave da tela de chaves, o bloco "cota no provedor" —
 as janelas que o provedor informar (nos planos do pool, 5h e semanal) com o %
-usado, quando renova, o nome do plano e o horário da leitura, carregada sob
-demanda e com botão de atualizar. Falhas aparecem como texto (provedor sem
-leitura, autenticação recusada, erro do provedor — com o motivo informado por
-ele, ex.: conta sem plano de código —, resposta não reconhecida, rede), nunca
-como 0%. A última leitura de cada chave fica em
+usado em destaque e barra de medição com faixas de cor (atenção a partir de
+70%, crítica a partir de 95%, "esgotada" a partir de 100%), quando renova, o
+nome do plano e o horário da leitura, carregado sob demanda. O botão
+"Atualizar cotas" relê a cota de todas as chaves sem testar conexões, e
+"Testar todas" faz a página voltar já com a cota nova. Falhas aparecem como
+texto (provedor sem leitura, autenticação recusada, sem plano de código ativo
+no provedor, erro do provedor — com o motivo informado por ele —, resposta
+não reconhecida, rede), nunca como 0%. A última leitura de cada chave fica em
 memória e é reaproveitada por até `AIPP_QUOTA_SNAPSHOT_TTL` (15m por padrão);
 cada consulta tem no máximo `AIPP_QUOTA_READ_TIMEOUT` (8s por padrão). A
 estimativa local do ciclo continua como plano B para provedores sem leitura.
@@ -182,6 +185,13 @@ comportamento anterior como plano B:
   renovação real informada pelo provedor. Chave já desativada por cota tem a
   data corrigida quando a janela renova; leitura recusada ou falha nunca muda
   o estado de uma chave.
+
+E a mesma tarefa tira do pool, **sem data de retorno agendado**, a chave cuja
+conta não tem plano de código ativo no provedor (duas leituras consecutivas de
+`no_plan`) e a devolve quando o plano volta. `AIPP_QUOTA_NO_PLAN_DISABLE`
+(`true` por padrão) desliga essa desativação automática; reativação manual
+(recusada), teste de chave (não reativa) e cadastro (a chave nasce desativada)
+continuam barrando a ativação de uma chave que o provedor diz não ter plano.
 
 ---
 

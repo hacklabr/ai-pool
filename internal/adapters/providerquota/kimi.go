@@ -28,9 +28,10 @@ import (
 //     limits[] com window {duration, timeUnit} + detail {limit, used,
 //     remaining, resetTime}.
 //   - vazio: `{}` (HTTP 200) é o que o endpoint devolve para uma chave sem
-//     plano de código — o provedor respondeu, mas não tinha janela. Vira
-//     provider_error com mensagem própria, não malformed_response: o formato
-//     é reconhecido, não é defeito do leitor.
+//     plano de código — o provedor respondeu, mas não tinha janela. Vira o
+//     erro no_plan com mensagem própria, não malformed_response: o formato é
+//     reconhecido, não é defeito do leitor, e é o caso positivo "sem plano"
+//     que autoriza tirar a chave do pool.
 //   - erro dentro de um 200: {"error": {"message", "type"}} ou {"error":
 //     "texto"} (o formato de erro da API, que hoje chega com 401/403 — sonda
 //     sem credencial de 2026-12-11 — mas pode vir com 200).
@@ -58,7 +59,7 @@ const (
 	// kimiMsgEmptyPayload é a mensagem do erro de payload vazio: o provedor
 	// não mandou mensagem nenhuma, o texto é nosso — e vai para o painel, por
 	// isso em PT-BR.
-	kimiMsgEmptyPayload = "resposta vazia do provedor (conta sem plano de código?)"
+	kimiMsgEmptyPayload = "resposta vazia do provedor (conta sem plano de código)"
 )
 
 // reKimiAuthError casa o vocabulário de credencial no erro entregue no corpo
@@ -94,7 +95,7 @@ var kimiRatioSpecs = []kimiRatioSpec{
 //   - formato novo quando `usages` rende alguma janela; senão o formato
 //     antigo (`usage` + `limits[]`);
 //   - sem janela com payload vazio ({}, ou usage/limits/usages todos nulos
-//     ou vazios) → provider_error "empty usage payload";
+//     ou vazios) → no_plan "resposta vazia do provedor";
 //   - sem janela com conteúdo que não se reconhece → malformed_response.
 //
 // KeyID, ProviderID e ReadAt ficam zero: quem chama carimba.
@@ -118,7 +119,7 @@ func parseKimi(status int, body []byte) (*domain.QuotaSnapshot, error) {
 	if len(windows) == 0 {
 		if kimiEmptyUsage(root) {
 			return nil, &domain.QuotaError{
-				Kind: domain.QuotaErrProvider, Source: sourceKimi, Status: status, Msg: kimiMsgEmptyPayload,
+				Kind: domain.QuotaErrNoPlan, Source: sourceKimi, Status: status, Msg: kimiMsgEmptyPayload,
 			}
 		}
 		return nil, malformed(sourceKimi, status)

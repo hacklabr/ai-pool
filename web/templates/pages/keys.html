@@ -19,9 +19,15 @@
             hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
             hx-confirm="Testar TODAS as chaves? Será feito um /chat/completions (max_tokens=1) por chave. Chaves com falha de auth ou sem cota serão DESATIVADAS."
             hx-disabled-elt="this"
-            hx-on::after-request="if(event.detail.successful){alert('Teste concluído. A página será recarregada.');location.reload()}else{const s=event.detail.xhr.status;alert('Falha no teste em lote (HTTP '+s+')')}">
+            hx-on::after-request="if(event.detail.successful){try{sessionStorage.setItem('aipp.quota.refresh','1')}catch(e){}alert('Teste concluído. A página será recarregada.');location.reload()}else{const s=event.detail.xhr.status;let m='Falha no teste em lote (HTTP '+s+')';try{const d=JSON.parse(event.detail.xhr.responseText);if(d.error&&d.error.message){m=d.error.message}}catch(e){}alert(m)}">
       Testar todas
     </button>
+    {{if $c.Keys}}
+      <button type="button" id="refresh-quotas" class="c-button c-button--ghost"
+              title="Lê novamente a cota de todas as chaves, sem testar conexões">
+        Atualizar cotas
+      </button>
+    {{end}}
   </div>
 
   {{/* Legenda dos 4 estados visuais */}}
@@ -38,11 +44,28 @@
     <div class="o-stack">
       {{range $k := $c.Keys}}
         <div class="c-key-row c-key-row--{{$k.Status}}" id="key-row-{{$k.ID}}">
-          <div>
-            <div class="c-key-row__label">{{$k.Label}}</div>
-            <div class="c-key-row__provider">
-              {{providerSlug $k.ProviderID $c.Providers}} · created {{fmtTimeRel $k.CreatedAt}}
-            </div>
+          {{/* Cabeçalho: rótulo + provedor. À direita, o status e — para chave
+               auto-desativada — a data de retorno em destaque. */}}
+          <div class="c-key-row__head">
+            <span class="c-key-row__label">{{$k.Label}}</span>
+            <span class="c-key-row__provider">{{providerSlug $k.ProviderID $c.Providers}} · created {{fmtTimeRel $k.CreatedAt}}</span>
+          </div>
+          <div class="c-key-row__status">
+            <span class="c-status-badge {{keyStatusClass $k.Status}}">{{keyStatusLabel $k.Status}}</span>
+            {{if eq $k.Status "auto_disabled"}}
+              {{if $k.DisabledUntil}}
+                {{$rel := fmtTimeUntil $k.DisabledUntil}}
+                <p class="c-key-row__return">
+                  <span class="c-key-row__return-in">{{if eq $rel "vencido"}}↻ reativação pendente{{else}}↻ volta {{$rel}}{{end}}</span>
+                  <time class="c-key-row__return-at" datetime="{{$k.DisabledUntil.UTC.Format "2006-01-02T15:04:05Z"}}">{{fmtTime $k.DisabledUntil}}</time>
+                </p>
+              {{else}}
+                <div class="c-key-row__meta">⚠ sem data de reativação agendada</div>
+              {{end}}
+            {{end}}
+          </div>
+          {{/* Grupo de meta: uso 7d, user agent, plano e uso estimado do ciclo. */}}
+          <div class="c-key-row__meta-group">
             {{$u := index $c.KeyUsage $k.ID}}
             <div class="c-key-row__meta">{{fmtNumber $u.RequestCount}} req · {{fmtNumber $u.TotalTokens}} tokens · {{fmtNumber $u.CachedTokens}} em cache (7d)</div>
             {{if $k.UserAgentOverride}}
@@ -61,59 +84,60 @@
                 {{if $p.Underutilized}}<span class="c-status-badge c-status-badge--warning">subutilizada</span>{{end}}
               </div>
             {{end}}{{end}}
-            {{/* Cota real no provedor (RF-14): fragmento carregado sob demanda por HTMX. */}}
-            <div class="c-key-row__meta" id="key-quota-{{$k.ID}}" hx-get="/web/admin/keys/{{$k.ID}}/quota" hx-trigger="load" hx-swap="innerHTML">cota no provedor: <span class="u-text-muted">carregando…</span></div>
-            {{if eq $k.Status "auto_disabled"}}
-              {{if $k.DisabledUntil}}
-                <div class="c-key-row__meta">↻ reativação em <strong>{{fmtTimeUntil $k.DisabledUntil}}</strong> ({{fmtTime $k.DisabledUntil}})</div>
-              {{else}}
-                <div class="c-key-row__meta">⚠ sem data de reativação agendada</div>
-              {{end}}
-            {{end}}
+          </div>
+          {{/* Cota real no provedor (RF-14): o contêiner é o alvo do HTMX; o
+               fragmento (partials/key_quota.html) substitui o bloco de carga. */}}
+          <div class="c-key-row__quota" id="key-quota-{{$k.ID}}" hx-get="/web/admin/keys/{{$k.ID}}/quota" hx-trigger="load" hx-swap="innerHTML">
+            <div class="c-quota c-quota--loading">
+              <div class="c-quota__head">
+                <p class="c-quota__heading"><span class="c-quota__title">cota no provedor</span></p>
+              </div>
+              <div class="c-quota__loading"><span class="c-quota__spinner" aria-hidden="true"></span><span>lendo cota…</span></div>
+            </div>
+          </div>
+          {{/* Rodapé: motivo (quando houver) à esquerda, ações à direita. */}}
+          <div class="c-key-row__foot">
             {{if $k.DisabledReason}}
-              <div class="c-key-row__meta u-text-muted">motivo: {{$k.DisabledReason}}{{if gt $k.ErrorCount 0}} · {{$k.ErrorCount}} erros{{end}}</div>
+              <div class="c-key-row__meta u-text-muted">motivo: {{keyDisabledReasonLabel $k.DisabledReason}}{{if gt $k.ErrorCount 0}} · {{$k.ErrorCount}} erros{{end}}</div>{{/* (#60 B) */}}
             {{end}}
-          </div>
-          <div>
-            <span class="c-status-badge {{keyStatusClass $k.Status}}">{{keyStatusLabel $k.Status}}</span>
-          </div>
-          <div class="c-key-row__actions">
-            <button class="c-button c-button--ghost c-button--sm"
-                    hx-post="/api/web/admin/keys/{{$k.ID}}/test"
-                    hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
-                    hx-confirm="Testar chave '{{$k.Label}}'? Será feito um /chat/completions (max_tokens=1) e o status atualizado conforme a resposta."
-                    hx-disabled-elt="this"
-                    hx-on::after-request="if(event.detail.successful){try{const d=JSON.parse(event.detail.xhr.responseText);alert(d.message||'Teste concluído.');location.reload()}catch(e){alert('Teste concluído.');location.reload()}}else{const s=event.detail.xhr.status;alert('Falha no teste (HTTP '+s+')')}">
-              Testar
-            </button>
-            {{if eq $k.Status "enabled"}}
+            <div class="c-key-row__actions">
               <button class="c-button c-button--ghost c-button--sm"
-                      hx-post="/api/web/admin/keys/{{$k.ID}}/force-disable"
+                      hx-post="/api/web/admin/keys/{{$k.ID}}/test"
                       hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
-                      hx-confirm="Desativar manualmente a chave '{{$k.Label}}'?"
-                      hx-on::after-request="if(event.detail.successful){location.reload()}else{alert('Falha ao desativar ('+event.detail.xhr.status+')')}">
-                Desativar
+                      hx-confirm="Testar chave '{{$k.Label}}'? Será feito um /chat/completions (max_tokens=1) e o status atualizado conforme a resposta."
+                      hx-disabled-elt="this"
+                      hx-on::after-request="if(event.detail.successful){try{const d=JSON.parse(event.detail.xhr.responseText);alert(d.message||'Teste concluído.');location.reload()}catch(e){alert('Teste concluído.');location.reload()}}else{const s=event.detail.xhr.status;let m='Falha no teste (HTTP '+s+')';try{const d=JSON.parse(event.detail.xhr.responseText);if(d.error&&d.error.message){m=d.error.message}}catch(e){}alert(m)}">
+                Testar
               </button>
-            {{else}}
-              <button class="c-button c-button--warning c-button--sm"
-                      hx-post="/api/web/admin/keys/{{$k.ID}}/force-enable"
+              {{if eq $k.Status "enabled"}}
+                <button class="c-button c-button--ghost c-button--sm"
+                        hx-post="/api/web/admin/keys/{{$k.ID}}/force-disable"
+                        hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
+                        hx-confirm="Desativar manualmente a chave '{{$k.Label}}'?"
+                        hx-on::after-request="if(event.detail.successful){location.reload()}else{alert('Falha ao desativar ('+event.detail.xhr.status+')')}">
+                  Desativar
+                </button>
+              {{else}}
+                <button class="c-button c-button--warning c-button--sm"
+                        hx-post="/api/web/admin/keys/{{$k.ID}}/force-enable"
+                        hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
+                        hx-confirm="Forçar reativação da chave '{{$k.Label}}'? Erros serão zerados."
+                        hx-on::after-request="if(event.detail.successful){location.reload()}else{const s=event.detail.xhr.status;let m='Falha ao reativar (HTTP '+s+')';try{const d=JSON.parse(event.detail.xhr.responseText);if(d.error&&d.error.message){m=d.error.message}}catch(e){}alert(m)}">
+                  Forçar reativação
+                </button>
+              {{end}}
+              <button class="c-button c-button--ghost c-button--sm"
+                      @click="$dispatch('open-modal', {id: 'modal-edit-key-{{$k.ID}}'})">
+                Editar
+              </button>
+              <button class="c-button c-button--ghost c-button--sm c-button--danger"
+                      hx-delete="/api/web/admin/keys/{{$k.ID}}"
                       hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
-                      hx-confirm="Forçar reativação da chave '{{$k.Label}}'? Erros serão zerados."
-                      hx-on::after-request="if(event.detail.successful){location.reload()}else{alert('Falha ao reativar ('+event.detail.xhr.status+')')}">
-                Forçar reativação
+                      hx-confirm="Deletar permanentemente a chave '{{$k.Label}}'?"
+                      hx-on::after-request="if(event.detail.successful){location.reload()}else{alert('Falha ao deletar ('+event.detail.xhr.status+')')}">
+                Deletar
               </button>
-            {{end}}
-            <button class="c-button c-button--ghost c-button--sm"
-                    @click="$dispatch('open-modal', {id: 'modal-edit-key-{{$k.ID}}'})">
-              Editar
-            </button>
-            <button class="c-button c-button--ghost c-button--sm c-button--danger"
-                    hx-delete="/api/web/admin/keys/{{$k.ID}}"
-                    hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
-                    hx-confirm="Deletar permanentemente a chave '{{$k.Label}}'?"
-                    hx-on::after-request="if(event.detail.successful){location.reload()}else{alert('Falha ao deletar ('+event.detail.xhr.status+')')}">
-              Deletar
-            </button>
+            </div>
           </div>
         </div>
       {{end}}
@@ -123,6 +147,53 @@
       <h3 class="c-empty-state__title">Nenhuma chave cadastrada</h3>
       <p class="u-text-muted">Clique em <strong>+ Nova chave</strong> para cadastrar uma chave de provedor.</p>
     </div>
+  {{end}}
+
+  {{if $c.Keys}}
+    {{/* Atualização forçada das cotas. Após "Testar todas", a flag one-shot
+         gravada antes do reload faz as cargas iniciais dos fragmentos saírem
+         com ?refresh=1 — uma única requisição por chave, sem corrida com o
+         hx-trigger="load". O botão usa o mesmo endpoint, sem testar chaves. */}}
+    <script>
+      (function () {
+        const refreshFlag = 'aipp.quota.refresh';
+        const quotaContainers = () => Array.from(document.querySelectorAll('.c-key-row__quota[hx-get]'));
+
+        function refreshQuotas(trigger) {
+          if (!window.htmx) return;
+          const requests = quotaContainers().map((container) =>
+            htmx.ajax('GET', container.getAttribute('hx-get') + '?refresh=1', {
+              target: container,
+              swap: 'innerHTML',
+            })
+          );
+          if (!trigger) return;
+          trigger.disabled = true;
+          trigger.setAttribute('aria-busy', 'true');
+          Promise.allSettled(requests).then(() => {
+            trigger.disabled = false;
+            trigger.removeAttribute('aria-busy');
+          });
+        }
+
+        const button = document.getElementById('refresh-quotas');
+        if (button) button.addEventListener('click', () => refreshQuotas(button));
+
+        let refreshAfterTest = false;
+        try {
+          refreshAfterTest = sessionStorage.getItem(refreshFlag) === '1';
+          if (refreshAfterTest) sessionStorage.removeItem(refreshFlag);
+        } catch (e) {}
+        if (!refreshAfterTest) return;
+
+        document.addEventListener('htmx:configRequest', (event) => {
+          const element = event.detail.elt;
+          if (element && element.classList.contains('c-key-row__quota') && !event.detail.path.includes('refresh=')) {
+            event.detail.path += '?refresh=1';
+          }
+        });
+      })();
+    </script>
   {{end}}
 
 {{/* Modal: nova chave */}}

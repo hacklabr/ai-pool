@@ -146,6 +146,7 @@ func TestValidate_QuotaSelectSkipPctRange(t *testing.T) {
 func TestLoad_QuotaPollDefaults(t *testing.T) {
 	t.Setenv("AIPP_QUOTA_POLL_INTERVAL", "")
 	t.Setenv("AIPP_QUOTA_POLL_CONCURRENCY", "")
+	t.Setenv("AIPP_QUOTA_NO_PLAN_DISABLE", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -157,6 +158,9 @@ func TestLoad_QuotaPollDefaults(t *testing.T) {
 	if cfg.QuotaPollConcurrency != 4 {
 		t.Errorf("QuotaPollConcurrency = %d, want 4", cfg.QuotaPollConcurrency)
 	}
+	if !cfg.QuotaNoPlanDisable {
+		t.Error("QuotaNoPlanDisable = false, want true (default do #60)")
+	}
 }
 
 // TestLoad_QuotaPollOverrides valida a leitura das env vars da leitura
@@ -164,6 +168,7 @@ func TestLoad_QuotaPollDefaults(t *testing.T) {
 func TestLoad_QuotaPollOverrides(t *testing.T) {
 	t.Setenv("AIPP_QUOTA_POLL_INTERVAL", "90s")
 	t.Setenv("AIPP_QUOTA_POLL_CONCURRENCY", "8")
+	t.Setenv("AIPP_QUOTA_NO_PLAN_DISABLE", "false")
 
 	cfg, err := Load()
 	if err != nil {
@@ -174,6 +179,17 @@ func TestLoad_QuotaPollOverrides(t *testing.T) {
 	}
 	if cfg.QuotaPollConcurrency != 8 {
 		t.Errorf("QuotaPollConcurrency = %d, want 8", cfg.QuotaPollConcurrency)
+	}
+	if cfg.QuotaNoPlanDisable {
+		t.Error("QuotaNoPlanDisable = true, want false (lido do ambiente)")
+	}
+
+	t.Setenv("AIPP_QUOTA_NO_PLAN_DISABLE", "true")
+	if cfg, err = Load(); err != nil {
+		t.Fatalf("Load com NO_PLAN_DISABLE=true: %v", err)
+	}
+	if !cfg.QuotaNoPlanDisable {
+		t.Error("QuotaNoPlanDisable = false, want true (lido do ambiente)")
 	}
 
 	t.Setenv("AIPP_QUOTA_POLL_INTERVAL", "0")
