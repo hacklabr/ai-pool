@@ -35,9 +35,13 @@ import (
 //     qualquer chunk enviado), NÃO há failover transparente — o cliente já
 //     recebeu parte da resposta. Erros neste ponto são TERMINAIS:
 //     enviamos um chunk de erro SSE e encerramos.
-//   - Ponto de extensão para F5: a função streamResponse retorna um sinal
-//     `committed` indicando se já houve commit (escrita ao cliente). O caller
-//     decide se pode tentar outra chave.
+//   - Ponto de extensão para o failover: a função streamResponse retorna o
+//     sinal `committed` indicando se já houve commit (escrita ao cliente).
+//     Quem decide é o FailoverChain (routing/failover.go): com
+//     committed=false e erro, tenta a próxima chave (penalizando esta); com
+//     committed=true, encerra. Cancelamento do cliente (ctx cancelado) não é
+//     falha do provedor: o chain só propaga, sem penalizar a chave nem fazer
+//     failover (#43).
 // =============================================================================
 
 // streamConfig agrega os 3 timeouts (seconds-level).
@@ -282,7 +286,8 @@ func (s *Server) streamSSE(
 	for {
 		select {
 		case <-overallCtx.Done():
-			// Cancelado (cliente desconectou OU overall expirou).
+			// Cancelado (cliente desconectou OU overall expirou). O chain
+			// reconhece o ctx cancelado e não penaliza a chave por isto (#43).
 			err := overallCtx.Err()
 			if errors.Is(err, context.DeadlineExceeded) {
 				err = errors.New("stream overall timeout")
@@ -290,7 +295,9 @@ func (s *Server) streamSSE(
 			return streamResult{Committed: committed, Err: err}
 
 		case <-firstByteCh.C:
-			// First-byte timeout: SEM commit ainda → caller pode failover (F5).
+			// First-byte timeout: SEM commit ainda → o chain faz failover para
+			// a próxima chave (penalizando esta): o provedor respondeu 2xx e
+			// não entregou nenhum byte (#43).
 			if !committed {
 				return streamResult{
 					Committed: false,
