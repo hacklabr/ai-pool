@@ -61,6 +61,8 @@
                 {{if $p.Underutilized}}<span class="c-status-badge c-status-badge--warning">subutilizada</span>{{end}}
               </div>
             {{end}}{{end}}
+            {{/* Cota real no provedor (RF-14): fragmento carregado sob demanda por HTMX. */}}
+            <div class="c-key-row__meta" id="key-quota-{{$k.ID}}" hx-get="/web/admin/keys/{{$k.ID}}/quota" hx-trigger="load" hx-swap="innerHTML">cota no provedor: <span class="u-text-muted">carregando…</span></div>
             {{if eq $k.Status "auto_disabled"}}
               {{if $k.DisabledUntil}}
                 <div class="c-key-row__meta">↻ reativação em <strong>{{fmtTimeUntil $k.DisabledUntil}}</strong> ({{fmtTime $k.DisabledUntil}})</div>

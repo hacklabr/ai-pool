@@ -1,0 +1,203 @@
+package admin
+
+import (
+	"context"
+	"errors"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/hacklabr/ai-pool/internal/adapters/postgres"
+	"github.com/hacklabr/ai-pool/internal/domain"
+)
+
+// =============================================================================
+// Cota real no painel de chaves (RF-14).
+//
+// Cada cartão da página de chaves carrega, sob demanda (HTMX, hx-trigger="load"),
+// um trecho de tela com a cota real lida na API de uso do provedor: janelas
+// (5h, semanal, mensal e as demais que o provedor informar), % usado, quando
+// renova, plano e horário da leitura. A lógica de leitura vive em
+// internal/quota; aqui ficam apenas a porta consumer-side, o handler HTTP e o
+// view-model do partial.
+//
+// Falhas são exibidas como texto claro, um por classe — nunca como 0%.
+// =============================================================================
+
+// KeyQuotaService é a porta consumer-side da leitura de cota real. Satisfeita
+// pelo *quota.Service do wiring do main (mesma instância da leitura periódica).
+type KeyQuotaService interface {
+	GetKeyQuota(ctx context.Context, orgID domain.OrganizationID, keyID domain.ID, force bool) (domain.QuotaSnapshot, error)
+}
+
+// keyQuotaView é o view-model do partial partials/key_quota.html. Textos de
+// exibição vêm pré-formatados; datas ficam cruas para os helpers do template.
+type keyQuotaView struct {
+	KeyID      int64
+	ErrorText  string // não vazio: só o erro é exibido
+	PlanLabel  string
+	ReadAtText string // "HH:MM" no fuso local
+	Windows    []keyQuotaWindowView
+}
+
+// keyQuotaWindowView é uma janela de cota já formatada para exibição.
+type keyQuotaWindowView struct {
+	Label      string
+	UsedText   string // "42" / "12.5" (percentual, sem o sinal) — vazio se o provedor não informa
+	DetailText string // "1.200 / 5.000 credits" — vazio sem valores absolutos
+	Exhausted  bool   // UsedPct >= 100
+	ResetAt    *time.Time
+}
+
+// handleAdminKeyQuota devolve o trecho de tela com a cota real de uma chave.
+//
+// Rota: GET /web/admin/keys/{id}/quota — grupo de páginas (sessão + papel
+// admin; GET não exige CSRF). `?refresh=1` ignora a última leitura em memória
+// e força uma leitura nova no provedor.
+//
+// Devolve um fragmento HTML (sem layout) para o HTMX trocar dentro do cartão.
+// Por isso os erros são renderizados DENTRO do fragmento, com texto em PT-BR —
+// o envelope JSON de erro vale só para os endpoints JSON.
+func (a *App) handleAdminKeyQuota(w http.ResponseWriter, r *http.Request) {
+	if !a.requireRenderer(w) {
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		a.renderKeyQuota(w, keyQuotaView{ErrorText: "chave inválida"})
+		return
+	}
+	if a.keyQuotaService == nil {
+		a.renderKeyQuota(w, keyQuotaView{KeyID: id, ErrorText: "leitura de cota não configurada"})
+		return
+	}
+	sess := sessionFromContext(r.Context())
+	if sess == nil {
+		// sessionAuthMiddleware já garante a sessão; defensivo.
+		http.Redirect(w, r, "/web/login", http.StatusSeeOther)
+		return
+	}
+
+	force := r.URL.Query().Get("refresh") == "1"
+	snap, err := a.keyQuotaService.GetKeyQuota(r.Context(), domain.OrganizationID(sess.OrgID), domain.ID(id), force)
+	if err != nil {
+		a.renderKeyQuota(w, keyQuotaView{KeyID: id, ErrorText: keyQuotaErrorText(err)})
+		return
+	}
+	a.renderKeyQuota(w, newKeyQuotaView(id, snap))
+}
+
+// renderKeyQuota escreve o partial como fragmento HTML.
+func (a *App) renderKeyQuota(w http.ResponseWriter, vm keyQuotaView) {
+	if err := a.renderer.renderPartial(w, "partials/key_quota.html", vm); err != nil {
+		http.Error(w, "render error", http.StatusInternalServerError)
+	}
+}
+
+// keyQuotaErrorText traduz o erro da leitura em texto claro para o admin.
+// Um texto por classe; erros de infra local ficam genéricos.
+func keyQuotaErrorText(err error) string {
+	if errors.Is(err, postgres.ErrNotFound) {
+		return "chave não encontrada"
+	}
+	kind, ok := domain.QuotaErrorKindOf(err)
+	if !ok {
+		return "não foi possível ler a cota"
+	}
+	switch kind {
+	case domain.QuotaErrNotSupported:
+		return "sem leitura de cota para este provedor"
+	case domain.QuotaErrAuthFailed:
+		return "autenticação recusada pelo provedor"
+	case domain.QuotaErrProvider:
+		return "provedor indisponível"
+	case domain.QuotaErrMalformed:
+		return "resposta do provedor não reconhecida"
+	case domain.QuotaErrNetwork:
+		return "falha de rede"
+	default:
+		return "não foi possível ler a cota"
+	}
+}
+
+// newKeyQuotaView monta o view-model a partir da fotografia da cota.
+func newKeyQuotaView(keyID int64, snap domain.QuotaSnapshot) keyQuotaView {
+	vm := keyQuotaView{
+		KeyID:      keyID,
+		PlanLabel:  snap.PlanLabel,
+		ReadAtText: snap.ReadAt.Local().Format("15:04"),
+	}
+	for _, w := range snap.Windows {
+		vm.Windows = append(vm.Windows, keyQuotaWindowView{
+			Label:      w.Label,
+			UsedText:   formatQuotaPct(w.UsedPct),
+			DetailText: formatQuotaDetail(w),
+			Exhausted:  w.UsedPct != nil && *w.UsedPct >= 100,
+			ResetAt:    w.ResetAt,
+		})
+	}
+	if len(vm.Windows) == 0 {
+		// O leitor nunca devolve fotografia sem janela; se devolver, não há
+		// número algum para mostrar.
+		vm.ErrorText = "o provedor não informou janelas de cota"
+	}
+	return vm
+}
+
+// formatQuotaPct formata o percentual sem o sinal ("42", "12.5"); vazio se nil.
+func formatQuotaPct(p *float64) string {
+	if p == nil {
+		return ""
+	}
+	return strconv.FormatFloat(*p, 'f', -1, 64)
+}
+
+// formatQuotaDetail formata "usado / total unidade" quando ambos existem.
+func formatQuotaDetail(w domain.QuotaWindow) string {
+	if w.Used == nil || w.Total == nil {
+		return ""
+	}
+	s := formatQuotaAmount(*w.Used) + " / " + formatQuotaAmount(*w.Total)
+	if w.Unit != "" {
+		s += " " + w.Unit
+	}
+	return s
+}
+
+// formatQuotaAmount formata um valor absoluto: inteiros com separador de
+// milhar (pt-BR), frações com uma casa decimal.
+func formatQuotaAmount(v float64) string {
+	if v == math.Trunc(v) && math.Abs(v) < 1e15 {
+		return groupThousands(int64(v))
+	}
+	return strconv.FormatFloat(v, 'f', 1, 64)
+}
+
+// groupThousands agrupa dígitos de um inteiro com "." (1.200.000).
+func groupThousands(n int64) string {
+	s := strconv.FormatInt(n, 10)
+	neg := strings.HasPrefix(s, "-")
+	if neg {
+		s = s[1:]
+	}
+	var b strings.Builder
+	pre := len(s) % 3
+	if pre > 0 {
+		b.WriteString(s[:pre])
+		if len(s) > pre {
+			b.WriteString(".")
+		}
+	}
+	for i := pre; i < len(s); i += 3 {
+		b.WriteString(s[i : i+3])
+		if i+3 < len(s) {
+			b.WriteString(".")
+		}
+	}
+	if neg {
+		return "-" + b.String()
+	}
+	return b.String()
+}

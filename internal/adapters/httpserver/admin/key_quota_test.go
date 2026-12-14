@@ -1,0 +1,394 @@
+package admin
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hacklabr/ai-pool/internal/adapters/postgres"
+	"github.com/hacklabr/ai-pool/internal/domain"
+	webassets "github.com/hacklabr/ai-pool/web"
+)
+
+// =============================================================================
+// Testes do trecho "cota no provedor" (RF-14): GET /web/admin/keys/{id}/quota.
+// =============================================================================
+
+// fakeKeyQuotaService stub da porta KeyQuotaService.
+type fakeKeyQuotaService struct {
+	snap  domain.QuotaSnapshot
+	err   error
+	calls int
+	orgID domain.OrganizationID
+	keyID domain.ID
+	force bool
+}
+
+func (f *fakeKeyQuotaService) GetKeyQuota(_ context.Context, orgID domain.OrganizationID, keyID domain.ID, force bool) (domain.QuotaSnapshot, error) {
+	f.calls++
+	f.orgID, f.keyID, f.force = orgID, keyID, force
+	return f.snap, f.err
+}
+
+// newKeyQuotaTestApp monta um App com templates reais (embed.FS), sessão de
+// admin (ou outra role) e o serviço de cota injetado.
+func newKeyQuotaTestApp(t *testing.T, role domain.Role, svc KeyQuotaService) http.Handler {
+	t.Helper()
+	store := &mockSessionStore{sess: &domain.Session{
+		ID: "sess-quota", UserID: 1, OrgID: 1, Username: "admin",
+		Role: role, CSRFToken: "csrf-test",
+	}}
+	a := NewApp(nil, store, nil, true, "")
+	renderer, err := NewTemplateRenderer(webassets.TemplatesFS())
+	if err != nil {
+		t.Fatalf("NewTemplateRenderer: %v", err)
+	}
+	a.SetTemplates(renderer)
+	if svc != nil {
+		a.SetKeyQuotaService(svc)
+	}
+	return a.Handler()
+}
+
+func newAdminGetRequest(path string) *http.Request {
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.AddCookie(&http.Cookie{Name: "aipp_sess", Value: "sess-quota"})
+	return req
+}
+
+func ptrF(v float64) *float64 { return &v }
+
+// sampleSnapshot é uma fotografia com três janelas, plano e leitura.
+func sampleSnapshot() domain.QuotaSnapshot {
+	reset5h := time.Date(2026, 12, 14, 15, 0, 0, 0, time.Local)
+	resetWeek := time.Date(2026, 12, 20, 3, 0, 0, 0, time.Local)
+	used, total := 1200000.0, 5000000.0
+	return domain.QuotaSnapshot{
+		KeyID: 7, ProviderID: 3, Source: "zai", PlanLabel: "GLM Coding Lite",
+		ReadAt: time.Date(2026, 12, 14, 10, 5, 0, 0, time.Local),
+		Windows: []domain.QuotaWindow{
+			{Kind: domain.QuotaWindow5h, Label: "5h", UsedPct: ptrF(42.5), ResetAt: &reset5h, Unit: "tokens", Used: &used, Total: &total},
+			{Kind: domain.QuotaWindowWeekly, Label: "semanal", UsedPct: ptrF(100), ResetAt: &resetWeek},
+			{Kind: domain.QuotaWindowMonthly, Label: "mensal", UsedPct: ptrF(7)},
+			{Kind: domain.QuotaWindowOther, Label: "MCP Tools", ResetAt: nil},
+		},
+	}
+}
+
+// TestKeyQuotaRoute_Sucesso valida o fragmento com janelas, percentuais,
+// renovação, plano, horário da leitura e o botão de atualizar.
+func TestKeyQuotaRoute_Sucesso(t *testing.T) {
+	svc := &fakeKeyQuotaService{snap: sampleSnapshot()}
+	h := newKeyQuotaTestApp(t, domain.RoleAdmin, svc)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, newAdminGetRequest("/web/admin/keys/7/quota"))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("Content-Type = %q, want text/html", ct)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", cc)
+	}
+	if svc.calls != 1 || svc.keyID != 7 || svc.orgID != 1 || svc.force {
+		t.Errorf("serviço chamado com calls=%d key=%d org=%d force=%v; want 1, 7, 1, false", svc.calls, svc.keyID, svc.orgID, svc.force)
+	}
+
+	body := rec.Body.String()
+	for _, want := range []string{
+		"cota no provedor:",
+		"5h", "<strong>42.5%</strong>",
+		"(1.200.000 / 5.000.000 tokens)",
+		"semanal", "<strong>100%</strong>", "esgotada",
+		"mensal", "<strong>7%</strong>",
+		"MCP Tools", "sem percentual",
+		"renova", "15:00",
+		"plano <strong>GLM Coding Lite</strong>",
+		"lido 10:05",
+		`hx-get="/web/admin/keys/7/quota?refresh=1"`,
+		`hx-target="#key-quota-7"`,
+		`hx-swap="innerHTML"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("fragmento sem %q; body=%s", want, body)
+		}
+	}
+	// Sem layout: é um fragmento, não uma página.
+	if strings.Contains(body, "<!doctype html>") || strings.Contains(body, "<html") {
+		t.Error("resposta deveria ser um fragmento sem layout")
+	}
+}
+
+// TestKeyQuotaRoute_Formatacao valida os formatos numéricos do view-model.
+func TestKeyQuotaRoute_Formatacao(t *testing.T) {
+	reset := time.Now().Add(time.Hour)
+	vm := newKeyQuotaView(9, domain.QuotaSnapshot{
+		Windows: []domain.QuotaWindow{
+			{Label: "5h", UsedPct: ptrF(42), Used: ptrF(1200000), Total: ptrF(5000000), Unit: "tokens", ResetAt: &reset},
+			{Label: "semanal", UsedPct: ptrF(0.5), Used: ptrF(1234.5), Total: ptrF(9000)},
+			{Label: "mensal"},
+		},
+	})
+	w := vm.Windows
+	if w[0].UsedText != "42" || w[0].DetailText != "1.200.000 / 5.000.000 tokens" {
+		t.Errorf("janela 0 = %q / %q", w[0].UsedText, w[0].DetailText)
+	}
+	if w[1].UsedText != "0.5" || w[1].DetailText != "1234.5 / 9.000" {
+		t.Errorf("janela 1 = %q / %q", w[1].UsedText, w[1].DetailText)
+	}
+	if w[2].UsedText != "" || w[2].DetailText != "" {
+		t.Errorf("janela sem valores deveria ter textos vazios: %q / %q", w[2].UsedText, w[2].DetailText)
+	}
+	if vm.ErrorText != "" {
+		t.Errorf("ErrorText = %q, want vazio", vm.ErrorText)
+	}
+}
+
+// TestKeyQuotaRoute_SemJanelas: fotografia sem janela vira texto, não linha vazia.
+func TestKeyQuotaRoute_SemJanelas(t *testing.T) {
+	svc := &fakeKeyQuotaService{snap: domain.QuotaSnapshot{KeyID: 7}}
+	h := newKeyQuotaTestApp(t, domain.RoleAdmin, svc)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, newAdminGetRequest("/web/admin/keys/7/quota"))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "não informou janelas de cota") {
+		t.Errorf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestKeyQuotaRoute_Refresh: ?refresh=1 vira force=true no serviço.
+func TestKeyQuotaRoute_Refresh(t *testing.T) {
+	svc := &fakeKeyQuotaService{snap: sampleSnapshot()}
+	h := newKeyQuotaTestApp(t, domain.RoleAdmin, svc)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, newAdminGetRequest("/web/admin/keys/7/quota?refresh=1"))
+	if rec.Code != http.StatusOK || !svc.force {
+		t.Errorf("status=%d force=%v, want 200 e force=true", rec.Code, svc.force)
+	}
+	// Outros valores não forçam.
+	svc.force = true
+	h.ServeHTTP(httptest.NewRecorder(), newAdminGetRequest("/web/admin/keys/7/quota?refresh=yes"))
+	if svc.force {
+		t.Error("refresh=yes não deveria forçar")
+	}
+}
+
+// TestKeyQuotaRoute_Erros: uma mensagem PT-BR por classe de erro — nunca 0%.
+func TestKeyQuotaRoute_Erros(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"não suportado", &domain.QuotaError{Kind: domain.QuotaErrNotSupported}, "sem leitura de cota para este provedor"},
+		{"autenticação", &domain.QuotaError{Kind: domain.QuotaErrAuthFailed, Status: 401, Msg: "Invalid Authentication"}, "autenticação recusada pelo provedor"},
+		{"provedor", &domain.QuotaError{Kind: domain.QuotaErrProvider, Status: 503}, "provedor indisponível"},
+		{"resposta não reconhecida", &domain.QuotaError{Kind: domain.QuotaErrMalformed}, "resposta do provedor não reconhecida"},
+		{"rede", &domain.QuotaError{Kind: domain.QuotaErrNetwork}, "falha de rede"},
+		{"chave inexistente", fmt.Errorf("quota: load key: %w", postgres.ErrNotFound), "chave não encontrada"},
+		{"erro de infra", errors.New("quota: decrypt key: kek antiga"), "não foi possível ler a cota"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			svc := &fakeKeyQuotaService{err: c.err}
+			h := newKeyQuotaTestApp(t, domain.RoleAdmin, svc)
+
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, newAdminGetRequest("/web/admin/keys/7/quota"))
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (erro dentro do fragmento); body=%s", rec.Code, rec.Body.String())
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, "cota no provedor:") || !strings.Contains(body, c.want) {
+				t.Errorf("fragmento deveria conter %q; body=%s", c.want, body)
+			}
+			if strings.Contains(body, "0%") || strings.Contains(body, "lido ") {
+				t.Errorf("erro não deveria exibir percentual nem horário de leitura; body=%s", body)
+			}
+			// A mensagem do provedor (Msg) nunca vai para a tela.
+			if strings.Contains(body, "Invalid Authentication") || strings.Contains(body, "kek antiga") {
+				t.Errorf("mensagem interna/exposta no fragmento: %s", body)
+			}
+			// Botão de tentar de novo continua disponível.
+			if !strings.Contains(body, `hx-get="/web/admin/keys/7/quota?refresh=1"`) {
+				t.Errorf("fragmento de erro deveria manter o botão atualizar; body=%s", body)
+			}
+		})
+	}
+}
+
+// TestKeyQuotaRoute_SemServico: sem o serviço injetado, o trecho diz que a
+// leitura não está configurada (degradação graceful, não 503).
+func TestKeyQuotaRoute_SemServico(t *testing.T) {
+	h := newKeyQuotaTestApp(t, domain.RoleAdmin, nil)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, newAdminGetRequest("/web/admin/keys/7/quota"))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "leitura de cota não configurada") {
+		t.Errorf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestKeyQuotaRoute_IdInvalido: id não numérico ou não positivo → texto, sem
+// chamar o serviço.
+func TestKeyQuotaRoute_IdInvalido(t *testing.T) {
+	svc := &fakeKeyQuotaService{snap: sampleSnapshot()}
+	h := newKeyQuotaTestApp(t, domain.RoleAdmin, svc)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, newAdminGetRequest("/web/admin/keys/abc/quota"))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "chave inválida") || svc.calls != 0 {
+		t.Errorf("status=%d calls=%d body=%s", rec.Code, svc.calls, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "hx-get") {
+		t.Error("id inválido não deveria gerar botão de atualizar")
+	}
+}
+
+// TestKeyQuotaRoute_SemTemplates: sem renderer, 503 graceful.
+func TestKeyQuotaRoute_SemTemplates(t *testing.T) {
+	store := &mockSessionStore{sess: &domain.Session{
+		ID: "sess-quota", UserID: 1, OrgID: 1, Username: "admin", Role: domain.RoleAdmin, CSRFToken: "c",
+	}}
+	a := NewApp(nil, store, nil, true, "")
+	a.SetKeyQuotaService(&fakeKeyQuotaService{snap: sampleSnapshot()})
+
+	rec := httptest.NewRecorder()
+	a.Handler().ServeHTTP(rec, newAdminGetRequest("/web/admin/keys/7/quota"))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503", rec.Code)
+	}
+}
+
+// TestKeyQuotaRoute_RequerAdminRole: user comum recebe 403 (middleware).
+func TestKeyQuotaRoute_RequerAdminRole(t *testing.T) {
+	svc := &fakeKeyQuotaService{snap: sampleSnapshot()}
+	h := newKeyQuotaTestApp(t, domain.RoleUser, svc)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, newAdminGetRequest("/web/admin/keys/7/quota"))
+	if rec.Code != http.StatusForbidden || svc.calls != 0 {
+		t.Errorf("status = %d calls=%d, want 403 e serviço intocado", rec.Code, svc.calls)
+	}
+}
+
+// TestKeyQuotaRoute_RequerSessao: sem cookie, 401 (middleware).
+func TestKeyQuotaRoute_RequerSessao(t *testing.T) {
+	h := newKeyQuotaTestApp(t, domain.RoleAdmin, &fakeKeyQuotaService{snap: sampleSnapshot()})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/web/admin/keys/7/quota", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("status = %d, want 401", rec.Code)
+	}
+}
+
+// TestKeyQuotaRoute_SoGET: mutações não estão registradas nesta rota (405).
+func TestKeyQuotaRoute_SoGET(t *testing.T) {
+	h := newKeyQuotaTestApp(t, domain.RoleAdmin, &fakeKeyQuotaService{snap: sampleSnapshot()})
+	req := httptest.NewRequest(http.MethodPost, "/web/admin/keys/7/quota", nil)
+	req.AddCookie(&http.Cookie{Name: "aipp_sess", Value: "sess-quota"})
+	req.AddCookie(&http.Cookie{Name: "aipp_csrf", Value: "csrf-test"})
+	req.Header.Set("X-CSRF-Token", "csrf-test")
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("status = %d, want 405", rec.Code)
+	}
+}
+
+// TestTemplateRenderer_RenderKeyQuotaPartial renderiza o partial diretamente
+// via renderPartial (sucesso e erro) e valida headers + conteúdo.
+func TestTemplateRenderer_RenderKeyQuotaPartial(t *testing.T) {
+	r, err := NewTemplateRenderer(webassets.TemplatesFS())
+	if err != nil {
+		t.Fatalf("NewTemplateRenderer failed: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	if err := r.renderPartial(rec, "partials/key_quota.html", newKeyQuotaView(7, sampleSnapshot())); err != nil {
+		t.Fatalf("renderPartial: %v", err)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("Content-Type = %q, want text/html", ct)
+	}
+	body := rec.Body.String()
+	if !strings.HasPrefix(body, "cota no provedor: ") {
+		t.Errorf("partial deveria começar com o rótulo; body=%q", body)
+	}
+	if strings.Contains(body, "layouts") || strings.Contains(body, "<html") {
+		t.Error("partial não deveria incluir layout")
+	}
+
+	recErr := httptest.NewRecorder()
+	if err := r.renderPartial(recErr, "partials/key_quota.html", keyQuotaView{ErrorText: "falha de rede"}); err != nil {
+		t.Fatalf("renderPartial erro: %v", err)
+	}
+	if !strings.Contains(recErr.Body.String(), "cota no provedor: <span class=\"u-text-muted\">falha de rede</span>") {
+		t.Errorf("partial de erro inesperado: %q", recErr.Body.String())
+	}
+	if strings.Contains(recErr.Body.String(), "hx-get") {
+		t.Error("erro sem KeyID não deveria ter botão")
+	}
+
+	// Partial inexistente: erro explícito (não fragmento vazio silencioso).
+	if err := r.renderPartial(httptest.NewRecorder(), "partials/nao-existe.html", nil); err == nil {
+		t.Error("partial inexistente deveria dar erro")
+	}
+}
+
+// TestTemplateRenderer_RenderKeys_QuotaHook valida que a página de chaves
+// tem um contêiner por chave apontando para a rota de cota, depois do bloco
+// de uso estimado (que continua intacto).
+func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
+	r, err := NewTemplateRenderer(webassets.TemplatesFS())
+	if err != nil {
+		t.Fatalf("NewTemplateRenderer failed: %v", err)
+	}
+	sess := &sessionContext{UserID: 1, OrgID: 1, Username: "admin", Role: "admin", CSRFToken: "csrf"}
+	data := pageData{Title: "Chaves", ActiveNav: "keys", User: sess, CSRFToken: "csrf", Content: keysContent{
+		Keys: []keyListItem{
+			{ID: 5, ProviderID: 3, Label: "principal", Status: "enabled", PlanName: ptrS("Lite"), PlanRenewalDate: ptrS("2026-12-20")},
+			{ID: 6, ProviderID: 3, Label: "secundária", Status: "auto_disabled"},
+		},
+		Providers: map[int64]string{3: "zai"},
+		KeyUsage:  map[int64]postgres.KeyUsageRow{},
+		// Chave 5 com plano configurado: o bloco de uso estimado renderiza.
+		PlanUsage: map[int64]keyPlanUsage{5: {PlanConfigured: true}},
+	}}
+
+	var buf strings.Builder
+	if err := r.pages["pages/keys.html"].ExecuteTemplate(&buf, "layouts/base.html", data); err != nil {
+		t.Fatalf("render keys failed: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		`id="key-quota-5" hx-get="/web/admin/keys/5/quota" hx-trigger="load" hx-swap="innerHTML"`,
+		`id="key-quota-6" hx-get="/web/admin/keys/6/quota" hx-trigger="load" hx-swap="innerHTML"`,
+		`cota no provedor: <span class="u-text-muted">carregando…</span>`,
+		"uso do plano:", // bloco estimado preservado
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("render keys: missing %q", want)
+		}
+	}
+	// O contêiner de cota vem DEPOIS do bloco de uso estimado da mesma chave.
+	planBlock := strings.Index(out, "uso do plano:")
+	quotaHook := strings.Index(out, `id="key-quota-5"`)
+	if planBlock < 0 || quotaHook < planBlock {
+		t.Errorf("contêiner de cota (%d) deveria vir depois do bloco de uso estimado (%d)", quotaHook, planBlock)
+	}
+}
+
+func ptrS(s string) *string { return &s }

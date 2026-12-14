@@ -163,11 +163,15 @@ func (r *templateRenderer) renderPage(w http.ResponseWriter, pageName string, da
 }
 
 // renderPartial escreve apenas um partial (sem layout). Para respostas HTMX
-// que trocam um fragmento da página (ex.: linha de tabela atualizada).
+// que trocam um fragmento da página (ex.: "cota no provedor" de um cartão de
+// chave).
 //
-// Como partials não têm block "page-content", criamos uma instância fresh
-// apenas com partials. Custo baixo (partials são pequenos).
+// Reaproveita a primeira instância cacheada (todas têm os mesmos partials).
+// Como o partial é a resposta inteira, os headers de HTML são definidos aqui,
+// no mesmo padrão de renderPage.
 func (r *templateRenderer) renderPartial(w http.ResponseWriter, pageName string, data any) error {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	// Reaproveita a primeira instância cacheada (todas têm os mesmos partials).
 	for _, t := range r.pages {
 		return t.ExecuteTemplate(w, pageName, data)

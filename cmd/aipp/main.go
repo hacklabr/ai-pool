@@ -40,12 +40,14 @@ import (
 	"github.com/hacklabr/ai-pool/internal/adapters/httpserver/failover"
 	"github.com/hacklabr/ai-pool/internal/adapters/httpserver/proxy"
 	"github.com/hacklabr/ai-pool/internal/adapters/postgres"
+	"github.com/hacklabr/ai-pool/internal/adapters/providerquota"
 	"github.com/hacklabr/ai-pool/internal/adapters/security"
 	"github.com/hacklabr/ai-pool/internal/adapters/store"
 	"github.com/hacklabr/ai-pool/internal/config"
 	"github.com/hacklabr/ai-pool/internal/domain"
 	"github.com/hacklabr/ai-pool/internal/modelsdev"
 	"github.com/hacklabr/ai-pool/internal/modelsync"
+	"github.com/hacklabr/ai-pool/internal/quota"
 	"github.com/hacklabr/ai-pool/internal/routing"
 	"github.com/hacklabr/ai-pool/internal/usage"
 	"github.com/hacklabr/ai-pool/migrations"
@@ -129,6 +131,31 @@ func main() {
 	// === Adapters do domínio (interfaces) ===
 	tokenValidator := newTokenValidator(pool, pepper, logger)
 	upstreamClient := proxy.NewUpstreamClient(cfg)
+
+	// === Cota real dos planos (épico #38) ===
+	// Lê a cota real de cada chave na API de uso do provedor (RF-14) e guarda a
+	// última leitura em memória (view). A tabela host → URL de uso fica no
+	// Registry (internal/adapters/providerquota); provedor sem leitor recebe
+	// erro explícito "não suportado" — nunca um número inventado. A mesma view
+	// alimenta o painel (trecho "cota no provedor" da tela de chaves) e os
+	// comportamentos das issues irmãs (desbloqueio, escolha de chave, leitura
+	// periódica). Sem DB não há o que ler.
+	var (
+		quotaView    domain.QuotaView
+		quotaService *quota.Service
+	)
+	if pool != nil {
+		quotaView = store.NewMemoryQuotaView()
+		quotaService = quota.NewService(
+			postgres.NewKeyRepo(pool),
+			postgres.NewProviderRepo(pool),
+			buildDecryptor(cfg, logger),
+			providerquota.NewRegistry(upstreamClient, providerquota.WithLogger(logger)),
+			quotaView,
+			quota.Config{ReadTimeout: cfg.QuotaReadTimeout, SnapshotTTL: cfg.QuotaSnapshotTTL},
+			logger,
+		)
+	}
 
 	// === Routing Engine (F5) ===
 	// Substitui o KeyResolver mínimo do F3 por LRU + Afinidade + Auto-disable +
@@ -261,6 +288,11 @@ func main() {
 		// Em DEV sem KEK_PATH, decryptor é IdentityDecryptor (plaintext no DB).
 		adminApp.SetDecryptor(buildDecryptor(cfg, logger))
 		adminApp.SetUpstreamClient(upstreamClient)
+		// Cota real (RF-14): trecho "cota no provedor" dos cartões de chaves —
+		// mesma instância do serviço (mesma view em memória).
+		if quotaService != nil {
+			adminApp.SetKeyQuotaService(quotaService)
+		}
 		// F8: injeta templates HTML (embed.FS do pacote web) e estáticos.
 		// Em caso de erro de parse, loga mas NÃO derruba o startup — handlers
 		// HTML respondem 503 graceful (App continua funcional para a API JSON).
@@ -307,6 +339,8 @@ func main() {
 		go modelSyncJob.Start(syncCtx)
 		defer syncCancel()
 	}
+
+	// --- #42 leitura periódica ---
 
 	// Admin handler: real se DB conectado, stub 503 caso contrário.
 	var adminHandler http.Handler
@@ -782,6 +816,7 @@ func buildRoutingEngine(cfg *config.Config, logger *slog.Logger, pool *pgxpool.P
 	// de janela do plano registram a soma de tokens da janela como medição
 	// observada (best-effort — nunca derruba o disable).
 	autoDisable.SetQuotaMeasurementRecorder(postgres.NewQuotaCalibrationAdapter(pool))
+	// --- #40 desbloqueio pela leitura (AutoDisableManager) ---
 
 	// Engine deps adapter (ModelRepo + KeyRepo).
 	modelRepo := postgres.NewModelRepo(pool)
@@ -795,6 +830,7 @@ func buildRoutingEngine(cfg *config.Config, logger *slog.Logger, pool *pgxpool.P
 		engineDeps, decryptor, lruStore, affinityStore, autoDisable, logger,
 	)
 	engine.SetTransitionAuditor(transitionAuditor) // auditoria da reativação lazy
+	// --- #41 escolha pela folga (RoutingEngine) ---
 
 	// Boot seeding: popula o LRUStore com last_used_at reais do DB para
 	// reconstruir o ranking LRU após restart (spec §3.2.2).
