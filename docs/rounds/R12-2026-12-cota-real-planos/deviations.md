@@ -260,3 +260,27 @@
 - **Reference document updated:** `docs/reference/prd.md` (RF-14 — painel);
   `docs/reference/architecture.md` §4 (fluxo 1); `docs/reference/jornadas.md`
   (Jornada 2, item 5); `README.md` ("Planos e cotas por chave").
+
+## Deviation 13 — Poller: ajuste da data de desbloqueio sem regra de idempotência (encontrado no teste local e corrigido na rodada)
+- **Planned:** design §5.4 — "chave auto-desativada por `quota_exceeded` ou
+  `parse_failed_retry`: leitura ainda esgotada → `AdjustAutoDisabled(
+  quota_exceeded, data)`", sem regra de idempotência: cada rodada relê as
+  chaves e decidia só pelo estado da janela.
+- **Implemented:** o teste local com dados reais mostrou o poller reescrevendo
+  a mesma data e acrescentando o mesmo evento `provider_key.quota_adjust` a
+  cada rodada de 5 min — quatro chaves reajustadas e quatro eventos por rodada,
+  para sempre. Corrigido no commit `dbd0b15` (PR #54): `adjustmentIsNoop` pula
+  o ajuste quando o motivo já é `quota_exceeded` e a data armazenada é a
+  própria renovação lida, com tolerância de 1 s (`adjustTolerance` — o banco
+  guarda microssegundos, o provedor informa segundos); `parse_failed_retry`
+  nunca é no-op (vira `quota_exceeded`). A decisão de não ajustar deixa só log
+  de depuração, e a chave conta como lida no relatório da rodada.
+- **Reason:** sem a regra, a tarefa periódica virava fonte infindável de
+  gravações e eventos para toda chave desativada por cota com a janela ainda
+  esgotada — exatamente o estado normal entre o estouro e a renovação. A regra
+  espelha a do corretor de desbloqueio do routing (`QuotaUnlockCorrector`:
+  mesma data e mesmo motivo, nada a corrigir).
+- **Decision registered at:** este registro; PR #54 (#42), commit `dbd0b15`;
+  `internal/quota/poller.go` (`adjustmentIsNoop`).
+- **Reference document updated:** `docs/reference/prd.md` (RF-17);
+  `docs/reference/architecture.md` §4.

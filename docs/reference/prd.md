@@ -368,7 +368,9 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
     `quota_exceeded`); leitura sem janela esgotada e motivo `quota_exceeded` →
     a data vira **agora** (só se ainda bloqueada) e o scheduler de reativação
     existente (30 s) devolve a chave. Evento `provider_key.quota_adjust` com
-    `trigger: quota_poll`.
+    `trigger: quota_poll`. O ajuste é **idempotente**: com o motivo já
+    `quota_exceeded` e a data armazenada igual à renovação lida (±1 s), nada é
+    reescrito nem reauditado.
   - Qualquer outra razão (`auth_failed`, `rate_limited`, `error_threshold`,
     manual), leitura recusada ou com erro → **nenhum estado muda** (no Kimi,
     uma chave comum é recusada no endpoint de uso e ainda assim conversa).
