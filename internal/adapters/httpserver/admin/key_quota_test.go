@@ -152,6 +152,93 @@ func TestKeyQuotaRoute_Formatacao(t *testing.T) {
 	}
 }
 
+// TestNewKeyQuotaView_Faixas: limites das faixas visuais (70 e 95), selo
+// "esgotada" a partir de 100, arredondamento a uma casa (o número arredondado
+// define a faixa — nunca "70%" em verde) e largura da barra limitada a 100%.
+func TestNewKeyQuotaView_Faixas(t *testing.T) {
+	cases := []struct {
+		pct       float64
+		wantText  string
+		wantBand  string
+		exhausted bool
+		wantBar   string
+	}{
+		{0, "0", quotaBandNormal, false, "0"},
+		{69.9, "69.9", quotaBandNormal, false, "69.9"},
+		{70, "70", quotaBandAttention, false, "70"},
+		{94.9, "94.9", quotaBandAttention, false, "94.9"},
+		{95, "95", quotaBandCritical, false, "95"},
+		{99.9, "99.9", quotaBandCritical, false, "99.9"},
+		{100, "100", quotaBandCritical, true, "100"},
+		{105.5, "105.5", quotaBandCritical, true, "100"},
+		{42.49713, "42.5", quotaBandNormal, false, "42.5"},
+		{69.96, "70", quotaBandAttention, false, "70"},
+		{99.96, "100", quotaBandCritical, true, "100"},
+	}
+	for _, c := range cases {
+		t.Run(c.wantText, func(t *testing.T) {
+			w := newKeyQuotaWindowView(domain.QuotaWindow{Label: "5h", UsedPct: ptrF(c.pct)})
+			if !w.HasPct {
+				t.Fatalf("pct %v: HasPct = false, want true", c.pct)
+			}
+			if w.UsedText != c.wantText || w.Band != c.wantBand || w.Exhausted != c.exhausted || w.BarPct != c.wantBar {
+				t.Errorf("pct %v → texto %q faixa %q esgotada %v barra %q; want %q %q %v %q",
+					c.pct, w.UsedText, w.Band, w.Exhausted, w.BarPct, c.wantText, c.wantBand, c.exhausted, c.wantBar)
+			}
+		})
+	}
+	// UsedPct (numérico) é o valor arredondado a uma casa.
+	if w := newKeyQuotaWindowView(domain.QuotaWindow{UsedPct: ptrF(42.49713)}); w.UsedPct != 42.5 {
+		t.Errorf("UsedPct = %v, want 42.5", w.UsedPct)
+	}
+}
+
+// TestNewKeyQuotaView_SemPercentual: janela sem percentual não ganha número,
+// faixa nem barra — só rótulo e detalhe.
+func TestNewKeyQuotaView_SemPercentual(t *testing.T) {
+	vm := newKeyQuotaView(7, domain.QuotaSnapshot{Windows: []domain.QuotaWindow{{Label: "MCP Tools"}}})
+	w := vm.Windows[0]
+	if w.HasPct || w.UsedText != "" || w.Band != "" || w.BarPct != "" || w.Exhausted {
+		t.Errorf("janela sem percentual deveria ser só texto: %+v", w)
+	}
+	if w.Label != "MCP Tools" || vm.ErrorText != "" {
+		t.Errorf("rótulo/erro inesperados: %q / %q", w.Label, vm.ErrorText)
+	}
+}
+
+// TestNewKeyQuotaView_SemLeitura: fotografia sem ReadAt não exibe "lido 00:00".
+func TestNewKeyQuotaView_SemLeitura(t *testing.T) {
+	vm := newKeyQuotaView(7, domain.QuotaSnapshot{Windows: []domain.QuotaWindow{{Label: "5h", UsedPct: ptrF(1)}}})
+	if vm.ReadAtText != "" {
+		t.Errorf("ReadAtText = %q, want vazio sem ReadAt", vm.ReadAtText)
+	}
+}
+
+// TestKeyQuotaErrorTone: um tom por classe de erro — "warning" pede ação,
+// "muted" é só informativo, "" é neutro.
+func TestKeyQuotaErrorTone(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"não suportado", &domain.QuotaError{Kind: domain.QuotaErrNotSupported}, "muted"},
+		{"autenticação", &domain.QuotaError{Kind: domain.QuotaErrAuthFailed}, "warning"},
+		{"provedor", &domain.QuotaError{Kind: domain.QuotaErrProvider}, "warning"},
+		{"resposta não reconhecida", &domain.QuotaError{Kind: domain.QuotaErrMalformed}, ""},
+		{"rede", &domain.QuotaError{Kind: domain.QuotaErrNetwork}, ""},
+		{"chave inexistente", postgres.ErrNotFound, ""},
+		{"erro de infra", errors.New("quota: decrypt key: kek antiga"), ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := newKeyQuotaErrorView(7, c.err); got.ErrorTone != c.want || got.ErrorText == "" || got.KeyID != 7 {
+				t.Errorf("view = tone %q text %q key %d; want tone %q com texto e key 7", got.ErrorTone, got.ErrorText, got.KeyID, c.want)
+			}
+		})
+	}
+}
+
 // TestKeyQuotaRoute_SemJanelas: fotografia sem janela vira texto, não linha vazia.
 func TestKeyQuotaRoute_SemJanelas(t *testing.T) {
 	svc := &fakeKeyQuotaService{snap: domain.QuotaSnapshot{KeyID: 7}}
