@@ -211,6 +211,8 @@
   a norma, não a alternativa.
 - **Decision registered at:** `internal/adapters/providerquota/{kimi,zai}.go`;
   commits `0b32ee6` e `d42e0c1`; PR #50.
+- **Atualização posterior (#60):** a classificação "sem plano" virou a classe
+  `no_plan` (em vez de `provider_error`), base da regra RF-18 — ver Deviation 18.
 - **Reference document updated:** `docs/reference/prd.md` (RF-14 — hosts,
   janelas e classificação de falhas); `docs/reference/architecture.md` §2 e §4;
   `docs/reference/jornadas.md` (Jornada 2, item 5); `README.md` ("Planos e
@@ -257,6 +259,11 @@
   sanitização no `Registry`.
 - **Decision registered at:** `internal/adapters/httpserver/admin/key_quota.go`
   (`providerErrorText`); commits `0accaa2` e `d42e0c1`; PR #50.
+- **Atualização posterior (#60):** os casos "sem plano" deixaram de ser
+  `provider_error` e viraram a classe própria `no_plan`, com texto próprio
+  ("sem plano de código ativo no provedor") — ver Deviation 18. O formato
+  "erro do provedor: <motivo>" continua valendo para os demais erros do
+  provedor.
 - **Reference document updated:** `docs/reference/prd.md` (RF-14 — painel);
   `docs/reference/architecture.md` §4 (fluxo 1); `docs/reference/jornadas.md`
   (Jornada 2, item 5); `README.md` ("Planos e cotas por chave").
@@ -284,3 +291,111 @@
   `internal/quota/poller.go` (`adjustmentIsNoop`).
 - **Reference document updated:** `docs/reference/prd.md` (RF-17);
   `docs/reference/architecture.md` §4.
+
+## Deviation 14 — A onda cresceu de quatro para cinco issues (entra #60)
+- **Planned:** `scope.md`/`design.md` — quatro issues de implementação
+  (#39–#42), fechadas na integração com o teste real.
+- **Implemented:** uma quinta filha, a **#60** (polimento do painel + a regra
+  "chave sem plano de código ativo permanece inativa", RF-18), com código
+  próprio e PR #62.
+- **Reason:** feedback do humano no teste local de aceite em 2026-12-14, na
+  íntegra: "a leitura da tela está ruim … quando não há plano de coding ativo
+  a chave deve permanecer inativa".
+- **Decision registered at:** issue #60; épico #38; `scope.md` (RF-18 e a
+  tabela de execução, atualizados nesta reconciliação).
+- **Reference document updated:** `docs/reference/prd.md` (RF-14 e RF-18);
+  `docs/rounds/R12-2026-12-cota-real-planos/scope.md`.
+
+## Deviation 15 — O desenho dizia "não há migration"; o motivo `no_plan` exigiu uma
+- **Planned:** design §2 e §3 — "Nenhuma migration: só leitura de colunas
+  existentes e um `UPDATE` novo"; ADR-0019 — "nenhum esquema de banco novo".
+- **Implemented:** a desativação sem retorno agendado usa um motivo novo,
+  `no_plan`, e o CHECK de `provider_keys.disabled_reason` só aceitava os seis
+  anteriores. Foi criado o par
+  `migrations/202612141400_add_key_disabled_reason_no_plan.{up,down}.sql` (o up
+  derruba e recria o CHECK com a lista completa e comentário; o down primeiro
+  reclassifica as linhas `no_plan` como `auth_failed` e só então restaura o
+  CHECK anterior), com teste de disciplina em `migrations/migrations_test.go` e
+  teste de integração em
+  `internal/adapters/postgres/migrate_no_plan_integration_test.go`.
+- **Reason:** o desenho não previa uma desativação nova; sem ampliar o CHECK,
+  a gravação de `no_plan` falharia no banco. O `disabled_until` continua sendo
+  coluna existente — só passa a admitir o caso "sem retorno agendado".
+- **Decision registered at:** PR #62 (#60); commits `2e7e555` e seguintes.
+- **Reference document updated:** `docs/reference/architecture.md` §2
+  (`migrations/`, 8 pares) e §5 (`provider_keys`); `docs/reference/prd.md`
+  (RF-18).
+
+## Deviation 16 — Cadastro de chave sem plano: registra, mas nasce desativada
+- **Planned:** desenho e RFs da rodada não previam guarda no cadastro; a
+  alternativa óbvia seria recusar o registro da chave sem plano.
+- **Implemented:** `POST /api/web/admin/keys` registra a chave e, com leitura
+  forçada `no_plan`, devolve HTTP 201 com `status: auto_disabled`,
+  `disabled_reason: no_plan` e a mensagem "Chave cadastrada, mas mantida
+  desativada: a conta não tem plano de código ativo no provedor."
+  (`guardNewKeyNoPlan`, auditoria `provider_key.auto_disable` com
+  `trigger: key_create`). Falha na gravação do estado deixa a chave ativa —
+  o poller a alcança em duas rodadas.
+- **Reason:** recusar o cadastro impediria registrar antecipadamente uma chave
+  cujo plano será contratado — ela entra no pool sozinha quando o plano voltar
+  (devolução do poller). A guarda vale para a ativação, não para o registro.
+- **Decision registered at:** `internal/adapters/httpserver/admin/providers.go`
+  (`guardNewKeyNoPlan`); PR #62 (#60).
+- **Reference document updated:** `docs/reference/prd.md` (RF-18);
+  `docs/reference/jornadas.md` (Jornada 2, item 2).
+
+## Deviation 17 — `ApplyTestStatus` não tem CAS: o poller recarrega a chave antes de escrever
+- **Planned:** design §5.4 — a desativação por cota é CAS no repositório
+  (`TransitionToAutoDisabled`), o que resolveria a concorrência entre réplicas
+  e com o disable manual.
+- **Implemented:** a desativação `no_plan` precisa gravar `disabled_until`
+  NULL, e a única chamada existente com esse efeito é `ApplyTestStatus`, que
+  **não tem compare-and-set**. `disableNoPlan` recarrega a chave
+  (`KeySource.GetByID`) e só escreve se ela ainda estiver `enabled` — o que
+  encurta, mas não elimina, a janela de corrida com um disable manual dado
+  durante a rodada (a listagem é um retrato). Limitação documentada no próprio
+  código (`disableNoPlan`).
+- **Reason:** criar uma escrita CAS nova no repositório seria mais uma
+  mudança de contrato numa rodada já longa; a janela residual é de
+  milissegundos e o pior caso é um motivo `no_plan` sobrescrever um disable
+  manual recente — aceitável e explícito.
+- **Decision registered at:** `internal/quota/poller.go` (`disableNoPlan`);
+  PR #62 (#60).
+- **Reference document updated:** `docs/reference/architecture.md` §4 (conta
+  sem plano).
+
+## Deviation 18 — `{}` da Kimi tratado como "sem plano" em endpoint não documentado
+- **Planned:** design §2 e §9 — o formato tratado é o do openchamber e "sem
+  plano" não existia como hipótese; o teste real classificou `{}` como erro do
+  provedor (Deviation 10) e o painel mostrava o motivo (Deviation 12).
+- **Implemented:** o payload vazio da Kimi (`{}`, ou `usage`/`limits`/`usages`
+  todos vazios) e o envelope `code:500` + "…coding plan" da Z.ai viraram a
+  classe **`no_plan`** — a única que desativa a chave e barra a sua ativação.
+  Como o endpoint não é documentado e "vazio" pode ser um instante do
+  provedor, a desativação automática exige **duas leituras consecutivas**
+  (`noPlanDisableThreshold = 2`, em memória) e tem interruptor
+  (`AIPP_QUOTA_NO_PLAN_DISABLE`); as guardas de ativação usam leitura forçada
+  e só barram o caso positivo.
+- **Reason:** mitigar o risco de tirar uma chave boa do pool por uma resposta
+  vazia transitória, sem abrir mão da regra do humano ("quando não há plano de
+  coding ativo a chave deve permanecer inativa"). Qualquer outra classe de
+  erro continua sem efeito sobre o estado da chave.
+- **Decision registered at:** `internal/adapters/providerquota/{kimi,zai}.go`
+  (`domain.QuotaErrNoPlan`); `internal/quota/poller.go`; PR #62 (#60).
+- **Reference document updated:** `docs/reference/prd.md` (RF-14 e RF-18);
+  `docs/reference/architecture.md` §4; `docs/reference/jornadas.md`.
+
+## Deviation 19 — Nota de processo: modelos dos subagentes de implementação
+- **Planned:** implementação por subagentes no modelo default da sessão.
+- **Implemented:** os subagentes de implementação precisaram ser movidos para
+  outro modelo (`k3.1-pro`) após falhas de transporte do provedor default
+  durante a rodada.
+- **Reason:** falhas de transporte do provedor default impediam a execução
+  das tarefas; a troca foi operacional e não altera escopo, desenho nem
+  critérios de aceite.
+- **Decision registered at:** épico #38 e issue #60; nota de processo em
+  `docs/rounds/R12-2026-12-cota-real-planos/deviations.md` (sem efeito no
+  produto).
+- **Reference document updated:** `docs/rounds/R12-2026-12-cota-real-planos/deviations.md`
+  (esta nota) — nenhum documento de referência descreve o modelo usado na
+  implementação.
