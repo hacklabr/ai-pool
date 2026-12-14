@@ -26,13 +26,16 @@
   --color-amber-50:  #fffbeb;
   --color-amber-500: #f59e0b;
   --color-amber-600: #d97706;
+  --color-amber-700: #b45309;
 
   --color-orange-500: #f97316;
   --color-orange-600: #ea580c;
 
   --color-red-50:  #fef2f2;
+  --color-red-400: #f87171;
   --color-red-500: #ef4444;
   --color-red-600: #dc2626;
+  --color-red-700: #b91c1c;
 
   --color-gray-50:  #f9fafb;
   --color-gray-100: #f3f4f6;
@@ -117,6 +120,14 @@
   --color-danger-bg: var(--color-red-50);
   --color-neutral-accent: var(--color-orange-500);
 
+  /* Variantes para TEXTO em tom de sucesso/alerta/erro: mesma matiz dos
+   * tokens acima, um degrau mais escuro para garantir contraste AA (≥ 4.5:1)
+   * sobre a superfície. Os tokens cheitos ficam para preenchimentos, barras e
+   * bordas (exigem só 3:1). Usados pelo bloco de cota (c-quota). */
+  --color-success-text: var(--color-green-700);
+  --color-warning-text: var(--color-amber-700);
+  --color-danger-text: var(--color-red-700);
+
   --color-text: var(--color-gray-900);
   --color-text-muted: var(--color-gray-600);
   --color-text-subtle: var(--color-gray-500);
@@ -179,6 +190,12 @@
   --color-warning-bg: rgba(245, 158, 11, 0.1);
   --color-danger: var(--color-red-500);
   --color-danger-bg: rgba(239, 68, 68, 0.1);
+
+  /* No escuro os tons cheios já têm contraste de texto (superfície escura),
+   * exceto o vermelho-500 (3.9:1) — o -400 entra no lugar. */
+  --color-success-text: var(--color-green-500);
+  --color-warning-text: var(--color-amber-500);
+  --color-danger-text: var(--color-red-400);
 
   --color-text: var(--color-gray-100);
   --color-text-muted: var(--color-gray-400);

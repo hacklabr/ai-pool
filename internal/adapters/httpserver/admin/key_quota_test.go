@@ -104,15 +104,27 @@ func TestKeyQuotaRoute_Sucesso(t *testing.T) {
 
 	body := rec.Body.String()
 	for _, want := range []string{
-		"cota no provedor:",
-		"5h", "<strong>42.5%</strong>",
-		"(1.200.000 / 5.000.000 tokens)",
-		"semanal", "<strong>100%</strong>", "esgotada",
-		"mensal", "<strong>7%</strong>",
-		"MCP Tools", "sem percentual",
+		`cota no provedor`, // rótulo do bloco
+		`<span class="c-quota__plan">GLM Coding Lite</span>`,
+		`lido 10:05`,
+		// 5h: 42.5% → faixa normal, número como meter, barra pela custom property.
+		`c-quota__window c-quota__window--normal`,
+		`aria-label="Cota 5h usada">42.5%</span>`,
+		`aria-valuenow="42.5"`, `aria-valuetext="42.5%"`,
+		`class="c-quota__bar" style="--pct: 42.5%"`,
+		`1.200.000 / 5.000.000 tokens`,
 		"renova", "15:00",
-		"plano <strong>GLM Coding Lite</strong>",
-		"lido 10:05",
+		// semanal: 100% → crítica + selo esgotada + barra cheia.
+		`c-quota__window c-quota__window--critical`,
+		`aria-label="Cota semanal usada">100%</span>`,
+		`c-quota__badge">esgotada</span>`,
+		`style="--pct: 100%"`,
+		// mensal: 7% → normal.
+		`aria-label="Cota mensal usada">7%</span>`,
+		`style="--pct: 7%"`,
+		// MCP Tools: sem percentual → só texto, sem barra.
+		`c-quota__pct c-quota__pct--none">sem percentual</span>`,
+		`role="meter"`, `aria-hidden="true"`,
 		`hx-get="/web/admin/keys/7/quota?refresh=1"`,
 		`hx-target="#key-quota-7"`,
 		`hx-swap="innerHTML"`,
@@ -120,6 +132,16 @@ func TestKeyQuotaRoute_Sucesso(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("fragmento sem %q; body=%s", want, body)
 		}
+	}
+	// A amostra não tem janela em atenção (70..94,9).
+	if strings.Contains(body, "c-quota--attention") || strings.Contains(body, "ZgotmplZ") {
+		t.Errorf("fragmento com faixa inesperada ou valor não-escapado; body=%s", body)
+	}
+	// Janela sem percentual não tem barra nem meter.
+	mcp := body[strings.Index(body, "MCP Tools"):]
+	mcp = mcp[:strings.Index(mcp, "</li>")]
+	if strings.Contains(mcp, "c-quota__meter") || strings.Contains(mcp, "role=") {
+		t.Errorf("janela sem percentual não deveria ter barra/meter: %s", mcp)
 	}
 	// Sem layout: é um fragmento, não uma página.
 	if strings.Contains(body, "<!doctype html>") || strings.Contains(body, "<html") {
@@ -269,27 +291,29 @@ func TestKeyQuotaRoute_Refresh(t *testing.T) {
 	}
 }
 
-// TestKeyQuotaRoute_Erros: uma mensagem PT-BR por classe de erro — nunca 0%.
+// TestKeyQuotaRoute_Erros: uma mensagem PT-BR por classe de erro — nunca 0% —
+// cada uma com o seu tom visual no bloco (warning / muted / neutro).
 func TestKeyQuotaRoute_Erros(t *testing.T) {
 	cases := []struct {
-		name string
-		err  error
-		want string
+		name     string
+		err      error
+		want     string
+		wantTone string // "" = neutro (sem modifier)
 	}{
-		{"não suportado", &domain.QuotaError{Kind: domain.QuotaErrNotSupported}, "sem leitura de cota para este provedor"},
-		{"autenticação", &domain.QuotaError{Kind: domain.QuotaErrAuthFailed, Status: 401, Msg: "Invalid Authentication"}, "autenticação recusada pelo provedor"},
-		{"provedor", &domain.QuotaError{Kind: domain.QuotaErrProvider, Status: 503}, "provedor indisponível"},
-		{"provedor sem mensagem com status 200", &domain.QuotaError{Kind: domain.QuotaErrProvider, Status: 200}, "provedor indisponível"},
-		{"provedor com mensagem: sem plano (Z.ai real, já mapeada pelo leitor)", &domain.QuotaError{Kind: domain.QuotaErrProvider, Status: 200, Msg: "conta sem plano de código no provedor"}, "erro do provedor: conta sem plano de código no provedor"},
-		{"provedor com mensagem: payload vazio (Kimi real)", &domain.QuotaError{Kind: domain.QuotaErrProvider, Status: 200, Msg: "resposta vazia do provedor (conta sem plano de código?)"}, "erro do provedor: resposta vazia do provedor (conta sem plano de código?)"},
-		{"provedor com mensagem bruta do provedor", &domain.QuotaError{Kind: domain.QuotaErrProvider, Status: 200, Msg: "Service Unavailable"}, "erro do provedor: Service Unavailable"},
-		{"provedor com mensagem longa é truncada em 80", &domain.QuotaError{Kind: domain.QuotaErrProvider, Msg: strings.Repeat("x", 100)}, "erro do provedor: " + strings.Repeat("x", 80) + "…"},
-		{"provedor com mensagem multibyte truncada por runa", &domain.QuotaError{Kind: domain.QuotaErrProvider, Msg: strings.Repeat("错", 100)}, "erro do provedor: " + strings.Repeat("错", 80) + "…"},
-		{"provedor com mensagem de 80 runas inteiras", &domain.QuotaError{Kind: domain.QuotaErrProvider, Msg: strings.Repeat("y", 80)}, "erro do provedor: " + strings.Repeat("y", 80) + "<"},
-		{"resposta não reconhecida", &domain.QuotaError{Kind: domain.QuotaErrMalformed}, "resposta do provedor não reconhecida"},
-		{"rede", &domain.QuotaError{Kind: domain.QuotaErrNetwork}, "falha de rede"},
-		{"chave inexistente", fmt.Errorf("quota: load key: %w", postgres.ErrNotFound), "chave não encontrada"},
-		{"erro de infra", errors.New("quota: decrypt key: kek antiga"), "não foi possível ler a cota"},
+		{"não suportado", &domain.QuotaError{Kind: domain.QuotaErrNotSupported}, "sem leitura de cota para este provedor", "muted"},
+		{"autenticação", &domain.QuotaError{Kind: domain.QuotaErrAuthFailed, Status: 401, Msg: "Invalid Authentication"}, "autenticação recusada pelo provedor", "warning"},
+		{"provedor", &domain.QuotaError{Kind: domain.QuotaErrProvider, Status: 503}, "provedor indisponível", "warning"},
+		{"provedor sem mensagem com status 200", &domain.QuotaError{Kind: domain.QuotaErrProvider, Status: 200}, "provedor indisponível", "warning"},
+		{"provedor com mensagem: sem plano (Z.ai real, já mapeada pelo leitor)", &domain.QuotaError{Kind: domain.QuotaErrProvider, Status: 200, Msg: "conta sem plano de código no provedor"}, "erro do provedor: conta sem plano de código no provedor", "warning"},
+		{"provedor com mensagem: payload vazio (Kimi real)", &domain.QuotaError{Kind: domain.QuotaErrProvider, Status: 200, Msg: "resposta vazia do provedor (conta sem plano de código?)"}, "erro do provedor: resposta vazia do provedor (conta sem plano de código?)", "warning"},
+		{"provedor com mensagem bruta do provedor", &domain.QuotaError{Kind: domain.QuotaErrProvider, Status: 200, Msg: "Service Unavailable"}, "erro do provedor: Service Unavailable", "warning"},
+		{"provedor com mensagem longa é truncada em 80", &domain.QuotaError{Kind: domain.QuotaErrProvider, Msg: strings.Repeat("x", 100)}, "erro do provedor: " + strings.Repeat("x", 80) + "…", "warning"},
+		{"provedor com mensagem multibyte truncada por runa", &domain.QuotaError{Kind: domain.QuotaErrProvider, Msg: strings.Repeat("错", 100)}, "erro do provedor: " + strings.Repeat("错", 80) + "…", "warning"},
+		{"provedor com mensagem de 80 runas inteiras", &domain.QuotaError{Kind: domain.QuotaErrProvider, Msg: strings.Repeat("y", 80)}, "erro do provedor: " + strings.Repeat("y", 80) + "<", "warning"},
+		{"resposta não reconhecida", &domain.QuotaError{Kind: domain.QuotaErrMalformed}, "resposta do provedor não reconhecida", ""},
+		{"rede", &domain.QuotaError{Kind: domain.QuotaErrNetwork}, "falha de rede", ""},
+		{"chave inexistente", fmt.Errorf("quota: load key: %w", postgres.ErrNotFound), "chave não encontrada", ""},
+		{"erro de infra", errors.New("quota: decrypt key: kek antiga"), "não foi possível ler a cota", ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -303,11 +327,23 @@ func TestKeyQuotaRoute_Erros(t *testing.T) {
 				t.Fatalf("status = %d, want 200 (erro dentro do fragmento); body=%s", rec.Code, rec.Body.String())
 			}
 			body := rec.Body.String()
-			if !strings.Contains(body, "cota no provedor:") || !strings.Contains(body, c.want) {
-				t.Errorf("fragmento deveria conter %q; body=%s", c.want, body)
+			// O bloco mantém o rótulo e vira o estado de erro com o tom da classe.
+			wantClass := `class="c-quota__error`
+			if c.wantTone != "" {
+				wantClass += ` c-quota__error--` + c.wantTone
 			}
-			if strings.Contains(body, "0%") || strings.Contains(body, "lido ") {
-				t.Errorf("erro não deveria exibir percentual nem horário de leitura; body=%s", body)
+			wantClass += `"`
+			for _, want := range []string{"cota no provedor", `c-quota c-quota--error"`, wantClass, c.want} {
+				if !strings.Contains(body, want) {
+					t.Errorf("fragmento deveria conter %q; body=%s", want, body)
+				}
+			}
+			if strings.Contains(body, "0%") || strings.Contains(body, "lido ") || strings.Contains(body, "c-quota__windows") {
+				t.Errorf("erro não deveria exibir percentual, horário de leitura nem janelas; body=%s", body)
+			}
+			// Provedor sem leitura é só informativo: sem o ⚠ e em tom atenuado.
+			if c.wantTone == "muted" && strings.Contains(body, "⚠") {
+				t.Errorf("erro 'muted' não deveria levar ⚠; body=%s", body)
 			}
 			// Msg só vai para a tela no erro do provedor (sanitizada, sem a
 			// chave); nos demais erros, nunca — nem texto interno de infra.
@@ -404,37 +440,89 @@ func TestKeyQuotaRoute_SoGET(t *testing.T) {
 }
 
 // TestTemplateRenderer_RenderKeyQuotaPartial renderiza o partial diretamente
-// via renderPartial (sucesso e erro) e valida headers + conteúdo.
+// via renderPartial: bloco com plano e sem plano, as três faixas + esgotada,
+// janela sem percentual, erros por tom, headers e conteúdo.
 func TestTemplateRenderer_RenderKeyQuotaPartial(t *testing.T) {
 	r, err := NewTemplateRenderer(webassets.TemplatesFS())
 	if err != nil {
 		t.Fatalf("NewTemplateRenderer failed: %v", err)
 	}
+	render := func(vm keyQuotaView) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		if err := r.renderPartial(rec, "partials/key_quota.html", vm); err != nil {
+			t.Fatalf("renderPartial: %v", err)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+			t.Errorf("Content-Type = %q, want text/html", ct)
+		}
+		return rec.Body.String()
+	}
 
-	rec := httptest.NewRecorder()
-	if err := r.renderPartial(rec, "partials/key_quota.html", newKeyQuotaView(7, sampleSnapshot())); err != nil {
-		t.Fatalf("renderPartial: %v", err)
+	// Sucesso com plano: bloco completo, sem layout.
+	vm := newKeyQuotaView(7, sampleSnapshot())
+	body := render(vm)
+	if !strings.HasPrefix(body, `<div class="c-quota">`) {
+		t.Errorf("partial deveria começar com o bloco; body=%q", body[:min(len(body), 40)])
 	}
-	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
-		t.Errorf("Content-Type = %q, want text/html", ct)
-	}
-	body := rec.Body.String()
-	if !strings.HasPrefix(body, "cota no provedor: ") {
-		t.Errorf("partial deveria começar com o rótulo; body=%q", body)
+	for _, want := range []string{`<span class="c-quota__plan">GLM Coding Lite</span>`, "lido 10:05", `c-quota__window--normal`, `c-quota__window--critical`, "esgotada"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("partial sem %q", want)
+		}
 	}
 	if strings.Contains(body, "layouts") || strings.Contains(body, "<html") {
 		t.Error("partial não deveria incluir layout")
 	}
 
-	recErr := httptest.NewRecorder()
-	if err := r.renderPartial(recErr, "partials/key_quota.html", keyQuotaView{ErrorText: "falha de rede"}); err != nil {
-		t.Fatalf("renderPartial erro: %v", err)
+	// Sem plano: o título do bloco aparece sozinho (sem o título do plano).
+	if body := render(newKeyQuotaView(7, domain.QuotaSnapshot{Windows: []domain.QuotaWindow{{Label: "5h", UsedPct: ptrF(1)}}})); strings.Contains(body, "c-quota__plan") || !strings.Contains(body, "cota no provedor") {
+		t.Errorf("partial sem plano inesperado: %q", body)
 	}
-	if !strings.Contains(recErr.Body.String(), "cota no provedor: <span class=\"u-text-muted\">falha de rede</span>") {
-		t.Errorf("partial de erro inesperado: %q", recErr.Body.String())
+
+	// Três faixas nos limites (69,9 / 70 / 95) + esgotada + sem percentual.
+	body = render(newKeyQuotaView(7, domain.QuotaSnapshot{Windows: []domain.QuotaWindow{
+		{Label: "a", UsedPct: ptrF(69.9)},
+		{Label: "b", UsedPct: ptrF(70)},
+		{Label: "c", UsedPct: ptrF(95)},
+		{Label: "d", UsedPct: ptrF(100)},
+		{Label: "e"},
+	}}))
+	for _, want := range []string{
+		`class="c-quota__window c-quota__window--normal"`, `>69.9%</span>`,
+		`class="c-quota__window c-quota__window--attention"`, `>70%</span>`,
+		`class="c-quota__window c-quota__window--critical"`, `>95%</span>`,
+		`>100%</span>`, `c-quota__badge">esgotada</span>`,
+		`c-quota__pct--none">sem percentual</span>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("partial de faixas sem %q; body=%s", want, body)
+		}
 	}
-	if strings.Contains(recErr.Body.String(), "hx-get") {
-		t.Error("erro sem KeyID não deveria ter botão")
+	// Só a janela esgotada leva o selo; a janela sem percentual não tem meter.
+	if n := strings.Count(body, "esgotada"); n != 1 {
+		t.Errorf("selo esgotada %d vezes, want 1", n)
+	}
+	if n := strings.Count(body, `role="meter"`); n != 4 {
+		t.Errorf("role=meter em %d janelas, want 4", n)
+	}
+
+	// Erros por tom (warning / muted / neutro); sem KeyID não há botão.
+	for _, c := range []struct {
+		tone, wantClass string
+	}{
+		{"warning", `class="c-quota__error c-quota__error--warning"`},
+		{"muted", `class="c-quota__error c-quota__error--muted"`},
+		{"", `class="c-quota__error"`},
+	} {
+		body = render(keyQuotaView{ErrorText: "falha de rede", ErrorTone: c.tone})
+		for _, want := range []string{`class="c-quota c-quota--error"`, "cota no provedor", c.wantClass} {
+			if !strings.Contains(body, want) {
+				t.Errorf("partial de erro (tom %q) sem %q; body=%s", c.tone, want, body)
+			}
+		}
+		if strings.Contains(body, "hx-get") {
+			t.Error("erro sem KeyID não deveria ter botão")
+		}
 	}
 
 	// Partial inexistente: erro explícito (não fragmento vazio silencioso).
