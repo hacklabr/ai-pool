@@ -87,6 +87,12 @@ type Config struct {
 	UnderutilizationThresholdPct    float64 // AIPP_UNDERUTILIZATION_THRESHOLD_PCT (default 30)
 	UnderutilizationDaysBeforeReset int     // AIPP_UNDERUTILIZATION_DAYS_BEFORE_RESET (default 2)
 
+	// Leitura da cota real dos planos (RF-14): tempo máximo de cada leitura
+	// na API de uso do provedor e idade máxima de uma leitura reaproveitada
+	// do painel. Ambos devem ser > 0.
+	QuotaReadTimeout time.Duration // AIPP_QUOTA_READ_TIMEOUT (default 8s)
+	QuotaSnapshotTTL time.Duration // AIPP_QUOTA_SNAPSHOT_TTL (default 15m)
+
 	// Organização default (multi-tenant ready)
 	DefaultOrgID int64
 
@@ -145,6 +151,10 @@ func Load() (*Config, error) {
 		UnderutilizationThresholdPct:    getenvFloat64("AIPP_UNDERUTILIZATION_THRESHOLD_PCT", 30),
 		UnderutilizationDaysBeforeReset: getenvInt("AIPP_UNDERUTILIZATION_DAYS_BEFORE_RESET", 2),
 
+		// Go duration ("8s", "15m").
+		QuotaReadTimeout: getduration("AIPP_QUOTA_READ_TIMEOUT", 8*time.Second),
+		QuotaSnapshotTTL: getduration("AIPP_QUOTA_SNAPSHOT_TTL", 15*time.Minute),
+
 		DefaultOrgID: getenvInt64("DEFAULT_ORG_ID", 1),
 
 		EnableMetrics: getbool("ENABLE_METRICS", false),
@@ -193,6 +203,14 @@ func (c *Config) Validate() error {
 	}
 	if c.UnderutilizationDaysBeforeReset < 0 {
 		return errors.New("config: AIPP_UNDERUTILIZATION_DAYS_BEFORE_RESET must be >= 0")
+	}
+	// Leitura da cota real (RF-14): timeout 0 cortaria a leitura antes de
+	// começar e TTL 0 invalidaria toda leitura — ambos precisam ser > 0.
+	if c.QuotaReadTimeout <= 0 {
+		return errors.New("config: AIPP_QUOTA_READ_TIMEOUT must be > 0")
+	}
+	if c.QuotaSnapshotTTL <= 0 {
+		return errors.New("config: AIPP_QUOTA_SNAPSHOT_TTL must be > 0")
 	}
 	return nil
 }
