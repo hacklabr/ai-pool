@@ -90,11 +90,13 @@ visibilidade de uso.
    desabilitar a si mesmo); listar/revogar tokens de qualquer usuário.
 5. **Acompanhar saúde do pool:** tela de Chaves mostra estados
    `enabled / auto_disabled / manual_disabled`, motivo, contadores de erro e
-   `disabled_until`, e, por chave, a linha **"cota no provedor"** (janelas 5h,
-   semanal, mensal e as demais que o provedor informar, % usado, quando
-   renova, plano e horário da leitura — carregada sob demanda, com botão
-   atualizar; em provedor sem leitura ou com falha aparece um texto, nunca 0%;
-   RF-14); pode forçar disable/enable. Chaves se auto-desabilitam (5 erros/2
+   `disabled_until`, e, por chave, a linha **"cota no provedor"** (as janelas
+   que o provedor informar — nos planos do pool, 5h e semanal —, % usado,
+   quando renova, plano e horário da leitura; carregada sob demanda, com botão
+   atualizar; em provedor sem leitura ou com falha aparece um texto — no erro
+   do provedor, com o motivo informado por ele, ex.: "conta sem plano de
+   código no provedor" —, nunca 0%; RF-14); pode forçar disable/enable. Chaves
+   se auto-desabilitam (5 erros/2
    min) ou saem do pool antes do primeiro erro quando a leitura periódica vê a
    janela estourada (RF-17); em provedores com leitor, a data de desbloqueio é
    corrigida para a renovação real (RF-15) e reativam sozinhas na data certa

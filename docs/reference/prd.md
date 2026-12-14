@@ -241,43 +241,56 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   de uso** autenticada pela própria chave do plano. O pool lê essa API por
   chave (`internal/quota`, porta `domain.QuotaReader` em
   `internal/domain/quota.go`) e guarda uma **fotografia** por chave
-  (`domain.QuotaSnapshot`): janelas normalizadas (`5h`, `weekly`, `monthly`,
-  `other` — rótulos "5h", "semanal", "mensal", "MCP Tools" ou a duração por
-  extenso), % usado (0..100; ausente quando o provedor não informa — nunca
-  0%), data da renovação, unidade e valores usado/total/resto quando informados,
-  nome do plano e horário da leitura (ADR-0019).
+  (`domain.QuotaSnapshot`): as janelas que o provedor informar (nos planos do
+  pool, em 2026-12-14: 5h e semanal), normalizadas em `5h`/`weekly`/`monthly`/
+  `other` (rótulos "5h", "semanal", "mensal", "MCP Tools" ou a duração por
+  extenso — `monthly` é tratada caso o provedor a envie, mas não apareceu nas
+  respostas reais), % usado (0..100; ausente quando o provedor não informa —
+  nunca 0%), data da renovação, unidade e valores usado/total/resto quando
+  informados, nome do plano (Z.ai) e horário da leitura (ADR-0019).
 - **Hosts com leitor** (`internal/adapters/providerquota`, tabela FIXA host →
   URL de uso; qualquer outro host → `not_supported`, sem decifrar nem chamar
   rede): `api.z.ai` → `GET https://api.z.ai/api/monitor/usage/quota/limit`
   (envelope `{code, success, msg, data}`; janelas `TOKENS_LIMIT`,
-  `CREDIT_LIMIT`, `TIME_LIMIT`); `api.kimi.com` →
-  `GET https://api.kimi.com/coding/v1/usages` (formato novo
-  `usages.limit_5h|limit_7d|limit_month_total`; cai para o formato antigo
-  `usage` + `limits[]` quando `usages` não rende janela). A chave vai só no
+  `CREDIT_LIMIT`, `TIME_LIMIT`; na resposta real só `CREDIT_LIMIT`, 5h e
+  semanal, `nextResetTime` em milissegundos, `data.level` = nome do plano);
+  `api.kimi.com` → `GET https://api.kimi.com/coding/v1/usages` (resposta real
+  híbrida: `usages.limit_5h`/`limit_7d` — sem `limit_month_total` nas contas
+  do pool — junto com o formato antigo `usage` + `limits[]`; só o `usages`
+  vira janela quando rende alguma, e o formato antigo é lido apenas quando
+  `usages` não rende nada). A chave vai só no
   header `Authorization: Bearer`, é zeroizada depois da leitura e é removida de
   qualquer mensagem de erro ecoada pelo provedor.
 - **Falhas classificadas** (`domain.QuotaErrorKind`, mesmos valores do rótulo
   `result` da métrica): `not_supported`, `auth_failed` (HTTP 401/403; na Z.ai
-  também envelope com `code` 1001–1004, 401 ou 403), `provider_error`,
+  também envelope com `code` 1001–1004, 401 ou 403; na Kimi também um objeto
+  `error` de credencial/permissão dentro de um 200), `provider_error`,
   `malformed_response` (nenhuma janela legível, corpo inválido ou grande
-  demais), `network_error`. Formato desconhecido é erro explícito, nunca zero.
+  demais), `network_error`. Payload vazio (`{}` com HTTP 200 na Kimi) e
+  "conta sem plano de código" (Z.ai: HTTP 200 com `code:500`) são **erro do
+  provedor** — a chave autentica, não há cota para ler —, não resposta
+  malformada. Formato desconhecido é erro explícito, nunca zero.
 - **Painel:** cada cartão da tela de chaves carrega, sob demanda (HTMX
   `hx-trigger="load"`), a linha **"cota no provedor"** (`partials/key_quota.html`
   — uma janela por item com % usado, "esgotada", valores e "renova …", plano,
   "lido HH:MM" e botão atualizar): `GET /web/admin/keys/{id}/quota` (sessão +
   papel admin, grupo de páginas); `?refresh=1` ignora a última leitura em
   memória. Erros aparecem como texto claro dentro do fragmento ("sem leitura de
-  cota para este provedor", "autenticação recusada pelo provedor", "provedor
-  indisponível", "resposta do provedor não reconhecida", "falha de rede") —
-  nunca como 0%. Sem DB, o fragmento diz "leitura de cota não configurada".
+  cota para este provedor", "autenticação recusada pelo provedor", "resposta
+  do provedor não reconhecida", "falha de rede"; no erro do provedor,
+  "erro do provedor: <motivo>" — a mensagem dele, já sanitizada e sem a
+  chave, truncada em 80 runas: "erro do provedor: conta sem plano de
+  código no provedor", "erro do provedor: resposta vazia do provedor (conta
+  sem plano de código?)"; sem mensagem, "provedor indisponível") — nunca como
+  0%. Sem DB, o fragmento diz "leitura de cota não configurada".
 - **Última leitura em memória** (`store.MemoryQuotaView`, porta
   `domain.QuotaView`): `Put` só substitui por leitura mais recente; `Get` é
   O(1), sem I/O — pode ser consultada no caminho da escolha de chave. Perde-se
   a cada restart. O painel reaproveita a leitura por até
   `AIPP_QUOTA_SNAPSHOT_TTL` (15m; `> 0` — a orientação de operação é mantê-la
   acima do intervalo da leitura periódica); cada leitura tem no máximo
-  `AIPP_QUOTA_READ_TIMEOUT` (8s; > 0 — o leitor HTTP aplica ainda um teto fixo
-  de 8 s por chamada).
+  `AIPP_QUOTA_READ_TIMEOUT` (8s; > 0 — o mesmo limite vale no serviço, no
+  leitor HTTP e na resolução do corretor de desbloqueio).
 - **Métrica** `aipp_quota_reads_total{source,result}` (`source` em
   `zai|kimi|unknown`; `result` = `ok` ou a classe do erro): uma por tentativa
   — painel, leitura periódica (RF-17) e correção do desbloqueio (RF-15).

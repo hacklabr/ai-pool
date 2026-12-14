@@ -89,7 +89,7 @@ Pontos estruturais:
 | `internal/adapters/httpserver/admin` | UI + API admin: sessões (cookie httpOnly + CSRF double-submit), RBAC (role admin/user), CRUD completo, convites, teste de chaves (429 dispara a correção da data pela leitura), dashboard/auditoria JSON, fragmento "cota no provedor" por chave, templates | postgres, domain |
 | `internal/adapters/postgres` | Pool pgx, migrations (golang-migrate + embed.FS), 10 repositórios (`*_repo.go`), TokenValidator (HMAC+pepper, constant-time), KeyResolver, adapters de portas do routing (`routing_adapters.go`), `KeyRepo.AdjustAutoDisabled` | pgx/v5, golang-migrate |
 | `internal/adapters/store` | Implementações in-memory: LRU (com dirty-tracking + flush debounce 60s), afinidade (TTL 30min, LRU eviction), sessões (12h), rate-limit (x/time/rate), `MemoryQuotaView` (última leitura de cota por chave), IdentityDecryptor (dev) | domain, x/time |
-| `internal/adapters/providerquota` | Leitores HTTP da API de uso por host (`Registry` implementa `domain.QuotaReader`; tabela fixa `api.z.ai` → Z.ai, `api.kimi.com` → Kimi; `parse.go` decodificação defensiva: percentual, epoch/RFC3339, duração → janela normalizada) | domain, routing (`SanitizeUpstreamMessage`) |
+| `internal/adapters/providerquota` | Leitores HTTP da API de uso por host (`Registry` implementa `domain.QuotaReader`; tabela fixa `api.z.ai` → Z.ai, `api.kimi.com` → Kimi; `parse.go` decodificação defensiva: percentual, epoch/RFC3339, duração → janela normalizada; resposta real híbrida da Kimi, payload vazio e "sem plano de código" como `provider_error`) | domain, routing (`SanitizeUpstreamMessage`) |
 | `internal/adapters/crypto` | Envelope encryption AES-256-GCM: map KEK por `encryption_key_id` (rotação), formato `nonce‖ciphertext‖tag`, `LoadKEKFromFile` (32 bytes raw) | stdlib crypto |
 | `internal/adapters/security` | `SanitizingHandler` (slog): redação por nome de atributo + regexes de secrets (tokens sk-aipp, Bearer, AWS/Google keys, Authorization) | stdlib slog |
 | `migrations/` | Fonte de verdade do schema (4 pares up/down), embed.FS | golang-migrate |
@@ -180,7 +180,9 @@ rede entra no caminho do request. Não há migration: só leitura de colunas exi
    (`hx-trigger="load"`; `?refresh=1` força leitura nova). O handler (`admin/key_quota.go`,
    porta `KeyQuotaService`) chama `GetKeyQuota`, que devolve a leitura da view se mais nova que
    `SnapshotTTL` — senão lê de novo no provedor — e renderiza `partials/key_quota.html` como
-   fragmento. Erros viram texto claro dentro do fragmento, nunca 0%.
+   fragmento. Erros viram texto claro dentro do fragmento, nunca 0%; só no erro do provedor o
+   texto carrega o motivo informado por ele (mensagem já sanitizada e sem a chave, truncada em
+   80 runas — ex.: "erro do provedor: conta sem plano de código no provedor").
 2. **Poller → view.** A cada `AIPP_QUOTA_POLL_INTERVAL` o `Poller` lista as chaves da
    organização, pula `manual_disabled`, provedores inativos e sem leitor, e lê as demais com
    até `AIPP_QUOTA_POLL_CONCURRENCY` em paralelo (cada leitura também conta na métrica).
@@ -194,7 +196,8 @@ rede entra no caminho do request. Não há migration: só leitura de colunas exi
    atrasa ou altera a resposta ao cliente.
 
 **Wiring (`cmd/aipp/main.go`):** bloco `// === Cota real dos planos (épico #38) ===` cria
-`MemoryQuotaView`, `providerquota.NewRegistry(upstreamClient, WithLogger(logger))` e `quota.NewService` (repositórios
+`MemoryQuotaView`, `providerquota.NewRegistry(upstreamClient, WithLogger(logger),
+WithTimeout(cfg.QuotaReadTimeout))` e `quota.NewService` (repositórios
 próprios sobre o pool + `buildDecryptor`); `// === Desbloqueio pela leitura (RF-15, #40) ===`
 cria o `QuotaUnlockCorrector` (`quota.NewResolver` + `KeyRepo` + auditoria) só com DB,
 interruptor ligado e serviço; `buildRoutingEngine(cfg, logger, pool, quotaUnlock)` recebe o
@@ -208,7 +211,7 @@ shutdown. O admin recebe `SetKeyQuotaService` e `SetQuotaUnlockCorrector`. Sem D
 
 | Variável | Default | Efeito |
 |---|---|---|
-| `AIPP_QUOTA_READ_TIMEOUT` | `8s` | tempo máximo de cada leitura (também da resolução do corretor); o `Registry` aplica ainda um teto fixo de 8 s por chamada |
+| `AIPP_QUOTA_READ_TIMEOUT` | `8s` | tempo máximo de cada leitura — chega ao `Service`, ao `Registry` (`WithTimeout`) e à resolução do corretor |
 | `AIPP_QUOTA_SNAPSHOT_TTL` | `15m` | idade máxima de uma leitura reaproveitada (painel e escolha de chave) |
 | `AIPP_QUOTA_UNLOCK_ENABLED` | `true` | corretor da data de desbloqueio (RF-15) |
 | `AIPP_QUOTA_SELECT_ENABLED` | `true` | escolha por folga em sessão nova (RF-16) |

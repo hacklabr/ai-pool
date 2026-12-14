@@ -148,11 +148,12 @@ cota contratada está sobrando.
 A **cota real** também vem do provedor: para os planos Z.ai GLM Coding Plan e
 Kimi Code, o pool consulta a API de uso com a própria chave de cada plano e
 mostra, no cartão de cada chave da tela de chaves, a linha "cota no provedor" —
-janelas (5h, semanal, mensal e as demais que o provedor informar) com o %
+as janelas que o provedor informar (nos planos do pool, 5h e semanal) com o %
 usado, quando renova, o nome do plano e o horário da leitura, carregada sob
 demanda e com botão de atualizar. Falhas aparecem como texto (provedor sem
-leitura, autenticação recusada, provedor indisponível, resposta não
-reconhecida, rede), nunca como 0%. A última leitura de cada chave fica em
+leitura, autenticação recusada, erro do provedor — com o motivo informado por
+ele, ex.: conta sem plano de código —, resposta não reconhecida, rede), nunca
+como 0%. A última leitura de cada chave fica em
 memória e é reaproveitada por até `AIPP_QUOTA_SNAPSHOT_TTL` (15m por padrão);
 cada consulta tem no máximo `AIPP_QUOTA_READ_TIMEOUT` (8s por padrão). A
 estimativa local do ciclo continua como plano B para provedores sem leitura.
