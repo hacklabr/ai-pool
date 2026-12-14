@@ -693,44 +693,44 @@ type UsageStatsRow struct {
 //   - user     → LEFT JOIN users (username; "(deleted)" se removido)
 //   - key      → LEFT JOIN provider_keys (label; "(deleted)" se removida)
 //   - provider → LEFT JOIN providers (slug)
-//   - model    → r.model direto (pode ser modelo removido — histórico preservado)
+//   - model    → l.model direto (pode ser modelo removido — histórico preservado)
 //
 // LEFT JOIN preserva histórico mesmo após remoção da entidade (auditável).
 // ORDER BY total_tokens DESC: ranking natural (maiores consumidores primeiro).
+// O GROUP BY é montado só com colunas (nunca com a constante `0` do id de
+// model) — ver comentário dentro da função.
 func (r *UsageLogRepo) QueryUsageStatsBreakdown(ctx context.Context, f UsageStatsFilters, dim string) ([]UsageStatsRow, error) {
-	// select/expr/join por dimensão — strings fixas (sem input do usuário).
-	var sel, grp, join string
+	// select/group/join/idExpr por dimensão — strings FIXAS (nunca input do
+	// usuário; `dim` só escolhe o case).
+	//
+	// GROUP BY lista apenas COLUNAS. O primeiro campo do SELECT (idExpr) é o
+	// id da entidade ou a constante `0` (dimensão model, sem id) — e a
+	// constante NÃO entra no agrupamento: o PostgreSQL lê um inteiro no
+	// GROUP BY como POSIÇÃO da lista SELECT, então `GROUP BY 0, l.model`
+	// falhava com "GROUP BY position 0 is not in select list" e o gráfico
+	// "Por modelo" ficava vazio (issue #44). Agrupar por l.<id> além do
+	// label preserva o histórico de entidades removidas (LEFT JOIN →
+	// "(deleted)" com um grupo por id).
+	var sel, grp, join, idExpr string
 	switch dim {
 	case "user":
-		sel, grp, join = `COALESCE(u.username, '(deleted)')`, `u.username`,
-			` LEFT JOIN users u ON u.id = l.user_id`
+		sel, grp, join, idExpr = `COALESCE(u.username, '(deleted)')`, `l.user_id, u.username`,
+			` LEFT JOIN users u ON u.id = l.user_id`, `l.user_id`
 	case "key":
-		sel, grp, join = `COALESCE(k.label, '(deleted)')`, `k.label`,
-			` LEFT JOIN provider_keys k ON k.id = l.key_id`
+		sel, grp, join, idExpr = `COALESCE(k.label, '(deleted)')`, `l.key_id, k.label`,
+			` LEFT JOIN provider_keys k ON k.id = l.key_id`, `l.key_id`
 	case "provider":
-		sel, grp, join = `COALESCE(p.slug, '(deleted)')`, `p.slug`,
-			` LEFT JOIN providers p ON p.id = l.provider_id`
+		sel, grp, join, idExpr = `COALESCE(p.slug, '(deleted)')`, `l.provider_id, p.slug`,
+			` LEFT JOIN providers p ON p.id = l.provider_id`, `l.provider_id`
 	case "model":
-		sel, grp, join = `l.model`, `l.model`, ``
+		sel, grp, join, idExpr = `l.model`, `l.model`, ``, `0`
 	default:
 		return nil, fmt.Errorf("UsageLogRepo.QueryUsageStatsBreakdown: dimensão inválida %q", dim)
 	}
 
 	where, args := usageStatsWhere(f)
-	// Dimensão temporal (date_trunc) não se aplica aqui — somente agrupamentos
-	// por entidade. selectExpr inclui o id quando a dimensão o tem.
-	selExpr := sel
-	idExpr := `0`
-	switch dim {
-	case "user":
-		idExpr = `l.user_id`
-	case "key":
-		idExpr = `l.key_id`
-	case "provider":
-		idExpr = `l.provider_id`
-	}
 
-	q := `SELECT ` + idExpr + `, ` + selExpr + `,
+	q := `SELECT ` + idExpr + `, ` + sel + `,
 		COUNT(*),
 		COALESCE(SUM(l.prompt_tokens), 0),
 		COALESCE(SUM(l.completion_tokens), 0),
@@ -740,7 +740,7 @@ func (r *UsageLogRepo) QueryUsageStatsBreakdown(ctx context.Context, f UsageStat
 		COALESCE(AVG(l.latency_ms), 0)
 	FROM usage_logs l` + join + `
 	WHERE ` + where + `
-	GROUP BY ` + idExpr + `, ` + grp + `
+	GROUP BY ` + grp + `
 	ORDER BY 7 DESC NULLS LAST`
 
 	rows, err := r.pool.Query(ctx, q, args...)

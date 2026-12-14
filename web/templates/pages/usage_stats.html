@@ -155,6 +155,13 @@
                textStyle: { color: '#999', fontSize: 13, fontWeight: 'normal' } }
     });
   }
+  // Falha de carga (rede OU breakdown que o servidor não conseguiu calcular —
+  // sinalizado em data.errors[dim]) é distinta de "sem dados no período".
+  function failed(c) {
+    if (!c) return;
+    c.setOption({ title: { text: 'Não foi possível carregar.', left: 'center',
+      top: 'middle', textStyle: { color: '#999', fontSize: 13, fontWeight: 'normal' } } });
+  }
   function bar(c, labels, values, orient) {
     var horizontal = orient === 'horizontal';
     c.setOption({
@@ -204,19 +211,18 @@
       // Breakdowns: barras horizontais, top 10 por tokens.
       var bds = {};
       (data.breakdowns || []).forEach(function (b) { bds[b.dimension] = b.rows || []; });
+      var errs = data.errors || {};
       [[byUser, 'user'], [byKey, 'key'], [byModel, 'model']].forEach(function (pair) {
         var c = pair[0], dim = pair[1];
         if (!c) return;
+        if (errs[dim]) { failed(c); return; }
         var rows = (bds[dim] || []).filter(function (r) { return r.total_tokens > 0; }).slice(0, 10);
         if (!rows.length) { empty(c); return; }
         bar(c, rows.map(function (r) { return r.label; }),
                rows.map(function (r) { return r.total_tokens; }), 'horizontal');
       });
     } catch (e) {
-      [seriesChart, byUser, byKey, byModel].forEach(function (c) {
-        if (c) c.setOption({ title: { text: 'Não foi possível carregar.', left: 'center',
-          top: 'middle', textStyle: { color: '#999', fontSize: 13, fontWeight: 'normal' } } });
-      });
+      [seriesChart, byUser, byKey, byModel].forEach(failed);
     }
     window.addEventListener('resize', function () {
       charts.forEach(function (c) { c.resize(); });
