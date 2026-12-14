@@ -10,8 +10,10 @@ import (
 //
 // Os planos usados pelo pool (Z.ai GLM Coding Plan, Kimi Code/Membership)
 // têm cotas em janelas (5h / semanal / mensal) ancoradas na DATA DE
-// RENOVAÇÃO da assinatura, e nenhum provedor expõe API de cota/consumo.
-// O cálculo do ciclo é feito localmente a partir dessa âncora.
+// RENOVAÇÃO da assinatura. A cota REAL de cada janela passou a ser lida da
+// API de uso do provedor (RF-14, internal/quota); o cálculo local deste
+// arquivo permanece como a ESTIMATIVA para provedores sem leitura e como
+// plano B quando a leitura falha — e continua feito a partir dessa âncora.
 //
 // IMPORTANTE — unidade de medida: tokens ≠ unidade interna do provedor
 // (créditos do Z.ai têm multiplicadores e bônus de pico; o Kimi mede em

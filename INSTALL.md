@@ -136,6 +136,24 @@ Acesse a UI: `https://ia.hacklab.com.br/web/login`
 Cadastre **provedores → modelos → chaves**, gere um token `sk-aipp-...` e aponte
 seus clientes (OpenAI-compatible) para `https://ia.hacklab.com.br`.
 
+### Cota real dos planos (opcional)
+
+O pool lê a cota real dos planos (Z.ai GLM Coding Plan, Kimi Code) na API de
+uso do provedor, com a própria chave de cada plano, e mostra a linha "cota no
+provedor" no cartão de cada chave. O chart usa os defaults; para ajustar, passe
+por `extraEnv` (Go durations, ambos > 0):
+
+| Variável | Default | Efeito |
+|---|---|---|
+| `AIPP_QUOTA_READ_TIMEOUT` | `8s` | tempo máximo de cada leitura no provedor |
+| `AIPP_QUOTA_SNAPSHOT_TTL` | `15m` | idade máxima de uma leitura reaproveitada no painel |
+
+```bash
+helm upgrade hacklab-ai-pool deploy/helm/ai-pool -n hacklab-ai-pool \
+  -f deploy/helm/ai-pool/values-<ambiente>.yaml \
+  --set 'extraEnv[0].name=AIPP_QUOTA_SNAPSHOT_TTL' --set 'extraEnv[0].value=5m'
+```
+
 ---
 
 ## Alternativa: DB gerenciado (CloudSQL/RDS) — produção

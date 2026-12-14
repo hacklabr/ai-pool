@@ -145,6 +145,18 @@ medição observada, e o dashboard admin mostra **uso do plano por ciclo,
 calibração empírica do denominador e subutilização** — na prática, quanto de
 cota contratada está sobrando.
 
+A **cota real** também vem do provedor: para os planos Z.ai GLM Coding Plan e
+Kimi Code, o pool consulta a API de uso com a própria chave de cada plano e
+mostra, no cartão de cada chave da tela de chaves, a linha "cota no provedor" —
+janelas (5h, semanal, mensal e as demais que o provedor informar) com o %
+usado, quando renova, o nome do plano e o horário da leitura, carregada sob
+demanda e com botão de atualizar. Falhas aparecem como texto (provedor sem
+leitura, autenticação recusada, provedor indisponível, resposta não
+reconhecida, rede), nunca como 0%. A última leitura de cada chave fica em
+memória por até `AIPP_QUOTA_SNAPSHOT_TTL` (15m por padrão) e cada consulta
+tem no máximo `AIPP_QUOTA_READ_TIMEOUT` (8s por padrão); a estimativa local do
+ciclo continua como plano B para provedores sem leitura.
+
 ---
 
 ## Como instalar
