@@ -29,6 +29,8 @@ const (
 	pollBaseUnsupported = "https://" + pollHostUnsupported + "/v1"
 	pollProvZai         = domain.ID(3)
 	pollProvOther       = domain.ID(4)
+	// pollProvInactive tem leitor no host — só o IsActive=false o diferencia.
+	pollProvInactive = domain.ID(5)
 )
 
 var pollNow = time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
@@ -374,8 +376,9 @@ func newPollEnv(t *testing.T, keys []domain.ProviderKey) *pollEnv {
 		now:  pollNow,
 		keys: &pollKeySource{keys: keys},
 		provs: &pollProviderSource{byID: map[domain.ID]domain.Provider{
-			pollProvZai:   {ID: pollProvZai, OrgID: testOrg, Slug: "zai", BaseURL: pollBaseSupported},
-			pollProvOther: {ID: pollProvOther, OrgID: testOrg, Slug: "other", BaseURL: pollBaseUnsupported},
+			pollProvZai:      {ID: pollProvZai, OrgID: testOrg, Slug: "zai", BaseURL: pollBaseSupported, IsActive: true},
+			pollProvOther:    {ID: pollProvOther, OrgID: testOrg, Slug: "other", BaseURL: pollBaseUnsupported, IsActive: true},
+			pollProvInactive: {ID: pollProvInactive, OrgID: testOrg, Slug: "off", BaseURL: pollBaseSupported, IsActive: false},
 		}},
 		dec: &pollDecryptor{},
 		reader: &pollReader{
@@ -433,6 +436,15 @@ func pollWindow(kind domain.QuotaWindowKind, used float64, reset time.Time) doma
 
 func pollSnap(windows ...domain.QuotaWindow) *domain.QuotaSnapshot {
 	return &domain.QuotaSnapshot{Source: "zai", PlanLabel: "GLM Coding Lite", Windows: windows}
+}
+
+func timePtr(t time.Time) *time.Time { return &t }
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func (e *pollEnv) run() PollReport {
@@ -517,7 +529,8 @@ func TestPoller_AtivaJanelaEsgotada_DesativaComARenovacaoReal(t *testing.T) {
 		t.Errorf("métricas: keyDisabled=%v quotaPollDisable=%d, want [auto] 1", disabled, poll)
 	}
 
-	// Auditoria: a mesma ação do fluxo síncrono, com o gatilho da leitura.
+	// Auditoria: a mesma ação do fluxo síncrono, com o gatilho da leitura e a
+	// camada no vocabulário de ClassifyLimitLayer.
 	ev := e.auditor.Events()
 	if len(ev) != 1 || ev[0].action != routing.AuditActionAutoDisable || ev[0].keyID != 11 || ev[0].orgID != testOrg {
 		t.Fatalf("auditoria = %+v, want 1 evento %s da chave 11", ev, routing.AuditActionAutoDisable)
@@ -526,7 +539,8 @@ func TestPoller_AtivaJanelaEsgotada_DesativaComARenovacaoReal(t *testing.T) {
 		"trigger":        "quota_poll",
 		"reason":         "quota_exceeded",
 		"disabled_until": reset.Format(time.RFC3339),
-		"limit_layer":    "5h",
+		"limit_layer":    routing.LimitLayerWindow5h,
+		"window_kind":    "5h",
 		"source":         "zai",
 		"read_at":        pollNow.Format(time.RFC3339),
 	} {
@@ -559,8 +573,49 @@ func TestPoller_VariasJanelasEsgotadas_RenovacaoMaisTardia(t *testing.T) {
 	if len(d) != 1 || !d[0].until.Equal(r2) {
 		t.Fatalf("desativação = %+v, want até %v (renovação mais tardia)", d, r2)
 	}
-	if ev := e.auditor.Events(); len(ev) != 1 || ev[0].meta["limit_layer"] != "monthly" {
-		t.Errorf("limit_layer auditado = %v, want monthly", ev)
+	if ev := e.auditor.Events(); len(ev) != 1 || ev[0].meta["limit_layer"] != routing.LimitLayerMonthly || ev[0].meta["window_kind"] != "monthly" {
+		t.Errorf("camada auditada = %v, want %s (monthly)", ev, routing.LimitLayerMonthly)
+	}
+}
+
+// TestPoller_LimitLayerVocabulario: o limit_layer auditado usa o vocabulário
+// de ClassifyLimitLayer (window_5h/weekly/monthly/other) — o mesmo dos eventos
+// do fluxo síncrono — e nunca o Kind cru; o Kind cru vai em window_kind.
+func TestPoller_LimitLayerVocabulario(t *testing.T) {
+	for _, tc := range []struct {
+		kind     domain.QuotaWindowKind
+		wantHint string
+		want     string
+	}{
+		{domain.QuotaWindow5h, "5h", routing.LimitLayerWindow5h},
+		{domain.QuotaWindowWeekly, "weekly", routing.LimitLayerWeekly},
+		{domain.QuotaWindowMonthly, "monthly", routing.LimitLayerMonthly},
+		{domain.QuotaWindowOther, "other", routing.LimitLayerOther},
+		{"", "", routing.LimitLayerOther}, // janela sem Kind (leitor antigo)
+	} {
+		t.Run("kind="+string(tc.kind), func(t *testing.T) {
+			e := newPollEnv(t, []domain.ProviderKey{pollKey(1, pollProvZai, domain.KeyStatusEnabled, "", nil, 0, 0)})
+			e.reader.snaps[1] = pollSnap(pollWindow(tc.kind, 100, pollNow.Add(time.Hour)))
+			e.run()
+
+			ev := e.auditor.Events()
+			if len(ev) != 1 {
+				t.Fatalf("auditoria = %+v, want 1 evento", ev)
+			}
+			if got := ev[0].meta["limit_layer"]; got != tc.want {
+				t.Errorf("limit_layer = %v, want %q (vocabulário de ClassifyLimitLayer)", got, tc.want)
+			}
+			if got := ev[0].meta["window_kind"]; got != tc.wantHint {
+				t.Errorf("window_kind = %v, want %q (Kind cru)", got, tc.wantHint)
+			}
+		})
+	}
+
+	// Travamento explícito do dialeto: a camada lida pela API para a janela de
+	// 5h é a MESMA que o fluxo síncrono classifica no erro 1316 do Z.ai.
+	layer, _ := routing.ClassifyLimitLayer("zai", 429, `{"code":"1316","msg":"usage limit for this period"}`)
+	if layer != limitLayerOf(domain.QuotaWindow5h) {
+		t.Errorf("ClassifyLimitLayer(1316) = %q, diverge de limitLayerOf(5h) = %q", layer, limitLayerOf(domain.QuotaWindow5h))
 	}
 }
 
@@ -664,6 +719,74 @@ func TestPoller_AutoDesativadaPorQuota_AindaEsgotada_DataRefinada(t *testing.T) 
 	if ev := e.auditor.Events(); len(ev) != 1 || ev[0].meta["renewed"] != false {
 		t.Errorf("auditoria = %+v, want renewed=false", ev)
 	}
+}
+
+// TestPoller_AjusteParaAgora_RespeitaGuardaDataVencida: com a janela renovada,
+// a data vira "agora" só enquanto a chave ainda está bloqueada (disabled_until
+// nil ou futuro); com a data já vencida (ou exatamente agora) nada é escrito
+// nem auditado — o agendador de reativação devolve a chave em ≤ 30 s.
+func TestPoller_AjusteParaAgora_RespeitaGuardaDataVencida(t *testing.T) {
+	renewed := pollSnap(pollWindow(domain.QuotaWindow5h, 10, pollNow.Add(time.Hour)))
+	reason := domain.ReasonQuotaExceeded
+
+	cases := []struct {
+		name   string
+		until  *time.Time
+		adjust bool
+	}{
+		{"ainda bloqueada (futura)", timePtr(pollNow.Add(time.Minute)), true},
+		{"sem data (nil)", nil, true},
+		{"data no passado", timePtr(pollNow.Add(-time.Second)), false},
+		{"data exatamente agora", timePtr(pollNow), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newPollEnv(t, []domain.ProviderKey{pollKey(15, pollProvZai, domain.KeyStatusAutoDisabled, reason, tc.until, 5, 5)})
+			e.reader.snaps[15] = renewed
+
+			want := PollReport{Read: 1}
+			if tc.adjust {
+				want.Adjusted = 1
+			}
+			if rep := e.run(); rep != want {
+				t.Errorf("relatório = %+v, want %+v", rep, want)
+			}
+			d, a := e.deps.snapshot()
+			if len(d) != 0 || len(a) != boolToInt(tc.adjust) {
+				t.Errorf("deps: disables=%+v adjusts=%+v, want 0/%d", d, a, boolToInt(tc.adjust))
+			}
+			if ev := e.auditor.Events(); len(ev) != boolToInt(tc.adjust) {
+				t.Errorf("auditoria = %+v, want %d evento(s)", ev, boolToInt(tc.adjust))
+			}
+		})
+	}
+
+	// A guarda vale só para o caminho "renovada → agora": com a janela ainda
+	// esgotada, a data é corrigida para a renovação real mesmo que a atual
+	// já tenha vencido.
+	t.Run("ainda esgotada com data vencida é corrigida", func(t *testing.T) {
+		past, real := pollNow.Add(-time.Hour), pollNow.Add(3*time.Hour)
+		e := newPollEnv(t, []domain.ProviderKey{pollKey(16, pollProvZai, domain.KeyStatusAutoDisabled, reason, &past, 5, 5)})
+		e.reader.snaps[16] = pollSnap(pollWindow(domain.QuotaWindow5h, 100, real))
+		if rep := e.run(); rep != (PollReport{Read: 1, Adjusted: 1}) {
+			t.Errorf("relatório = %+v, want {Read:1 Adjusted:1}", rep)
+		}
+		if _, a := e.deps.snapshot(); len(a) != 1 || !a[0].until.Equal(real) {
+			t.Fatalf("ajuste = %+v, want até %v (renovação real)", a, real)
+		}
+	})
+
+	// parse_failed_retry com janela renovada continua sem ajuste (a espera
+	// progressiva segue valendo) — a guarda não muda essa regra.
+	t.Run("parse_failed_retry renovada continua sem ajuste", func(t *testing.T) {
+		future := pollNow.Add(time.Minute)
+		e := newPollEnv(t, []domain.ProviderKey{pollKey(17, pollProvZai, domain.KeyStatusAutoDisabled, domain.ReasonParseFailedRetry, &future, 0, 0)})
+		e.reader.snaps[17] = renewed
+		if rep := e.run(); rep != (PollReport{Read: 1}) {
+			t.Errorf("relatório = %+v, want {Read:1}", rep)
+		}
+		e.requireNoStateChange()
+	})
 }
 
 // TestPoller_AutoDesativadaParseFailedRetry: a espera progressiva após falha
@@ -772,6 +895,37 @@ func TestPoller_ProvedorSemLeitor_ZeroLeituras(t *testing.T) {
 		t.Errorf("consultas de provedor = %d, want 1 (cache da rodada)", got)
 	}
 	e.requireNoStateChange()
+}
+
+// TestPoller_ProvedorInativo_PulaSemLer: chave de provedor inativo não é lida
+// (mesmo com leitor no host e janela esgotada) e conta como pulada; as chaves
+// do provedor ativo da mesma rodada seguem normalmente.
+func TestPoller_ProvedorInativo_PulaSemLer(t *testing.T) {
+	until := pollNow.Add(time.Hour)
+	reset := pollNow.Add(2 * time.Hour)
+	keys := []domain.ProviderKey{
+		pollKey(34, pollProvInactive, domain.KeyStatusEnabled, "", nil, 0, 0),
+		pollKey(35, pollProvInactive, domain.KeyStatusAutoDisabled, domain.ReasonQuotaExceeded, &until, 0, 0),
+		pollKey(36, pollProvZai, domain.KeyStatusEnabled, "", nil, 0, 0),
+	}
+	e := newPollEnv(t, keys)
+	for _, id := range []domain.ID{34, 35, 36} {
+		e.reader.snaps[id] = pollSnap(pollWindow(domain.QuotaWindow5h, 100, reset))
+	}
+
+	if rep := e.run(); rep != (PollReport{Read: 1, Disabled: 1, Skipped: 2}) {
+		t.Errorf("relatório = %+v, want {Read:1 Disabled:1 Skipped:2}", rep)
+	}
+	if e.reader.Calls() != 1 || e.dec.Calls() != 1 {
+		t.Errorf("read/decrypt calls = %d/%d, want 1/1 (só a chave do provedor ativo)", e.reader.Calls(), e.dec.Calls())
+	}
+	d, _ := e.deps.snapshot()
+	if len(d) != 1 || d[0].keyID != 36 {
+		t.Errorf("desativações = %+v, want só a chave 36", d)
+	}
+	if _, ok := e.view.Get(34); ok {
+		t.Error("chave de provedor inativo não deveria chegar à view")
+	}
 }
 
 // TestPoller_SemLeitor_ZeroLeituras: serviço montado sem leitor → tudo pulado.

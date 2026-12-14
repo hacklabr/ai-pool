@@ -17,8 +17,8 @@ import (
 // =============================================================================
 // Poller — leitura periódica da cota real de todas as chaves (RF-17).
 //
-// Cada rodada lista as chaves da organização e, para as de provedores com
-// leitor, lê a cota — ReadForKey alimenta a view em memória que o painel e a
+// Cada rodada lista as chaves da organização e, para as de provedores ativos
+// com leitor, lê a cota — ReadForKey alimenta a view em memória que o painel e a
 // escolha de chave consultam. Sobre a leitura, decide:
 //
 //   - Chave ATIVA com janela esgotada (UsedPct >= 100 e renovação futura) sai
@@ -29,12 +29,12 @@ import (
 //   - Chave AUTO-DESATIVADA por quota_exceeded ou parse_failed_retry: leitura
 //     ainda esgotada → a data de desbloqueio vira a renovação real (motivo
 //     quota_exceeded); leitura sem janela esgotada e motivo quota_exceeded →
-//     a data vira agora, e o agendador de reativação existente devolve a chave
-//     no próximo tick.
+//     a data vira agora (só se a chave ainda estiver bloqueada), e o
+//     agendador de reativação existente devolve a chave no próximo tick.
 //   - Qualquer outra razão de desativação (auth_failed, rate_limited,
-//     error_threshold, manual) e leitura com erro → NENHUM estado muda. Motivo:
-//     no Kimi uma chave comum é recusada no endpoint de uso e ainda assim
-//     conversa.
+//     error_threshold, manual), provedor inativo e leitura com erro → NENHUM
+//     estado muda. Motivo: no Kimi uma chave comum é recusada no endpoint de
+//     uso e ainda assim conversa.
 //
 // Erro de uma chave nunca derruba a rodada. Multi-réplica: a desativação é CAS
 // no repositório (quem chega segundo recebe conflito e só loga); o ajuste
@@ -78,16 +78,16 @@ type PollerDeps interface {
 	AdjustAutoDisabled(ctx context.Context, orgID domain.OrganizationID, keyID domain.ID, reason domain.KeyDisabledReason, disabledUntil time.Time, lastErrorHint *string) error
 }
 
-// PollReport resume uma rodada. Chaves manual_disabled ou de provedor sem
-// leitor contam só em Skipped; as demais contam em Read e, quando algo
-// mudou ou falhou, em exatamente um dos outros campos. Failed também cobre a
-// chave cujo provedor não pôde ser carregado (aí sem Read) ou cuja gravação
-// de estado falhou depois da leitura.
+// PollReport resume uma rodada. Chaves manual_disabled, de provedor inativo
+// ou de provedor sem leitor contam só em Skipped; as demais contam em Read e,
+// quando algo mudou ou falhou, em exatamente um dos outros campos. Failed
+// também cobre a chave cujo provedor não pôde ser carregado (aí sem Read) ou
+// cuja gravação de estado falhou depois da leitura.
 type PollReport struct {
 	Read     int // leituras tentadas (sucessos e falhas)
 	Disabled int // chaves ativas desativadas por janela esgotada
 	Adjusted int // chaves auto-desativadas com data/motivo corrigidos
-	Skipped  int // chaves sem leitura: manual_disabled ou provedor sem leitor
+	Skipped  int // chaves sem leitura: manual_disabled, provedor inativo ou sem leitor
 	Failed   int // chaves com erro: leitura, provedor ou gravação do estado
 }
 
@@ -245,6 +245,13 @@ func (p *Poller) RunOnce(ctx context.Context) (PollReport, error) {
 			mu.Unlock()
 			continue
 		}
+		if !pe.prov.IsActive {
+			// Provedor inativo: a chave não está em serviço — nada a ler.
+			mu.Lock()
+			report.Skipped++
+			mu.Unlock()
+			continue
+		}
 		if reader == nil || !reader.Supports(pe.prov.BaseURL) {
 			// Provedor sem leitor: não há o que decifrar nem a quem chamar.
 			mu.Lock()
@@ -387,7 +394,15 @@ func (p *Poller) processKey(ctx context.Context, key *domain.ProviderKey, prov *
 			return p.adjust(ctx, key, host, snap, reset, false)
 		}
 		if *key.DisabledReason == domain.ReasonQuotaExceeded {
-			// Janela renovada: a chave volta agora, pelo agendador existente.
+			// Janela renovada: a chave volta agora, pelo agendador existente —
+			// mas só se ainda estiver bloqueada. Com a data já vencida o
+			// agendador a devolve em ≤ 30 s; reescrever "agora" seria uma
+			// gravação e um evento de auditoria por rodada, sem efeito.
+			if key.DisabledUntil != nil && !key.DisabledUntil.After(now) {
+				p.logger.Debug("quota poll: window renewed but key already due; left to the reactivation scheduler",
+					"key_id", key.ID, "host", host)
+				return outcomeRead
+			}
 			return p.adjust(ctx, key, host, snap, now, true)
 		}
 	}
@@ -418,7 +433,8 @@ func (p *Poller) disable(ctx context.Context, key *domain.ProviderKey, host stri
 	p.count.keyDisabled("auto")
 	p.count.quotaPollDisable()
 
-	layer := exhaustedLayer(snap, reset)
+	window, _ := exhaustedWindow(snap, reset)
+	layer := limitLayerOf(window.Kind)
 	p.logger.Info("quota poll: key disabled ahead of first error",
 		"key_id", key.ID, "host", host, "disabled_until", reset,
 		"limit_layer", layer, "source", snap.Source)
@@ -431,6 +447,7 @@ func (p *Poller) disable(ctx context.Context, key *domain.ProviderKey, host stri
 		"trigger":        auditTriggerQuotaPoll,
 		"disabled_until": hint,
 		"limit_layer":    layer,
+		"window_kind":    string(window.Kind), // rótulo cru da janela, para quando a camada for "other"
 		"source":         snap.Source,
 		"read_at":        rfc3339(snap.ReadAt),
 	})
@@ -482,16 +499,33 @@ func (p *Poller) audit(ctx context.Context, keyID domain.ID, action string, meta
 	}
 }
 
-// exhaustedLayer devolve o Kind da janela esgotada cuja renovação determinou
-// reset (o critério de BlockedReset: a renovação mais tardia). "unknown" se
-// nenhuma casa — não acontece quando blocked=true.
-func exhaustedLayer(snap domain.QuotaSnapshot, reset time.Time) string {
+// limitLayerOf traduz o Kind da janela esgotada para o vocabulário de
+// ClassifyLimitLayer (routing.LimitLayer*) — o mesmo que o restante do
+// audit_log e key_quota_measurements já usam. Um evento provider_key.auto_disable
+// vindo da leitura periódica não pode carregar outro dialeto de camada.
+func limitLayerOf(kind domain.QuotaWindowKind) string {
+	switch kind {
+	case domain.QuotaWindow5h:
+		return routing.LimitLayerWindow5h
+	case domain.QuotaWindowWeekly:
+		return routing.LimitLayerWeekly
+	case domain.QuotaWindowMonthly:
+		return routing.LimitLayerMonthly
+	default:
+		return routing.LimitLayerOther
+	}
+}
+
+// exhaustedWindow devolve a janela esgotada cuja renovação determinou reset
+// (o critério de BlockedReset: a renovação mais tardia). ok=false se nenhuma
+// casa — não acontece quando blocked=true; o Kind vazio então vira "other".
+func exhaustedWindow(snap domain.QuotaSnapshot, reset time.Time) (domain.QuotaWindow, bool) {
 	for _, w := range snap.Windows {
 		if w.UsedPct != nil && *w.UsedPct >= 100 && w.ResetAt != nil && w.ResetAt.Equal(reset) {
-			return string(w.Kind)
+			return w, true
 		}
 	}
-	return "unknown"
+	return domain.QuotaWindow{}, false
 }
 
 // rfc3339 formata um instante para a dica da chave e para a auditoria.
