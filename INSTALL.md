@@ -152,6 +152,8 @@ escolha vai de 50..100):
 | `AIPP_QUOTA_SELECT_ENABLED` | `true` | sessão nova escolhe a chave com mais folga na leitura da cota; `false` = só LRU |
 | `AIPP_QUOTA_SELECT_SKIP_PCT` | `100` | percentual usado a partir do qual a chave fica fora da escolha de sessão nova (50..100) |
 
+`AIPP_QUOTA_SNAPSHOT_TTL` deve ser maior que o intervalo da leitura periódica (`AIPP_QUOTA_POLL_INTERVAL`), senão a leitura envelhece entre rodadas e a escolha de chave volta ao critério de menos usada recentemente.
+
 ```bash
 helm upgrade hacklab-ai-pool deploy/helm/ai-pool -n hacklab-ai-pool \
   -f deploy/helm/ai-pool/values-<ambiente>.yaml \
