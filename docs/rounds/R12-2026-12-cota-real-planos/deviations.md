@@ -142,20 +142,24 @@
   `cmd/aipp/main.go` (`buildRoutingEngine`); PR #52 (#40).
 - **Reference document updated:** `docs/reference/architecture.md` §4 (wiring).
 
-## Deviation 8 — Teto fixo de 8 s no leitor HTTP, além de `AIPP_QUOTA_READ_TIMEOUT`
+## Deviation 8 — Timeout da leitura: teto fixo do `Registry` desligado do env (encontrado e corrigido na rodada)
 - **Planned:** design §4.4/§6 — `NewRegistry(..., WithTimeout)` e
   `AIPP_QUOTA_READ_TIMEOUT` como "tempo máximo de cada leitura".
-- **Implemented:** o wiring não passa `WithTimeout`; o `Registry` mantém seu
-  default fixo (`providerquota.DefaultTimeout`, 8 s) por chamada e o
-  `Service` aplica `AIPP_QUOTA_READ_TIMEOUT` por contexto. O timeout efetivo é
-  o menor dos dois — valores acima de 8 s não têm efeito.
-- **Reason:** com o default (8s) os dois limites coincidem; ligar a opção à
-  config é ajuste pontual de wiring que fica fora desta rodada, a fazer
-  apenas se algum provedor precisar de mais tempo.
+- **Implemented:** na primeira integração (#39–#42) o wiring não passava
+  `WithTimeout`: o `Registry` mantinha o default fixo de 8 s
+  (`providerquota.DefaultTimeout`) e o `Service` aplicava
+  `AIPP_QUOTA_READ_TIMEOUT` por contexto — o timeout efetivo seria o menor dos
+  dois, e valores acima de 8 s não teriam efeito. Encontrado na reconciliação
+  documental e **corrigido antes do merge** (commit `7a47458`, PR #50): o
+  wiring passa `providerquota.WithTimeout(cfg.QuotaReadTimeout)`, e o mesmo
+  limite vale no serviço, no leitor HTTP e na resolução do corretor.
+- **Reason:** o desenho previa a opção, mas o `main.go` a omitiu; com o
+  default (8s) os dois limites coincidem, por isso os testes não perceberam.
 - **Decision registered at:** `cmd/aipp/main.go` (bloco `// === Cota real dos
-  planos (épico #38) ===`); `internal/adapters/providerquota/registry.go`.
+  planos (épico #38) ===`); `internal/adapters/providerquota/registry.go`
+  (`WithTimeout`); commit `7a47458`; PR #50.
 - **Reference document updated:** `docs/reference/prd.md` (RF-14);
-  `docs/reference/architecture.md` §4 (tabela de interruptores).
+  `docs/reference/architecture.md` §4 (wiring e tabela de interruptores).
 
 ## Deviation 9 — Documentação das variáveis: seção de cota, não as âncoras previstas
 - **Planned:** design §5.1/§8.3 — variáveis novas em `README.md` e
@@ -173,3 +177,86 @@
   `080301b`, `a66411e`, `c781bbb`, `9d28dc2`).
 - **Reference document updated:** `README.md` ("Planos e cotas por chave");
   `INSTALL.md` ("Cota real dos planos (opcional)").
+
+## Deviation 10 — Respostas reais dos provedores diferem do desenho (§4.4)
+- **Planned:** design §4.4 e §9 — formato tratado igual ao da referência
+  (openchamber): Kimi com `usages.limit_5h|limit_7d|limit_month_total` OU o
+  formato antigo (`usage` + `limits[]`); sem janela legível →
+  `malformed_response`; Z.ai com `TOKENS_LIMIT|CREDIT_LIMIT|TIME_LIMIT`; a
+  conferência ao vivo como critério de aceite.
+- **Implemented:** ambiente de integração, 2026-12-14; fixtures reais com
+  números alterados em `kimi_test.go`, `zai_test.go` e `registry_test.go`:
+  - Kimi responde HTTP 200 com corpo `{}` para chave de conta **sem plano de
+    código**: classificado `provider_error` com mensagem própria ("resposta
+    vazia do provedor (conta sem plano de código?)"), não
+    `malformed_response` — o formato é reconhecido, o provedor só não tinha
+    janela. Um objeto `error` dentro de um 200 é `auth_failed` (vocabulário de
+    credencial/permissão) ou `provider_error`, com a mensagem dele.
+  - A resposta real da Kimi é **híbrida**: `usages` com `limit_5h` e
+    `limit_7d` (sem `limit_month_total` nas contas do pool) vem JUNTO com o
+    formato antigo (`usage` + `limits[]`, que repetem as mesmas janelas de
+    forma mais grosseira). Quando `usages` rende alguma janela, só ele vira
+    janela; o formato antigo é lido apenas quando `usages` não rende nada.
+  - Z.ai responde HTTP 200 com `code:500` e "当前用户不存在coding plan"
+    para chave **válida** de conta sem plano: `provider_error` (a chave
+    autentica), com a mensagem trocada pelo texto nosso "conta sem plano de
+    código no provedor". A resposta real de um plano com cota (fixture "plano
+    max") trouxe só `CREDIT_LIMIT` (5h e semanal, sem `TIME_LIMIT`),
+    `nextResetTime` em milissegundos e `level` como nome do plano.
+  - Nos planos do pool, os dois provedores retornaram apenas as janelas
+    **5h e semanal** — não há janela mensal (ver Deviation 11).
+- **Reason:** os endpoints não são documentados (design §2); o desenho tratou
+  o que a referência mostrava e deixou o resto como erro explícito. O teste
+  real mostrou que "sem plano" não é defeito de leitura e que o hibridismo é
+  a norma, não a alternativa.
+- **Decision registered at:** `internal/adapters/providerquota/{kimi,zai}.go`;
+  commits `0b32ee6` e `d42e0c1`; PR #50.
+- **Reference document updated:** `docs/reference/prd.md` (RF-14 — hosts,
+  janelas e classificação de falhas); `docs/reference/architecture.md` §2 e §4;
+  `docs/reference/jornadas.md` (Jornada 2, item 5); `README.md` ("Planos e
+  cotas por chave").
+
+## Deviation 11 — Critérios de aceite 1 e 2 da #39 falam em janela mensal que o provedor não retorna
+- **Planned:** issue #39, critérios 1 e 2 — "mostra as janelas 5h, semanal e
+  mensal com % usado e horário de renovação", conferidos ao vivo contra o
+  painel de cada provedor.
+- **Implemented:** o provedor não retorna janela mensal para as contas do
+  pool (Z.ai: dois `CREDIT_LIMIT`, 5h e semanal; Kimi: `limit_5h` e
+  `limit_7d`, sem `limit_month_total`). O cartão mostra as janelas que o
+  provedor informar — duas em 2026-12-14 — com % usado, renovação e, na Z.ai,
+  o nome do plano. O leitor trata `monthly` (Kimi `limit_month_total`; Z.ai
+  `TIME_LIMIT`, rótulo "MCP Tools") caso o provedor a informe.
+- **Reason:** o critério foi escrito a partir do formato de referência do
+  openchamber, antes de qualquer amostra ao vivo (design §2). O produto
+  entrega o que o provedor expõe; inventar uma janela mensal violaria a regra
+  "nunca número inventado".
+- **Decision registered at:** este registro; issue #39 (critérios 1 e 2
+  atendidos em parte — 5h e semanal conferíveis; mensal inexistente). **A
+  conferência ao vivo pelo humano fica pendente** no aceite da #39 e do épico
+  #38.
+- **Reference document updated:** `docs/reference/prd.md` (RF-14 — "as
+  janelas que o provedor informar (nos planos do pool, em 2026-12-14: 5h e
+  semanal)"); `docs/reference/jornadas.md` (Jornada 2, item 5); `README.md`
+  ("Planos e cotas por chave").
+
+## Deviation 12 — Painel: erro do provedor mostra o motivo informado por ele
+- **Planned:** design §5.1 — erros como texto claro, um por classe
+  ("provedor indisponível" para erro do provedor); `QuotaError.Msg` descrita
+  como "já sanitizada e curta" para o erro formatado em logs (§4.1).
+- **Implemented:** no `provider_error`, o cartão mostra "erro do provedor:
+  <mensagem>" — a mensagem do provedor já sanitizada pelo leitor/`Registry`
+  e sem a chave, truncada em 80 runas (`admin.providerErrorMsgMax`); ex.:
+  "erro do provedor: conta sem plano de código no provedor" (Z.ai) ou "erro
+  do provedor: resposta vazia do provedor (conta sem plano de código?)"
+  (Kimi). Sem mensagem, "provedor indisponível". Os demais erros seguem com
+  o texto fixo, e `Msg` nunca vai para a tela neles. As mensagens próprias
+  dos leitores e do `Registry` passaram a PT-BR.
+- **Reason:** no teste real, "provedor indisponível" escondia o caso mais
+  comum — chave válida de conta sem plano de código; o admin precisa ler o
+  motivo. A segurança já estava garantida antes da tela: redação da chave e
+  sanitização no `Registry`.
+- **Decision registered at:** `internal/adapters/httpserver/admin/key_quota.go`
+  (`providerErrorText`); commits `0accaa2` e `d42e0c1`; PR #50.
+- **Reference document updated:** `docs/reference/prd.md` (RF-14 — painel);
+  `docs/reference/architecture.md` §4 (fluxo 1); `docs/reference/jornadas.md`
+  (Jornada 2, item 5); `README.md` ("Planos e cotas por chave").
