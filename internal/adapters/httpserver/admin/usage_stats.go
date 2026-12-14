@@ -279,6 +279,11 @@ type usageStatsDataResponse struct {
 	Series     []usageStatsPointJSON     `json:"series"`
 	Breakdowns []usageStatsBreakdownJSON `json:"breakdowns"`
 	Filters    usageStatsFiltersApplied  `json:"filters"`
+	// Errors sinaliza, por dimensão, um breakdown que falhou ao carregar
+	// (mensagem fixa — nunca o texto do erro de infra). Omitido quando vazio.
+	// Sem isto o painel mostrava "Sem dados no período" para um breakdown
+	// com erro, indistinguível de ausência real de uso (issue #44).
+	Errors map[string]string `json:"errors,omitempty"`
 }
 
 type usageStatsFiltersApplied struct {
@@ -351,7 +356,14 @@ func (a *App) handleAdminUsageStatsData(w http.ResponseWriter, r *http.Request) 
 	for _, d := range dims {
 		rows, err := a.usageRepo.QueryUsageStatsBreakdown(r.Context(), pf, d)
 		if err != nil {
-			continue // tolerante: breakdown ausente não derruba o payload
+			// Tolerante: breakdown ausente não derruba o payload, mas fica
+			// sinalizado em `errors.<dim>` para o client distinguir de
+			// "sem uso". Mensagem fixa (anti-enumeração; sem logger no pacote).
+			if resp.Errors == nil {
+				resp.Errors = make(map[string]string, len(dims))
+			}
+			resp.Errors[d] = "could not load breakdown"
+			continue
 		}
 		bd := usageStatsBreakdownJSON{Dimension: d, Rows: make([]usageStatsBreakdownRow, 0, len(rows))}
 		for _, row := range rows {
