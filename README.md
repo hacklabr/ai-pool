@@ -157,6 +157,15 @@ memória por até `AIPP_QUOTA_SNAPSHOT_TTL` (15m por padrão) e cada consulta
 tem no máximo `AIPP_QUOTA_READ_TIMEOUT` (8s por padrão); a estimativa local do
 ciclo continua como plano B para provedores sem leitura.
 
+Depois de uma desativação por cota (auto-disable ou teste de chaves com 429), a
+data de desbloqueio gravada é provisória (texto do erro ou espera progressiva)
+e é corrigida em segundo plano pela renovação real da janela esgotada, lida na
+mesma API — nunca no caminho do request. A leitura vence o texto do erro, que
+vence a espera; várias janelas esgotadas → vale a renovação mais tardia; data
+no passado ou acima de 35 dias é ignorada, e falha na leitura mantém a data
+provisória. `AIPP_QUOTA_UNLOCK_ENABLED` (`true` por padrão) desliga o
+comportamento.
+
 ---
 
 ## Como instalar
