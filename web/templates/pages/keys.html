@@ -19,9 +19,15 @@
             hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
             hx-confirm="Testar TODAS as chaves? Será feito um /chat/completions (max_tokens=1) por chave. Chaves com falha de auth ou sem cota serão DESATIVADAS."
             hx-disabled-elt="this"
-            hx-on::after-request="if(event.detail.successful){alert('Teste concluído. A página será recarregada.');location.reload()}else{const s=event.detail.xhr.status;alert('Falha no teste em lote (HTTP '+s+')')}">
+            hx-on::after-request="if(event.detail.successful){try{sessionStorage.setItem('aipp.quota.refresh','1')}catch(e){}alert('Teste concluído. A página será recarregada.');location.reload()}else{const s=event.detail.xhr.status;alert('Falha no teste em lote (HTTP '+s+')')}">
       Testar todas
     </button>
+    {{if $c.Keys}}
+      <button type="button" id="refresh-quotas" class="c-button c-button--ghost"
+              title="Lê novamente a cota de todas as chaves, sem testar conexões">
+        Atualizar cotas
+      </button>
+    {{end}}
   </div>
 
   {{/* Legenda dos 4 estados visuais */}}
@@ -141,6 +147,53 @@
       <h3 class="c-empty-state__title">Nenhuma chave cadastrada</h3>
       <p class="u-text-muted">Clique em <strong>+ Nova chave</strong> para cadastrar uma chave de provedor.</p>
     </div>
+  {{end}}
+
+  {{if $c.Keys}}
+    {{/* Atualização forçada das cotas. Após "Testar todas", a flag one-shot
+         gravada antes do reload faz as cargas iniciais dos fragmentos saírem
+         com ?refresh=1 — uma única requisição por chave, sem corrida com o
+         hx-trigger="load". O botão usa o mesmo endpoint, sem testar chaves. */}}
+    <script>
+      (function () {
+        const refreshFlag = 'aipp.quota.refresh';
+        const quotaContainers = () => Array.from(document.querySelectorAll('.c-key-row__quota[hx-get]'));
+
+        function refreshQuotas(trigger) {
+          if (!window.htmx) return;
+          const requests = quotaContainers().map((container) =>
+            htmx.ajax('GET', container.getAttribute('hx-get') + '?refresh=1', {
+              target: container,
+              swap: 'innerHTML',
+            })
+          );
+          if (!trigger) return;
+          trigger.disabled = true;
+          trigger.setAttribute('aria-busy', 'true');
+          Promise.allSettled(requests).then(() => {
+            trigger.disabled = false;
+            trigger.removeAttribute('aria-busy');
+          });
+        }
+
+        const button = document.getElementById('refresh-quotas');
+        if (button) button.addEventListener('click', () => refreshQuotas(button));
+
+        let refreshAfterTest = false;
+        try {
+          refreshAfterTest = sessionStorage.getItem(refreshFlag) === '1';
+          if (refreshAfterTest) sessionStorage.removeItem(refreshFlag);
+        } catch (e) {}
+        if (!refreshAfterTest) return;
+
+        document.addEventListener('htmx:configRequest', (event) => {
+          const element = event.detail.elt;
+          if (element && element.classList.contains('c-key-row__quota') && !event.detail.path.includes('refresh=')) {
+            event.detail.path += '?refresh=1';
+          }
+        });
+      })();
+    </script>
   {{end}}
 
 {{/* Modal: nova chave */}}

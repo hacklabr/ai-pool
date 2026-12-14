@@ -582,6 +582,36 @@ func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 		t.Errorf("contêiner de cota (%d) deveria vir depois do bloco de uso estimado (%d)", quotaHook, planBlock)
 	}
 
+	// "Testar todas" grava a flag antes do reload; a carga seguinte consome a
+	// flag e força TODOS os fragmentos com ?refresh=1 via configRequest, sem
+	// duplicar o hx-trigger="load". O botão avulso usa htmx.ajax no mesmo
+	// endpoint, sem POST de teste e sem reload.
+	for _, want := range []string{
+		`sessionStorage.setItem('aipp.quota.refresh','1')`,
+		`sessionStorage.removeItem(refreshFlag)`,
+		`document.addEventListener('htmx:configRequest'`,
+		`event.detail.path += '?refresh=1'`,
+		`htmx.ajax('GET', container.getAttribute('hx-get') + '?refresh=1'`,
+		`target: container`,
+		`swap: 'innerHTML'`,
+		`id="refresh-quotas"`,
+		`trigger.setAttribute('aria-busy', 'true')`,
+		`Promise.allSettled(requests)`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("render keys: controle de atualização sem %q", want)
+		}
+	}
+	flagAt := strings.Index(out, `sessionStorage.setItem('aipp.quota.refresh','1')`)
+	if flagAt < 0 || !strings.Contains(out[flagAt:], "location.reload()") {
+		t.Error("a flag de atualização deveria anteceder o reload do teste em lote")
+	}
+	refreshButton := out[strings.Index(out, `id="refresh-quotas"`):]
+	refreshButton = refreshButton[:strings.Index(refreshButton, "</button>")]
+	if strings.Contains(refreshButton, "hx-") || strings.Contains(refreshButton, "location.reload") {
+		t.Errorf("botão Atualizar cotas não deveria testar chaves nem recarregar a página: %s", refreshButton)
+	}
+
 	// Chave 6 (auto-desativada com data): retorno em destaque, no alto à
 	// direita (dentro do bloco de status, antes da meta), com horário absoluto.
 	row6 := out[strings.Index(out, `id="key-row-6"`):]
