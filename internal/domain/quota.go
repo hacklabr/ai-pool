@@ -193,3 +193,17 @@ type QuotaView interface {
 	Get(keyID ID) (QuotaSnapshot, bool)
 	Put(snap QuotaSnapshot)
 }
+
+// QuotaOutcome é o resultado da última tentativa de leitura de uma chave.
+// Kind vazio significa que a leitura no provedor terminou com sucesso.
+type QuotaOutcome struct {
+	Kind QuotaErrorKind
+	At   time.Time
+}
+
+// QuotaOutcomeView é uma extensão opcional de QuotaView: guarda também o
+// desfecho da última tentativa, inclusive quando ela não produz fotografia.
+type QuotaOutcomeView interface {
+	PutOutcome(keyID ID, outcome QuotaOutcome)
+	LastOutcome(keyID ID) (QuotaOutcome, bool)
+}

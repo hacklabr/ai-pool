@@ -127,6 +127,25 @@ func (f *fakeView) Put(s domain.QuotaSnapshot) {
 	f.puts = append(f.puts, s)
 }
 
+// fakeOutcomeView estende a view básica com a porta opcional de desfechos.
+type fakeOutcomeView struct {
+	*fakeView
+	outcomes map[domain.ID]domain.QuotaOutcome
+}
+
+func (f *fakeOutcomeView) PutOutcome(keyID domain.ID, outcome domain.QuotaOutcome) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.outcomes[keyID] = outcome
+}
+
+func (f *fakeOutcomeView) LastOutcome(keyID domain.ID) (domain.QuotaOutcome, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	outcome, ok := f.outcomes[keyID]
+	return outcome, ok
+}
+
 // fakeMetrics registra as chamadas de contagem (source, result).
 type fakeMetrics struct {
 	mu    sync.Mutex
@@ -189,6 +208,17 @@ func newTestEnv(t *testing.T, cfg Config, withView bool) *testEnv {
 	return e
 }
 
+// withOutcomeView troca a view do serviço por uma que implementa a extensão
+// opcional, preservando a fotografia e os puts observáveis do ambiente.
+func (e *testEnv) withOutcomeView() *fakeOutcomeView {
+	if e.view == nil {
+		e.view = &fakeView{}
+	}
+	outcomes := &fakeOutcomeView{fakeView: e.view, outcomes: map[domain.ID]domain.QuotaOutcome{}}
+	e.svc.view = outcomes
+	return outcomes
+}
+
 func fp(v float64) *float64 { return &v }
 
 // TestService_ReadForKey_Sucesso valida o caminho feliz: carimbo da fotografia,
@@ -241,6 +271,106 @@ func TestService_ReadForKey_Sucesso(t *testing.T) {
 		if b != 0 {
 			t.Fatalf("plaintext não foi zeroizado (byte %d = %#x)", i, b)
 		}
+	}
+}
+
+// TestService_ReadForKey_RegistraOutcomes: toda chamada concluída ao provedor
+// grava sucesso (Kind vazio) ou a classe do erro, inclusive no_plan.
+func TestService_ReadForKey_RegistraOutcomes(t *testing.T) {
+	t.Run("sucesso", func(t *testing.T) {
+		e := newTestEnv(t, Config{}, true)
+		outcomes := e.withOutcomeView()
+		key := e.keys.keys[testKeyID]
+		if _, err := e.svc.ReadForKey(context.Background(), testOrg, &key); err != nil {
+			t.Fatalf("ReadForKey: %v", err)
+		}
+		got, ok := outcomes.LastOutcome(testKeyID)
+		if !ok || got.Kind != "" || !got.At.Equal(e.now) {
+			t.Errorf("outcome = (%+v, %v), want sucesso em %v", got, ok, e.now)
+		}
+	})
+
+	for _, kind := range []domain.QuotaErrorKind{
+		domain.QuotaErrNoPlan,
+		domain.QuotaErrAuthFailed,
+		domain.QuotaErrProvider,
+		domain.QuotaErrMalformed,
+		domain.QuotaErrNetwork,
+	} {
+		t.Run(string(kind), func(t *testing.T) {
+			e := newTestEnv(t, Config{}, true)
+			outcomes := e.withOutcomeView()
+			e.reader.snap = nil
+			e.reader.err = &domain.QuotaError{Kind: kind, Source: "zai"}
+			key := e.keys.keys[testKeyID]
+			if _, err := e.svc.ReadForKey(context.Background(), testOrg, &key); err == nil {
+				t.Fatal("esperava erro do leitor")
+			}
+			got, ok := outcomes.LastOutcome(testKeyID)
+			if !ok || got.Kind != kind || !got.At.Equal(e.now) {
+				t.Errorf("outcome = (%+v, %v), want %s em %v", got, ok, kind, e.now)
+			}
+		})
+	}
+}
+
+// TestService_ReadForKey_NaoRegistraFalhaLocal: nada antes da chamada ao
+// provedor substitui o desfecho da última leitura conhecida.
+func TestService_ReadForKey_NaoRegistraFalhaLocal(t *testing.T) {
+	tests := []struct {
+		name string
+		run  func(*testEnv) error
+	}{
+		{"chave não encontrada", func(e *testEnv) error {
+			_, err := e.svc.ReadKeyByID(context.Background(), testOrg, 999)
+			return err
+		}},
+		{"provedor não encontrado", func(e *testEnv) error {
+			e.provs.err = errors.New("not found")
+			key := e.keys.keys[testKeyID]
+			_, err := e.svc.ReadForKey(context.Background(), testOrg, &key)
+			return err
+		}},
+		{"não suportado", func(e *testEnv) error {
+			e.reader.supports = false
+			key := e.keys.keys[testKeyID]
+			_, err := e.svc.ReadForKey(context.Background(), testOrg, &key)
+			return err
+		}},
+		{"decrypt", func(e *testEnv) error {
+			e.dec.err = errors.New("decrypt failed")
+			key := e.keys.keys[testKeyID]
+			_, err := e.svc.ReadForKey(context.Background(), testOrg, &key)
+			return err
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t, Config{}, true)
+			outcomes := e.withOutcomeView()
+			if err := tc.run(e); err == nil {
+				t.Fatal("esperava falha antes ou sem chamada ao provedor")
+			}
+			if _, ok := outcomes.LastOutcome(testKeyID); ok {
+				t.Error("falha local não deveria gravar outcome")
+			}
+		})
+	}
+}
+
+// TestService_ReadForKey_SemPortaOutcome: implementações antigas de QuotaView
+// continuam válidas e o serviço simplesmente não guarda desfechos.
+func TestService_ReadForKey_SemPortaOutcome(t *testing.T) {
+	e := newTestEnv(t, Config{}, true)
+	if _, ok := any(e.svc.view).(domain.QuotaOutcomeView); ok {
+		t.Fatal("fakeView não deveria implementar QuotaOutcomeView")
+	}
+	key := e.keys.keys[testKeyID]
+	if _, err := e.svc.ReadForKey(context.Background(), testOrg, &key); err != nil {
+		t.Fatalf("ReadForKey com view antiga: %v", err)
+	}
+	if len(e.view.puts) != 1 {
+		t.Errorf("fotografia não foi guardada: %+v", e.view.puts)
 	}
 }
 
