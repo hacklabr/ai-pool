@@ -81,6 +81,10 @@ type App struct {
 	// (RF-14) para o trecho "cota no provedor" do cartão de chaves.
 	// nil-safe: sem o serviço, o trecho diz que a leitura não está configurada.
 	keyQuotaService KeyQuotaService
+	// quotaUnlock corrige, em segundo plano, a data de desbloqueio de uma
+	// chave desativada pelo teste (429) pela leitura da cota real (RF-15).
+	// nil-safe: sem o corretor, a data provisória fica valendo.
+	quotaUnlock QuotaUnlockScheduler
 	// Thresholds de subutilização (issue #20, RF-04) — defaults 30%/2 dias;
 	// injetados via SetUnderutilizationThresholds a partir da config.
 	underutilizationThresholdPct float64

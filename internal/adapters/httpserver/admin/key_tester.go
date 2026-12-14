@@ -38,7 +38,8 @@ import (
 //	                      transitório (ex.: Kimi "concurrent request limit")
 //	                      → NÃO muda status, apenas reporta (issue #33)
 //	429 (rate/quota)     → auto_disabled + quota_exceeded + disabled_until
-//	                      (Retry-After: N ou fallback 1h)
+//	                      (Retry-After: N ou fallback 1h; corrigida em
+//	                      segundo plano pela leitura da cota real, RF-15)
 //	5xx, timeout, rede   → NÃO muda status (infra do provedor, não da chave)
 //	outros 4xx           → NÃO muda status (reporta só)
 //
@@ -373,6 +374,10 @@ func (kt *keyTesterImpl) testKey(ctx context.Context, orgID domain.OrganizationI
 		layer, _ := routing.ClassifyLimitLayer(providerSlug, resp.StatusCode, string(respBody))
 		kt.auditTestTransition(ctx, orgID, k.ID, actorUserID, "provider_key.test_disable",
 			resp.StatusCode, layer, hint, latency)
+		// Desbloqueio pela leitura (RF-15): no 429 a data recém-gravada é
+		// provisória (Retry-After ou fallback de 1h); a leitura da cota real
+		// pode corrigi-la em segundo plano — mesmo corretor do auto-disable.
+		kt.scheduleQuotaUnlock(ctx, orgID, k.ID, reason, disabledUntil, layer)
 		result.OK = false
 		result.NewStatus = string(domain.KeyStatusAutoDisabled)
 		result.Message = formatDisabledMessage(resp.StatusCode, reason, disabledUntil, latency)
@@ -427,6 +432,24 @@ func (kt *keyTesterImpl) auditTestTransition(
 		EntityID:       &kid,
 		Metadata:       meta,
 	})
+}
+
+// scheduleQuotaUnlock dispara, sem esperar, a correção da data de desbloqueio
+// pela leitura da cota real (RF-15). Só há o que corrigir numa desativação
+// por cota com data (429 → quota_exceeded); auth (401/403) não tem data.
+// Nil-safe: sem corretor injetado, nada acontece — a data provisória fica.
+func (kt *keyTesterImpl) scheduleQuotaUnlock(
+	ctx context.Context,
+	orgID domain.OrganizationID,
+	keyID domain.ID,
+	reason domain.KeyDisabledReason,
+	disabledUntil *time.Time,
+	layer string,
+) {
+	if kt.app.quotaUnlock == nil || disabledUntil == nil || reason != domain.ReasonQuotaExceeded {
+		return
+	}
+	kt.app.quotaUnlock.Schedule(ctx, orgID, keyID, *disabledUntil, reason, layer)
 }
 
 // firstActiveModelName retorna o nome do primeiro modelo ativo do provider.
