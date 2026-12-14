@@ -143,6 +143,26 @@ func TestKeyQuotaRoute_Sucesso(t *testing.T) {
 	if strings.Contains(mcp, "c-quota__meter") || strings.Contains(mcp, "role=") {
 		t.Errorf("janela sem percentual não deveria ter barra/meter: %s", mcp)
 	}
+	// Cada janela é uma linha compacta: rótulo → medidor curto → percentual →
+	// detalhe, sem o wrapper vertical que deixava barra e texto em linhas próprias.
+	row5h := body[strings.Index(body, `<span class="c-quota__label">5h</span>`):]
+	row5h = row5h[:strings.Index(row5h, "</li>")]
+	previous := -1
+	for _, part := range []string{
+		`<span class="c-quota__label">5h</span>`,
+		`<span class="c-quota__meter"`,
+		`<span class="c-quota__value">`,
+		`<span class="c-quota__detail">`,
+	} {
+		at := strings.Index(row5h, part)
+		if at < 0 || at < previous {
+			t.Errorf("ordem da linha compacta quebrada em %q: %s", part, row5h)
+		}
+		previous = at
+	}
+	if strings.Contains(body, "c-quota__body") {
+		t.Errorf("wrapper vertical antigo não deveria mais ser renderizado: %s", body)
+	}
 	// Sem layout: é um fragmento, não uma página.
 	if strings.Contains(body, "<!doctype html>") || strings.Contains(body, "<html") {
 		t.Error("resposta deveria ser um fragmento sem layout")

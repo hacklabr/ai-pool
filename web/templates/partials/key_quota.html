@@ -7,9 +7,9 @@
 
   Bloco .c-quota:
     head    → rótulo "cota no provedor" + plano (título pequeno) | "lido HH:MM" + botão ↻
-    windows → uma linha por janela: rótulo · % usado (número proeminente,
-              role="meter") · barra decorativa (largura = --pct, único estilo
-              inline) · créditos usados/total · "renova …"
+    windows → uma linha compacta por janela: rótulo · barra decorativa curta
+              (largura = --pct, único estilo inline) · % usado (número
+              proeminente, role="meter") · créditos usados/total · "renova …"
     error   → texto do erro no tom do view-model (warning / muted / neutro)
 */}}
 {{define "partials/key_quota.html"}}<div class="c-quota{{if .ErrorText}} c-quota--error{{end}}">
@@ -34,6 +34,7 @@
       {{range $w := .Windows}}
       <li class="c-quota__window{{if $w.HasPct}} c-quota__window--{{$w.Band}}{{end}}">
         <span class="c-quota__label">{{$w.Label}}</span>
+        {{if $w.HasPct}}<span class="c-quota__meter" aria-hidden="true"><span class="c-quota__bar" style="--pct: {{$w.BarPct}}%"></span></span>{{end}}
         <span class="c-quota__value">
           {{if $w.HasPct}}
             <span class="c-quota__pct" role="meter" aria-valuemin="0" aria-valuemax="100"
@@ -44,13 +45,8 @@
             <span class="c-quota__pct c-quota__pct--none">sem percentual</span>
           {{end}}
         </span>
-        {{if or $w.HasPct $w.DetailText $w.ResetAt}}
-          <span class="c-quota__body">
-            {{if $w.HasPct}}<span class="c-quota__meter" aria-hidden="true"><span class="c-quota__bar" style="--pct: {{$w.BarPct}}%"></span></span>{{end}}
-            {{if or $w.DetailText $w.ResetAt}}
-              <span class="c-quota__detail">{{if $w.DetailText}}<span>{{$w.DetailText}}</span>{{end}}{{if $w.ResetAt}}<span>{{if $w.DetailText}} · {{end}}renova {{fmtTimeUntil $w.ResetAt}} ({{fmtTime $w.ResetAt}})</span>{{end}}</span>
-            {{end}}
-          </span>
+        {{if or $w.DetailText $w.ResetAt}}
+          <span class="c-quota__detail">{{if $w.DetailText}}<span>{{$w.DetailText}}</span>{{end}}{{if $w.ResetAt}}<span>{{if $w.DetailText}} · {{end}}renova {{fmtTimeUntil $w.ResetAt}} ({{fmtTime $w.ResetAt}})</span>{{end}}</span>
         {{end}}
       </li>
       {{end}}

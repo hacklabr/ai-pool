@@ -577,18 +577,19 @@
   gap: var(--spacing-2);
 }
 
-/* Uma linha por janela: rótulo · número · (barra + texto secundário). A
- * última coluna é flexível para o texto quebrar sem estourar o cartão. */
+/* Uma linha compacta por janela: rótulo · medidor curto · número · detalhe.
+ * O medidor pode encolher; o detalhe ocupa o restante e só migra para a linha
+ * seguinte quando o seu mínimo não couber. */
 .c-quota__window {
-  display: grid;
-  grid-template-columns: max-content max-content minmax(4rem, 1fr);
-  grid-template-areas: "label value body";
-  align-items: start;
-  column-gap: var(--spacing-3);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacing-1) var(--spacing-3);
 }
 
 .c-quota__label {
-  grid-area: label;
+  flex: 0 0 auto;
+  min-width: 5rem;
   font-size: var(--font-size-sm);
   line-height: var(--line-height-normal);
   color: var(--color-text-muted);
@@ -596,7 +597,7 @@
 }
 
 .c-quota__value {
-  grid-area: value;
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: var(--spacing-2);
@@ -618,20 +619,16 @@
   color: var(--color-text-muted);
 }
 
-.c-quota__body {
-  grid-area: body;
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-1);
-  min-width: 0;
-}
-
-/* Barra decorativa (o valor acessível está no número): fina, com a margem
- * necessária para cruzar o meio óptico do número ao lado. */
+/* Barra decorativa curta: 12rem no máximo, sem esticar com o cartão; pode
+ * encolher até 4rem quando a largura for apertada. O valor acessível está no
+ * número ao lado. */
 .c-quota__meter {
   display: block;
+  flex: 0 1 12rem;
+  width: 12rem;
+  min-width: 4rem;
+  max-width: 12rem;
   height: var(--spacing-1);
-  margin-top: var(--spacing-2);
   border-radius: var(--radius-full);
   background-color: var(--color-surface-hover);
   overflow: hidden;
@@ -645,6 +642,8 @@
 }
 
 .c-quota__detail {
+  flex: 1 1 10rem;
+  min-width: 8rem;
   font-size: var(--font-size-xs);
   line-height: var(--line-height-normal);
   color: var(--color-text-muted);
