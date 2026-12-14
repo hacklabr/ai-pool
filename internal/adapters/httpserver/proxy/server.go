@@ -314,6 +314,16 @@ func (s *Server) handleV1(w http.ResponseWriter, r *http.Request) {
 			ctx, w, r, bodyBytes, spec, user, convID,
 		)
 		if err != nil {
+			// Cliente desconectou antes de qualquer byte: não é erro do proxy
+			// nem das chaves (o chain já não as penalizou). A conexão está
+			// fechada — escrever 502 seria à toa e a métrica seria fantasma.
+			// DeadlineExceeded (orçamento overall esgotado, cliente ainda
+			// conectado) segue como falha real: Warn + 502.
+			if !committed && errors.Is(err, context.Canceled) {
+				s.logger.Debug("client cancelled before commit", "model", finalModel)
+				observeDuration()
+				return
+			}
 			s.logger.Warn("failover chain completed with error",
 				"committed", committed, "err", err)
 			if !committed {

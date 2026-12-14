@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -429,5 +431,108 @@ func TestProxy_UserAgentOverride(t *testing.T) {
 
 	if receivedUA != "MyCustomAgent/1.0" {
 		t.Errorf("User-Agent = %q, want %q", receivedUA, "MyCustomAgent/1.0")
+	}
+}
+
+// --- Failover chain (stub) ---
+
+// stubFailoverChain implementa FailoverExecuter devolvendo um resultado fixo,
+// para testar como o proxy traduz o resultado do chain em resposta HTTP.
+type stubFailoverChain struct {
+	committed bool
+	err       error
+	calls     int
+}
+
+func (s *stubFailoverChain) ExecuteProxyRequest(
+	_ context.Context, _ http.ResponseWriter, _ *http.Request, _ []byte,
+	_ upstreamRequestSpec, _ *domain.User, _ string,
+) (bool, error) {
+	s.calls++
+	return s.committed, s.err
+}
+
+// TestProxy_FailoverChainResultTranslation (#43): como o proxy traduz o
+// resultado do chain quando nada foi escrito ao cliente.
+//
+// Cancelamento (context.Canceled) significa que o cliente já foi embora: a
+// conexão está fechada — não escreve 502, não registra métrica fantasma e
+// loga em Debug. Qualquer outro erro (DeadlineExceeded, esgotamento) é falha
+// real para um cliente ainda conectado: Warn + 502, como antes.
+func TestProxy_FailoverChainResultTranslation(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		// want502: proxy deve escrever 502 ao cliente.
+		want502 bool
+		// wantLog / notWantLog: trechos esperados/proibidos no log.
+		wantLog    string
+		notWantLog string
+	}{
+		{
+			name:       "cliente cancelou antes do commit",
+			err:        context.Canceled,
+			want502:    false,
+			wantLog:    "client cancelled before commit",
+			notWantLog: "failover chain completed with error",
+		},
+		{
+			name:    "overall estourou antes do commit",
+			err:     context.DeadlineExceeded,
+			want502: true,
+			wantLog: "failover chain completed with error",
+		},
+		{
+			name:    "todas as chaves falharam",
+			err:     errors.New("all keys exhausted in failover chain"),
+			want502: true,
+			wantLog: "failover chain completed with error",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newTestServer(t, "http://unused.example")
+			stub := &stubFailoverChain{err: tc.err}
+			srv.SetFailoverChain(stub)
+
+			// Logger em nível Debug capturado em buffer para validar o log.
+			var logs bytes.Buffer
+			srv.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(`{"model":"deepseek-chat","messages":[]}`))
+			req.Header.Set("Authorization", "Bearer sk-aipp-TESTTEST-"+strings.Repeat("x", domain.SecretLength))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+
+			if stub.calls != 1 {
+				t.Fatalf("chain chamado %d vezes, want 1", stub.calls)
+			}
+			if tc.want502 {
+				if rec.Code != http.StatusBadGateway {
+					t.Errorf("status = %d, want 502", rec.Code)
+				}
+			} else {
+				// httptest.NewRecorder inicia com Code 200 e nunca chama
+				// WriteHeader se o proxy não escreve nada.
+				if rec.Code == http.StatusBadGateway {
+					t.Errorf("proxy escreveu 502 para um cliente que já desconectou")
+				}
+				if rec.Body.Len() != 0 {
+					t.Errorf("corpo não está vazio: %q", rec.Body.String())
+				}
+				if rec.Header().Get("Content-Type") != "" {
+					t.Errorf("headers escritos para cliente desconectado: %v", rec.Header())
+				}
+			}
+			if tc.wantLog != "" && !strings.Contains(logs.String(), tc.wantLog) {
+				t.Errorf("log deveria conter %q; got:\n%s", tc.wantLog, logs.String())
+			}
+			if tc.notWantLog != "" && strings.Contains(logs.String(), tc.notWantLog) {
+				t.Errorf("log NÃO deveria conter %q; got:\n%s", tc.notWantLog, logs.String())
+			}
+		})
 	}
 }
