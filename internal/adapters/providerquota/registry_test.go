@@ -42,9 +42,9 @@ var echoRead ReadFunc = func(status int, body []byte) (*domain.QuotaSnapshot, er
 	return &domain.QuotaSnapshot{Source: "fake", PlanLabel: string(body)}, nil
 }
 
-// newTestRegistry sobe um servidor que responde com status/body (ou handler)
-// e registra o host dele na tabela apontando para path.
-func newTestRegistry(t *testing.T, path string, h http.HandlerFunc, opts ...Option) (*Registry, *httptest.Server, *recordedRequest) {
+// newRecordedServer sobe um servidor de teste que grava método, caminho e
+// headers de cada pedido recebido.
+func newRecordedServer(t *testing.T, h http.HandlerFunc) (*httptest.Server, *recordedRequest) {
 	t.Helper()
 	rec := &recordedRequest{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -56,6 +56,14 @@ func newTestRegistry(t *testing.T, path string, h http.HandlerFunc, opts ...Opti
 		h(w, r)
 	}))
 	t.Cleanup(srv.Close)
+	return srv, rec
+}
+
+// newTestRegistry sobe um servidor que responde com status/body (ou handler)
+// e registra o host dele na tabela apontando para path.
+func newTestRegistry(t *testing.T, path string, h http.HandlerFunc, opts ...Option) (*Registry, *httptest.Server, *recordedRequest) {
+	t.Helper()
+	srv, rec := newRecordedServer(t, h)
 
 	opts = append([]Option{WithHost(hostKey(srv.URL), srv.URL+path, echoRead)}, opts...)
 	return NewRegistry(nil, opts...), srv, rec
@@ -104,6 +112,200 @@ func TestRegistry_WithHost_ignoraVazios(t *testing.T) {
 	)
 	if r.Supports("https://a.com") || r.Supports("https://b.com") {
 		t.Error("linha vazia não deveria ser registrada")
+	}
+}
+
+// TestRegistry_TabelaDefault: todo Registry nasce com as duas linhas da
+// tabela default (api.z.ai → zai, api.kimi.com → kimi), com as URLs fixas e os
+// leitores reais; qualquer outro host — inclusive vizinhos parecidos — fica
+// fora.
+func TestRegistry_TabelaDefault(t *testing.T) {
+	r := NewRegistry(nil)
+	if len(r.hosts) != 2 {
+		t.Fatalf("tabela default tem %d linhas, want 2: %v", len(r.hosts), r.hosts)
+	}
+	cases := []struct {
+		name    string
+		baseURL string
+		want    bool
+	}{
+		{"z.ai com o caminho do proxy", "https://api.z.ai/api/paas/v4", true},
+		{"z.ai só o host", "https://api.z.ai", true},
+		{"z.ai em maiúsculas", "https://API.Z.AI/api/paas/v4", true},
+		{"z.ai com porta", "https://api.z.ai:443/api/paas/v4", true},
+		{"kimi com o caminho do proxy", "https://api.kimi.com/coding/v1", true},
+		{"kimi em maiúsculas com porta", "https://API.KIMI.COM:443/coding/v1", true},
+		{"kimi com espaços", "  https://api.kimi.com/coding/v1  ", true},
+		{"openai", "https://api.openai.com/v1", false},
+		{"kimi global (fora do escopo)", "https://api.kimi.ai/coding/v1", false},
+		{"zhipu (fora do escopo)", "https://open.bigmodel.cn/api/paas/v4", false},
+		{"subdomínio", "https://x.api.z.ai/v1", false},
+		{"sufixo malicioso", "https://api.z.ai.evil.example/v1", false},
+		{"host da z.ai como usuário da URL", "https://api.z.ai@api.evil.example/v1", false},
+		{"vazio", "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := r.Supports(c.baseURL); got != c.want {
+				t.Errorf("Supports(%q) = %v, want %v", c.baseURL, got, c.want)
+			}
+		})
+	}
+
+	if got := r.hosts[zaiHost].usageURL; got != "https://api.z.ai/api/monitor/usage/quota/limit" {
+		t.Errorf("URL da z.ai = %q", got)
+	}
+	if got := r.hosts[kimiHost].usageURL; got != "https://api.kimi.com/coding/v1/usages" {
+		t.Errorf("URL da kimi = %q", got)
+	}
+	// Os leitores da tabela são os reais: cada um marca a própria origem.
+	snap, err := r.hosts[zaiHost].read(200, []byte(oneWindow))
+	if err != nil || snap.Source != "zai" {
+		t.Errorf("leitor da z.ai = (%+v, %v), want Source zai", snap, err)
+	}
+	snap, err = r.hosts[kimiHost].read(200, []byte(`{"usage":{"limit":"1","used":"0"}}`))
+	if err != nil || snap.Source != "kimi" {
+		t.Errorf("leitor da kimi = (%+v, %v), want Source kimi", snap, err)
+	}
+}
+
+// TestRegistry_WithHost_SubstituiDefault: WithHost depois da tabela default
+// troca a linha do host (é assim que os testes apontam o host real para um
+// httptest.Server) e deixa a outra linha default intacta.
+func TestRegistry_WithHost_SubstituiDefault(t *testing.T) {
+	srv, _ := newRecordedServer(t, respond(200, oneWindow))
+	r := NewRegistry(nil, WithHost("API.Z.AI:443", srv.URL+"/x", parseZai))
+
+	if got := r.hosts[zaiHost].usageURL; got != srv.URL+"/x" {
+		t.Errorf("URL da z.ai = %q, want a do servidor de teste", got)
+	}
+	if got := r.hosts[kimiHost].usageURL; got != kimiUsageURL {
+		t.Errorf("linha default da kimi foi alterada: %q", got)
+	}
+	if len(r.hosts) != 2 {
+		t.Errorf("tabela = %d linhas, want 2", len(r.hosts))
+	}
+}
+
+// TestRegistry_ReadQuota_LeitoresDaTabelaDefault: caminho completo do
+// Registry com os leitores reais. O endereço-base é o de produção (o host casa
+// pela tabela default) e só a URL da linha é trocada pela do httptest.Server —
+// a leitura nunca sai para a internet.
+func TestRegistry_ReadQuota_LeitoresDaTabelaDefault(t *testing.T) {
+	const day = 24 * time.Hour
+	cases := []struct {
+		name    string
+		host    string
+		path    string
+		baseURL string
+		body    string
+		source  string
+		plan    string
+		windows []wantWindow
+	}{
+		{"zai", "api.z.ai", "/api/monitor/usage/quota/limit", "https://api.z.ai/api/paas/v4", zaiCreditsFixture, "zai", "pro", []wantWindow{
+			{kind: domain.QuotaWindow5h, label: "5h", duration: 5 * time.Hour, pct: f(1), reset: ts(time.UnixMilli(1787257978907).UTC()), unit: "credits", used: f(65), total: f(12000), remaining: f(11934)},
+			{kind: domain.QuotaWindowWeekly, label: "semanal", duration: 7 * day, pct: f(1), reset: ts(time.UnixMilli(1787844668997).UTC()), unit: "credits", used: f(65), total: f(60000), remaining: f(59934)},
+		}},
+		{"zai em maiúsculas com porta", "api.z.ai", "/api/monitor/usage/quota/limit", "https://API.Z.AI:443/api/paas/v4", zaiCreditsFixture, "zai", "pro", nil},
+		{"kimi", "api.kimi.com", "/coding/v1/usages", "https://api.kimi.com/coding/v1", kimiMigratedFixture, "kimi", "", []wantWindow{
+			{kind: domain.QuotaWindow5h, label: "5h", duration: 5 * time.Hour, pct: f(49.5422), reset: ts(time.Date(2026, 10, 8, 11, 50, 22, 0, time.UTC))},
+			{kind: domain.QuotaWindowMonthly, label: "mensal", pct: f(26.36), reset: ts(time.Date(2026, 10, 18, 0, 0, 0, 0, time.UTC))},
+		}},
+		{"kimi com porta", "api.kimi.com", "/coding/v1/usages", "https://api.kimi.com:443/coding/v1", kimiMigratedFixture, "kimi", "", nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srv, rec := newRecordedServer(t, respond(200, c.body))
+			// Linha default (leitor real) apontando para o servidor de teste.
+			r := NewRegistry(nil)
+			entry := r.hosts[normalizeHost(c.host)]
+			entry.usageURL = srv.URL + c.path
+			r.hosts[normalizeHost(c.host)] = entry
+
+			if !r.Supports(c.baseURL) {
+				t.Fatalf("Supports(%q) = false; o host deveria casar pela tabela default", c.baseURL)
+			}
+			snap, err := r.ReadQuota(context.Background(), c.baseURL, testKey)
+			if err != nil {
+				t.Fatalf("ReadQuota: %v", err)
+			}
+			if snap.Source != c.source || snap.PlanLabel != c.plan {
+				t.Errorf("Source/PlanLabel = %q/%q, want %s/%q", snap.Source, snap.PlanLabel, c.source, c.plan)
+			}
+			if snap.KeyID != 0 || snap.ProviderID != 0 || !snap.ReadAt.IsZero() {
+				t.Errorf("Registry não deveria carimbar KeyID/ProviderID/ReadAt: %+v", snap)
+			}
+			if c.windows != nil {
+				assertWindows(t, snap.Windows, c.windows)
+			}
+			if rec.hits.Load() != 1 || rec.method != http.MethodGet || rec.path != c.path {
+				t.Errorf("pedido inesperado: hits=%d method=%s path=%s", rec.hits.Load(), rec.method, rec.path)
+			}
+			if rec.auth != "Bearer "+testKey || rec.accept != "application/json" {
+				t.Errorf("headers inesperados: Authorization=%q Accept=%q", rec.auth, rec.accept)
+			}
+		})
+	}
+}
+
+// TestRegistry_LogSemSegredo_CaminhosDeErro: nos caminhos de erro dos
+// leitores reais (status de erro, envelope success:false, corpo
+// irreconhecível) a chave não aparece nos logs — mesmo quando o provedor a
+// ecoa no corpo de erro. O logger é o cru de teste (sem SanitizingHandler):
+// a prova é de que o próprio pacote não emite o segredo.
+func TestRegistry_LogSemSegredo_CaminhosDeErro(t *testing.T) {
+	cases := []struct {
+		name   string
+		host   string
+		path   string
+		h      http.HandlerFunc
+		kind   domain.QuotaErrorKind
+		status int
+	}{
+		{"zai 401 com a chave no corpo", zaiHost, "/api/monitor/usage/quota/limit",
+			respond(401, `{"error":"invalid key `+testKey+`"}`), domain.QuotaErrAuthFailed, 401},
+		{"zai envelope de credencial com a chave na msg", zaiHost, "/api/monitor/usage/quota/limit",
+			respond(200, `{"code":1001,"msg":"token `+testKey+` expired","success":false}`), domain.QuotaErrAuthFailed, 200},
+		{"zai corpo irreconhecível", zaiHost, "/api/monitor/usage/quota/limit",
+			respond(200, `<html>`+testKey+`</html>`), domain.QuotaErrMalformed, 200},
+		{"kimi 401 (sonda)", kimiHost, "/coding/v1/usages",
+			respond(401, kimiProbeAuthFixture), domain.QuotaErrAuthFailed, 401},
+		{"kimi 500 com a chave no corpo", kimiHost, "/coding/v1/usages",
+			respond(500, `{"error":"`+testKey+`"}`), domain.QuotaErrProvider, 500},
+		{"kimi corpo irreconhecível", kimiHost, "/coding/v1/usages",
+			respond(200, `{"usages":{"limit_5h":"`+testKey+`"}}`), domain.QuotaErrMalformed, 200},
+	}
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srv, _ := newRecordedServer(t, c.h)
+			r := NewRegistry(nil, WithLogger(logger))
+			entry := r.hosts[normalizeHost(c.host)]
+			entry.usageURL = srv.URL + c.path
+			r.hosts[normalizeHost(c.host)] = entry
+
+			snap, err := r.ReadQuota(context.Background(), "https://"+c.host+"/v1", testKey)
+			var qe *domain.QuotaError
+			if snap != nil || !errors.As(err, &qe) {
+				t.Fatalf("esperava *QuotaError, got (%+v, %v)", snap, err)
+			}
+			if qe.Kind != c.kind || qe.Source == "" || qe.Status != c.status {
+				t.Errorf("erro = {%s %q %d}, want {%s <origem> %d}", qe.Kind, qe.Source, qe.Status, c.kind, c.status)
+			}
+		})
+	}
+
+	out := logs.String()
+	if strings.Contains(out, testKey) {
+		t.Fatalf("SEGREDO VAZOU NO LOG:\n%s", out)
+	}
+	for _, want := range []string{`"host":"api.z.ai"`, `"host":"api.kimi.com"`, `"status":401`, `"status":500`, `"status":200`, "quota usage response"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log deveria conter %s; logs:\n%s", want, out)
+		}
 	}
 }
 
