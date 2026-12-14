@@ -8,7 +8,8 @@
     </div>
   </div>
 
-  {{/* === KPI Cards === */}}
+  {{/* === KPI Cards ===
+       Tokens em MILHÕES (MTokens) — legibilidade; valor exato no title. */}}
   <div class="o-grid o-grid--stats">
     {{with $c.Totals}}
       <div class="c-stat-card">
@@ -19,14 +20,14 @@
 
       {{/* KPI DESTACADO: tokens economizados por cache de contexto (diferencial do produto) */}}
       <div class="c-stat-card c-stat-card--featured">
-        <span class="c-stat-card__label">Tokens economizados (cache)</span>
-        <span class="c-stat-card__value">{{fmtNumber .CachedTokens}}</span>
+        <span class="c-stat-card__label">MTokens economizados (cache)</span>
+        <span class="c-stat-card__value" title="{{fmtNumber .CachedTokens}} tokens">{{fmtMTokens .CachedTokens}}</span>
         <span class="c-stat-card__hint">↑ via afinidade de cache de contexto</span>
       </div>
 
       <div class="c-stat-card">
-        <span class="c-stat-card__label">Tokens consumidos</span>
-        <span class="c-stat-card__value">{{fmtNumber .TotalTokens}}</span>
+        <span class="c-stat-card__label">MTokens consumidos</span>
+        <span class="c-stat-card__value" title="{{fmtNumber .TotalTokens}} tokens">{{fmtMTokens .TotalTokens}}</span>
         <span class="c-stat-card__hint">prompt + completion</span>
       </div>
 
@@ -117,27 +118,34 @@ window.echartsInit = (config) => ({
       const resp = await fetch(config.url, { credentials: 'same-origin' });
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       const data = await resp.json();
+      // Filtro e top-10 no valor CRU (tokens); a exibição é em MILHÕES
+      // (MTokens) — a divisão por 1e6 é feita aqui, sobre o número cru
+      // (nunca embutir a saída pt-BR de fmtMTokens como literal JS).
       const series = (data.series || []).filter(s => s[config.metric] > 0).slice(0, 10);
       const labels = series.map(s => s.label);
-      const values = series.map(s => s[config.metric]);
+      const values = series.map(s => s[config.metric] / 1e6);
+      const fmtM = (v) => v.toLocaleString('pt-BR', { maximumFractionDigits: 1 }) + ' M';
 
       let option;
       if (config.type === 'pie') {
         option = {
-          tooltip: { trigger: 'item', formatter: '{b}: {c} ({d}%)' },
+          tooltip: { trigger: 'item',
+            formatter: (p) => p.name + ': ' + fmtM(p.value) + ' (' + p.percent + '%)' },
           series: [{
             type: 'pie', radius: ['40%', '70%'], avoidLabelOverlap: true,
             label: { show: true, formatter: '{b}\n{d}%' },
-            data: series.map(s => ({ name: s.label, value: s[config.metric] }))
+            data: series.map(s => ({ name: s.label, value: s[config.metric] / 1e6 }))
           }]
         };
       } else {
         const horizontal = config.orient === 'horizontal';
         option = {
-          tooltip: { trigger: 'axis' },
+          tooltip: { trigger: 'axis', valueFormatter: fmtM },
           grid: { left: '3%', right: '4%', bottom: '3%', containLabel: true },
-          xAxis: { type: horizontal ? 'value' : 'category', data: horizontal ? null : labels },
-          yAxis: { type: horizontal ? 'category' : 'value', data: horizontal ? labels : null },
+          xAxis: { type: horizontal ? 'value' : 'category', data: horizontal ? null : labels,
+                   name: horizontal ? 'MTokens' : null },
+          yAxis: { type: horizontal ? 'category' : 'value', data: horizontal ? labels : null,
+                   name: horizontal ? null : 'MTokens' },
           series: [{ type: config.type || 'bar', data: values, itemStyle: { borderRadius: [4,4,0,0] } }]
         };
       }

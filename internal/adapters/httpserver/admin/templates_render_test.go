@@ -186,3 +186,167 @@ func TestRenderDashboard_ChartsInitWithoutWire(t *testing.T) {
 		t.Errorf("x-data=\"echartsInit({ aparece %d vezes, want 3", got)
 	}
 }
+
+// TestRenderUsagePages_TokensInMillions (issue #44, MTokens): nas 4 páginas
+// de uso os tokens aparecem em MILHÕES nos KPIs/tabelas (fmtMTokens) com o
+// valor EXATO no atributo title (fmtNumber); requisições e erros continuam
+// inteiros. Em my_usage a série inicial embutida continua JSON válido com o
+// número CRU — a divisão por 1e6 é feita no JS, nunca no literal.
+func TestRenderUsagePages_TokensInMillions(t *testing.T) {
+	r := renderTestRenderer(t)
+	from := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	to := from.Add(7 * 24 * time.Hour)
+	totals := postgres.DashboardTotals{
+		RequestCount: 1234, TotalTokens: 4555200681, CachedTokens: 74261798,
+		NonCachedTokens: 1627943371, ErrorCount: 3,
+	}
+	series := []postgres.DashboardRollupRow{
+		{GroupKey: "glm-4.6", RequestCount: 1000, TotalTokens: 4555200681, CachedTokens: 74261798},
+		{GroupKey: "glm-4.5-air", RequestCount: 234, TotalTokens: 5200000, CachedTokens: 500000},
+	}
+
+	type page struct {
+		name      string
+		activeNav string
+		content   any
+	}
+	dashboard := struct {
+		From          time.Time
+		To            time.Time
+		Totals        any
+		SeriesByUser  any
+		SeriesByProv  any
+		SeriesByModel any
+	}{From: from, To: to, Totals: totals, SeriesByUser: series, SeriesByProv: series, SeriesByModel: series}
+
+	usageStats := struct {
+		Filter        usageStatsFilter
+		FormModel     string
+		SelUserID     int64
+		SelKeyID      int64
+		SelProviderID int64
+		Users         []usageStatsOption
+		Keys          []usageStatsOption
+		Providers     []usageStatsOption
+		Models        []usageStatsOption
+		Totals        any
+		Retention     int
+	}{
+		Filter: usageStatsFilter{From: from, To: to, Preset: "7d"},
+		Totals: postgres.UsageStatsTotals{
+			RequestCount: 1234, TotalTokens: 4555200681, CachedTokens: 74261798,
+			NonCachedTokens: 1627943371, ErrorCount: 3, LatencyAvgMS: 1234, LatencyMaxMS: 9999,
+		},
+		Retention: 90,
+	}
+
+	userDetail := struct {
+		User       *domain.User
+		Totals     postgres.DashboardTotals
+		Hourly     []postgres.HourlyRow
+		KeyUsage   []postgres.KeyUsageRow
+		FromHourly time.Time
+		ToHourly   time.Time
+	}{
+		User:   &domain.User{ID: 7, Username: "ana", Role: domain.RoleUser, Status: domain.UserStatusActive, CreatedAt: from},
+		Totals: totals,
+		KeyUsage: []postgres.KeyUsageRow{{
+			KeyID: 3, Label: "chave-a", RequestCount: 1234, TotalTokens: 74261798,
+			NonCachedTokens: 1627943371, CachedTokens: 5200000,
+		}},
+		FromHourly: from, ToHourly: to,
+	}
+
+	myUsage := struct {
+		From          time.Time
+		To            time.Time
+		Totals        any
+		SeriesByModel any
+	}{From: from, To: to, Totals: totals, SeriesByModel: series}
+
+	pages := []page{
+		{"pages/dashboard.html", "dashboard", dashboard},
+		{"pages/usage_stats.html", "usage", usageStats},
+		{"pages/user_detail.html", "users", userDetail},
+		{"pages/my_usage.html", "my-usage", myUsage},
+	}
+	// Comuns às 4 páginas: KPIs em MTokens + valor exato no title; requisições
+	// continuam inteiro com agrupamento pt-BR (my_usage usa id no span —
+	// verificado no bloco específico abaixo).
+	commonWant := []string{
+		"MTokens consumidos",
+		`title="4.555.200.681 tokens">4.555<`,
+		"MTokens economizados",
+		`title="74.261.798 tokens">74<`,
+	}
+	for _, p := range pages {
+		out := renderTestPage(t, r, p.name, p.activeNav, p.content)
+		for _, want := range commonWant {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s: ausente %q", p.name, want)
+			}
+		}
+		if p.name != "pages/my_usage.html" && !strings.Contains(out, `c-stat-card__value">1.234<`) {
+			t.Errorf("%s: requisições deveriam exibir 1.234 como inteiro pt-BR", p.name)
+		}
+		// O inteiro cru de tokens nunca aparece como texto — só dentro do
+		// atributo title (valor exato).
+		if strings.Contains(out, ">4.555.200.681<") || strings.Contains(out, ">74.261.798<") {
+			t.Errorf("%s: valor cru de tokens exposto como texto em vez de MTokens", p.name)
+		}
+	}
+
+	// Página-specifics.
+	out := renderTestPage(t, r, "pages/usage_stats.html", "usage", usageStats)
+	for _, want := range []string{"yAxis: [\n            { type: 'value', name: 'MTokens' }", "p.total_tokens / 1e6", "r.total_tokens / 1e6"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("usage_stats: ausente %q", want)
+		}
+	}
+	out = renderTestPage(t, r, "pages/dashboard.html", "dashboard", dashboard)
+	for _, want := range []string{"s[config.metric] / 1e6", "name: horizontal ? 'MTokens' : null", "name: horizontal ? null : 'MTokens'", "valueFormatter: fmtM"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("dashboard: ausente %q", want)
+		}
+	}
+	out = renderTestPage(t, r, "pages/user_detail.html", "users", userDetail)
+	for _, want := range []string{
+		"MTokens não cacheados", `title="1.627.943.371 tokens">1.628<`,
+		"Tokens consumidos (M)", "Não cacheados (M)", "Em cache (M)",
+		`title="5.200.000 tokens">5,2<`, // tabela: 5,2 M com exato no title
+		"{ type: 'value', name: 'MTokens' }", "raw.map(r => r[2] / 1e6)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("user_detail: ausente %q", want)
+		}
+	}
+	out = renderTestPage(t, r, "pages/my_usage.html", "my-usage", myUsage)
+	for _, want := range []string{
+		"MTokens não cacheados", "Distribuição por modelo (MTokens)",
+		`id="kpi-requests">1.234<`, `id="kpi-errors">3<`,
+		"nfM.format((raw || 0) / 1e6)", "r.value / 1e6", "r.total_tokens / 1e6",
+		"new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 1 })",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("my_usage: ausente %q", want)
+		}
+	}
+	// Série inicial embutida: JSON válido com os números CRUS (a divisão por
+	// 1e6 é no JS) — mesmo mecanismo de extração do teste do gráfico horário.
+	payload := extractBetween(t, out, `<script id="my-usage-initial" type="application/json">`, `</script>`)
+	var initial []struct {
+		Name  string `json:"name"`
+		Value int64  `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(payload), &initial); err != nil {
+		t.Fatalf("JSON embutido da série inicial é inválido (%v): %q", err, payload)
+	}
+	if len(initial) != len(series) {
+		t.Fatalf("série inicial com %d itens, want %d", len(initial), len(series))
+	}
+	for i, s := range series {
+		if initial[i].Name != s.GroupKey || initial[i].Value != s.TotalTokens {
+			t.Errorf("série inicial[%d] = %+v, want {%s %d}", i, initial[i], s.GroupKey, s.TotalTokens)
+		}
+	}
+}

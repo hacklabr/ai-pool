@@ -243,40 +243,11 @@ func templateFuncMap() template.FuncMap {
 			}
 		},
 		// fmtNumber formata inteiros com separador de milhar (pt-BR usa ponto).
-		"fmtNumber": func(n int64) string {
-			if n == 0 {
-				return "0"
-			}
-			s := fmt.Sprintf("%d", n)
-			negative := strings.HasPrefix(s, "-")
-			if negative {
-				s = s[1:]
-			}
-			if len(s) <= 3 {
-				if negative {
-					return "-" + s
-				}
-				return s
-			}
-			var b strings.Builder
-			pre := len(s) % 3
-			if pre > 0 {
-				b.WriteString(s[:pre])
-				if len(s) > pre {
-					b.WriteString(".")
-				}
-			}
-			for i := pre; i < len(s); i += 3 {
-				b.WriteString(s[i : i+3])
-				if i+3 < len(s) {
-					b.WriteString(".")
-				}
-			}
-			if negative {
-				return "-" + b.String()
-			}
-			return b.String()
-		},
+		"fmtNumber": groupThousands,
+		// fmtMTokens exibe uma contagem de tokens em MILHÕES ("MTokens") —
+		// unidade de exibição dos KPIs, tabelas e eixos dos painéis de uso.
+		// O valor exato continua disponível via fmtNumber (atributo title).
+		"fmtMTokens": formatMTokens,
 		// keyStatusClass retorna a classe CSS (BEM modifier) para o status da chave.
 		// Mapeia os 4 estados visuais (Frontend §2.6) para cores.
 		"keyStatusClass": func(status string) string {
@@ -392,4 +363,88 @@ func templateFuncMap() template.FuncMap {
 			return 0
 		},
 	}
+}
+
+// groupThousands formata um inteiro com separador de milhar pt-BR (ponto),
+// sem dependências: 0 → "0", 1234 → "1.234", -1234 → "-1.234". É o corpo
+// histórico do helper de template fmtNumber, extraído para ser reutilizado
+// por formatMTokens (mesmo agrupamento manual, mesma saída).
+func groupThousands(n int64) string {
+	if n == 0 {
+		return "0"
+	}
+	s := fmt.Sprintf("%d", n)
+	negative := strings.HasPrefix(s, "-")
+	if negative {
+		s = s[1:]
+	}
+	if len(s) <= 3 {
+		if negative {
+			return "-" + s
+		}
+		return s
+	}
+	var b strings.Builder
+	pre := len(s) % 3
+	if pre > 0 {
+		b.WriteString(s[:pre])
+		if len(s) > pre {
+			b.WriteString(".")
+		}
+	}
+	for i := pre; i < len(s); i += 3 {
+		b.WriteString(s[i : i+3])
+		if i+3 < len(s) {
+			b.WriteString(".")
+		}
+	}
+	if negative {
+		return "-" + b.String()
+	}
+	return b.String()
+}
+
+// formatMTokens exibe uma contagem de tokens em MILHÕES ("MTokens") — a
+// unidade de exibição dos KPIs, tabelas e eixos dos painéis de uso (issue
+// #44): os valores crus chegam à casa dos bilhões e ficam ilegíveis.
+//
+// Regras:
+//   - 0 → "0";
+//   - |n| < 10.000.000 → UMA casa decimal com vírgula ("0,5", "5,2"; o que
+//     arredonda para zero exibe "0,0" — só o zero real exibe "0");
+//   - |n| ≥ 10.000.000 → inteiro com separador de milhar pt-BR ("74",
+//     "1.628", "4.555");
+//   - arredondamento meio para longe do zero (9.999.999 → "10");
+//   - negativos recebem o prefixo "-" (defensivo — tokens não são negativos).
+//
+// Só biblioteca padrão. O valor EXATO fica no atributo title via fmtNumber.
+// Nos gráficos a divisão por 1e6 é feita em JS sobre o número cru — a saída
+// daqui (vírgula/ponto pt-BR) nunca é embutida como literal numérico.
+func formatMTokens(n int64) string {
+	if n == 0 {
+		return "0"
+	}
+	// Valor absoluto via uint64 sem overflow no math.MinInt64.
+	neg := n < 0
+	var abs uint64
+	if neg {
+		abs = uint64(-(n + 1)) + 1
+	} else {
+		abs = uint64(n)
+	}
+	sign := ""
+	if neg {
+		sign = "-"
+	}
+	if abs < 10_000_000 {
+		// Décimos de milhão: somar meio décimo antes de truncar arredonda
+		// meio para cima (no abs → meio para longe do zero).
+		tenths := (abs + 50_000) / 100_000
+		if tenths >= 100 { // 9.999.999 → 10,0 → exibe como inteiro
+			return fmt.Sprintf("%s%d", sign, tenths/10)
+		}
+		return fmt.Sprintf("%s%d,%d", sign, tenths/10, tenths%10)
+	}
+	// Milhões inteiros, meio para cima; agrupamento pt-BR do fmtNumber.
+	return sign + groupThousands(int64((abs+500_000)/1_000_000))
 }

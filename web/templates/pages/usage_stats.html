@@ -76,7 +76,8 @@
     </form>
   </div>
 
-  {{/* === KPI Cards (primeira pintura server-rendered) === */}}
+  {{/* === KPI Cards (primeira pintura server-rendered).
+       Tokens em MILHÕES (MTokens) — legibilidade; valor exato no title. === */}}
   <div class="o-grid o-grid--stats">
     {{with $c.Totals}}
       <div class="c-stat-card">
@@ -85,13 +86,13 @@
         <span class="c-stat-card__hint">no período/filtros</span>
       </div>
       <div class="c-stat-card c-stat-card--featured">
-        <span class="c-stat-card__label">Tokens economizados (cache)</span>
-        <span class="c-stat-card__value">{{fmtNumber .CachedTokens}}</span>
+        <span class="c-stat-card__label">MTokens economizados (cache)</span>
+        <span class="c-stat-card__value" title="{{fmtNumber .CachedTokens}} tokens">{{fmtMTokens .CachedTokens}}</span>
         <span class="c-stat-card__hint">↑ via afinidade de cache de contexto</span>
       </div>
       <div class="c-stat-card">
-        <span class="c-stat-card__label">Tokens consumidos</span>
-        <span class="c-stat-card__value">{{fmtNumber .TotalTokens}}</span>
+        <span class="c-stat-card__label">MTokens consumidos</span>
+        <span class="c-stat-card__value" title="{{fmtNumber .TotalTokens}} tokens">{{fmtMTokens .TotalTokens}}</span>
         <span class="c-stat-card__hint">prompt + completion</span>
       </div>
       <div class="c-stat-card {{if gt .ErrorCount 0}}c-stat-card--danger{{end}}">
@@ -162,13 +163,20 @@
     c.setOption({ title: { text: 'Não foi possível carregar.', left: 'center',
       top: 'middle', textStyle: { color: '#999', fontSize: 13, fontWeight: 'normal' } } });
   }
+  // Tooltip em MTokens: série e breakdowns dividem o valor CRU por 1e6 antes
+  // de plotar (nunca embutir a saída pt-BR de fmtMTokens como literal JS).
+  function fmtM(v) {
+    return v.toLocaleString('pt-BR', { maximumFractionDigits: 1 }) + ' M';
+  }
   function bar(c, labels, values, orient) {
     var horizontal = orient === 'horizontal';
     c.setOption({
-      tooltip: { trigger: 'axis' },
+      tooltip: { trigger: 'axis', valueFormatter: fmtM },
       grid: { left: '3%', right: '4%', bottom: '3%', containLabel: true },
-      xAxis: { type: horizontal ? 'value' : 'category', data: horizontal ? null : labels },
-      yAxis: { type: horizontal ? 'category' : 'value', data: horizontal ? labels : null },
+      xAxis: { type: horizontal ? 'value' : 'category', data: horizontal ? null : labels,
+               name: horizontal ? 'MTokens' : null },
+      yAxis: { type: horizontal ? 'category' : 'value', data: horizontal ? labels : null,
+               name: horizontal ? null : 'MTokens' },
       series: [{ type: 'bar', data: values, itemStyle: { borderRadius: [4,4,0,0] } }]
     });
   }
@@ -183,24 +191,25 @@
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       var data = await resp.json();
 
-      // Série temporal: tokens (bar) + requisições (linha).
+      // Série temporal: tokens em MTokens (bar) + requisições (linha).
       var pts = data.series || [];
       if (!pts.length) { empty(seriesChart); }
       else {
         seriesChart.setOption({
           tooltip: { trigger: 'axis' },
-          legend: { data: ['Tokens', 'Requisições'] },
+          legend: { data: ['MTokens', 'Requisições'] },
           grid: { left: '3%', right: '4%', bottom: '3%', containLabel: true },
           xAxis: { type: 'category', data: pts.map(function (p) {
             return new Date(p.bucket).toLocaleString('pt-BR',
               { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
           }) },
           yAxis: [
-            { type: 'value', name: 'Tokens' },
+            { type: 'value', name: 'MTokens' },
             { type: 'value', name: 'Req', splitLine: { show: false } }
           ],
           series: [
-            { name: 'Tokens', type: 'bar', data: pts.map(function (p) { return p.total_tokens; }),
+            { name: 'MTokens', type: 'bar', tooltip: { valueFormatter: fmtM },
+              data: pts.map(function (p) { return p.total_tokens / 1e6; }),
               itemStyle: { borderRadius: [4,4,0,0] } },
             { name: 'Requisições', type: 'line', yAxisIndex: 1, smooth: true,
               data: pts.map(function (p) { return p.request_count; }) }
@@ -208,7 +217,8 @@
         });
       }
 
-      // Breakdowns: barras horizontais, top 10 por tokens.
+      // Breakdowns: barras horizontais, top 10 por tokens. O filtro/top-10 é
+      // sobre o valor CRU; o plot é em MTokens.
       var bds = {};
       (data.breakdowns || []).forEach(function (b) { bds[b.dimension] = b.rows || []; });
       var errs = data.errors || {};
@@ -219,7 +229,7 @@
         var rows = (bds[dim] || []).filter(function (r) { return r.total_tokens > 0; }).slice(0, 10);
         if (!rows.length) { empty(c); return; }
         bar(c, rows.map(function (r) { return r.label; }),
-               rows.map(function (r) { return r.total_tokens; }), 'horizontal');
+               rows.map(function (r) { return r.total_tokens / 1e6; }), 'horizontal');
       });
     } catch (e) {
       [seriesChart, byUser, byKey, byModel].forEach(failed);
