@@ -139,3 +139,50 @@ func TestRenderUserDetail_HourlyJSONIsValid(t *testing.T) {
 		}
 	}
 }
+
+// TestRenderDashboard_ChartsInitWithoutWire: os 3 gráficos do dashboard são
+// disparados por x-init="loadChart($el)". O template passava também `$wire` —
+// mágica do Livewire (PHP) que não existe neste app Go — e o Alpine lançava
+// ReferenceError antes de chamar loadChart, deixando os 3 gráficos em branco
+// (issue #44). A saída não pode conter `$wire` e deve conter a chamada correta
+// 3 vezes.
+func TestRenderDashboard_ChartsInitWithoutWire(t *testing.T) {
+	r := renderTestRenderer(t)
+	from := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	to := from.Add(7 * 24 * time.Hour)
+
+	// Espelha dashboardContent (pages.go) — mesmos nomes de campo.
+	content := struct {
+		From          time.Time
+		To            time.Time
+		Totals        any
+		SeriesByUser  any
+		SeriesByProv  any
+		SeriesByModel any
+	}{
+		From: from, To: to,
+		Totals: postgres.DashboardTotals{RequestCount: 10, TotalTokens: 4555200681, CachedTokens: 74261798},
+		SeriesByUser: []postgres.DashboardRollupRow{{
+			GroupKey: "ana", RequestCount: 10, TotalTokens: 4555200681, CachedTokens: 74261798,
+		}},
+		SeriesByProv:  []postgres.DashboardRollupRow{{GroupKey: "zai", RequestCount: 10, TotalTokens: 4555200681}},
+		SeriesByModel: []postgres.DashboardRollupRow{{GroupKey: "glm-4.6", RequestCount: 10, TotalTokens: 4555200681}},
+	}
+	out := renderTestPage(t, r, "pages/dashboard.html", "dashboard", content)
+
+	if strings.Contains(out, "$wire") {
+		t.Errorf("dashboard renderizado ainda referencia $wire (Livewire) — o Alpine lançaria ReferenceError")
+	}
+	if got := strings.Count(out, `x-init="loadChart($el)"`); got != 3 {
+		t.Errorf("x-init=\"loadChart($el)\" aparece %d vezes, want 3 (usuário, provedor, modelo)", got)
+	}
+	// Os 3 canvases continuam presentes e com o componente Alpine correto.
+	for _, id := range []string{"chart-by-user", "chart-by-provider", "chart-by-model"} {
+		if !strings.Contains(out, `id="`+id+`"`) {
+			t.Errorf("canvas #%s ausente no HTML", id)
+		}
+	}
+	if got := strings.Count(out, `x-data="echartsInit({`); got != 3 {
+		t.Errorf("x-data=\"echartsInit({ aparece %d vezes, want 3", got)
+	}
+}

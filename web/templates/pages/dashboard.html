@@ -42,7 +42,10 @@
 
   {{/* === Gráficos ECharts === */}}
   <div class="o-grid">
-    {{/* Utilização por usuário (bar horizontal) */}}
+    {{/* Utilização por usuário (bar horizontal).
+         x-init passa só $el: $wire é mágica do Livewire (PHP), não existe
+         neste app — a referência lançava ReferenceError no Alpine e nenhum
+         gráfico do dashboard renderizava (issue #44). loadChart(el) só usa el. */}}
     <div class="c-chart-card" style="grid-column: span 2;">
       <h3 class="c-chart-card__title">Utilização por usuário</h3>
       <div id="chart-by-user" class="c-chart-card__canvas"
@@ -52,7 +55,7 @@
              type: 'bar',
              orient: 'horizontal'
            })"
-           x-init="loadChart($el, $wire)"></div>
+           x-init="loadChart($el)"></div>
     </div>
 
     {{/* Distribuição por provedor (donut) */}}
@@ -64,7 +67,7 @@
              metric: 'total_tokens',
              type: 'pie'
            })"
-           x-init="loadChart($el, $wire)"></div>
+           x-init="loadChart($el)"></div>
     </div>
 
     {{/* Por modelo (bar vertical) */}}
@@ -76,7 +79,7 @@
              metric: 'total_tokens',
              type: 'bar'
            })"
-           x-init="loadChart($el, $wire)"></div>
+           x-init="loadChart($el)"></div>
     </div>
   </div>
 
