@@ -1,0 +1,248 @@
+# Changelog
+
+Todas as mudanças notáveis deste projeto estão documentadas neste arquivo.
+
+O formato segue o [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) e o projeto
+adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.14.0] - 2026-12-14
+
+### Added
+- Subsistema de cota real (ADR-0019): leitores de cota da Z.ai e da Kimi, com a cota do
+  provedor exibida no cartão de cada chave no painel admin (#38, #39)
+- Poller que lê a cota periodicamente e desativa a chave antes de o limite estourar —
+  `AIPP_QUOTA_POLL_INTERVAL` (5m) e `AIPP_QUOTA_POLL_CONCURRENCY` (4) (#42)
+- Escolha da chave em sessão nova pela folga real do plano — `AIPP_QUOTA_SELECT_ENABLED`
+  e `AIPP_QUOTA_SELECT_SKIP_PCT` (#41)
+- Correção da data de desbloqueio pela leitura da cota — `AIPP_QUOTA_UNLOCK_ENABLED`;
+  também disparada no teste de chaves que responde 429 (#40)
+- `AIPP_QUOTA_READ_TIMEOUT` (8s) e `AIPP_QUOTA_SNAPSHOT_TTL` (15m) (#39)
+- Motivo de desativação `no_plan` para chave cuja conta não tem plano de código no
+  provedor; migration `202612141400` amplia o CHECK de `disabled_reason` (#60)
+- Painel admin: bloco de cota com barra de medição e faixas de cor, motivo de
+  desativação traduzido, mensagem da API nas falhas, cotas atualizadas após teste em lote (#60)
+- Tokens em MTokens nos painéis de uso (#44)
+- Colunas de tokens 24h/7d/30d na tabela de usuários, com ordenação por coluna (#59)
+
+### Changed
+- Chave sem plano de código ativo no provedor sai do pool automaticamente e o painel
+  impede reativá-la — `AIPP_QUOTA_NO_PLAN_DISABLE`, **ligado por padrão** (#60)
+
+### Fixed
+- Failover não penaliza a chave por cancelamento do cliente, faz failover em 2xx
+  pré-commit e não registra uso de tentativa pré-commit (#43)
+- Gráficos de uso: `GROUP BY` com posição inválida no breakdown por modelo, JSON inválido
+  no gráfico horário, referência ao `$wire` do Livewire, eixos e rótulos em pt-BR (#44)
+- Leitor da Kimi reconhece payload vazio e erro no corpo 200; timeout de leitura chega
+  ao Registry; mensagens de erro em PT-BR sem expor a chave (#39)
+- Correção da data de desbloqueio pelo poller é idempotente (#42)
+
+### Security
+- Go 1.26.12 e `golang.org/x/net` v0.64.0 — GO-2026-7051 e correlatas (#45)
+
+## [0.13.0] - 2026-12-07
+
+### Added
+- `update-models.sh` migra a config V1→V2 quando encontra OpenCode V2 instalado
+- Helm: placement do PostgreSQL e toggle de `sync-models` (chart 0.3.1)
+
+### Fixed
+- Catálogo e scripts de setup suportam o schema do OpenCode V2
+- Helm: fallback do hook exige KEK/pepper em produção (chart 0.3.2)
+- Docs: KEK exige 32 bytes crus; values de ambiente viram locais
+
+### Security
+- Go 1.26.11 (vulnerabilidades da stdlib)
+- Zera os HIGH do Trivy (`x/net` 0.62.0 + runtime `static-debian13`)
+
+## [0.12.0] - 2026-09-29
+
+### Added
+- Painel de estatísticas de utilização em `/web/admin/usage`, com filtros combinados
+  (período, usuário, chave de provedor, provedor, modelo), KPIs, série temporal e
+  breakdowns sobre `usage_logs` (janela de 90 dias)
+- Migration `202609281000`: índice de modelo+tempo em `usage_logs`
+
+### Fixed
+- Hash SRI do ECharts no dashboard
+
+## [0.11.2] - 2026-09-28
+
+### Security
+- `golang.org/x/crypto` v0.55.0 — CVE-2026-56854 (#35)
+
+## [0.11.1] - 2026-09-28
+
+### Fixed
+- Teste de chaves: sem `temperature` fixa na requisição; 403 concorrente transitório
+  não altera o status da chave (#33)
+
+## [0.11.0] - 2026-08-15
+
+### Added
+- Variações de reasoning effort nos modelos (ADR-0017)
+
+### Changed
+- Especificações de modelos passam a vir do models.dev, substituindo o dicionário interno (ADR-0017)
+
+## [0.10.2] - 2026-08-15
+
+### Fixed
+- Lista de modelos sempre válida para o OpenCode (`limit.output`) e rotação de chaves
+  no sync em 401 (#29, #30)
+
+## [0.10.1] - 2026-08-15
+
+### Fixed
+- `/bin/sh` via symlinks na imagem distroless — `kubectl exec` funcional (#28)
+
+## [0.10.0] - 2026-08-15
+
+### Changed
+- Imagem base passa a `distroless debug-nonroot`, com shell para operação (ADR-0016)
+
+## [0.9.1] - 2026-08-15
+
+### Security
+- Go 1.26.6 — 8 CVEs HIGH da stdlib (CVE-2026-33818, CVE-2026-39821, CVE-2026-46600,
+  CVE-2026-56853, CVE-2026-56858, CVE-2026-56859, CVE-2026-56860, CVE-2026-56862)
+
+## [0.9.0] - 2026-08-15
+
+### Added
+- Teste manual de chaves de provedor com diagnose do upstream
+- Plano nas chaves e auditoria de transições com erro do upstream (#19)
+- Uso do plano por ciclo, calibração empírica e subutilização (#20)
+- Sincronização de modelos sob demanda: rota `POST /api/web/admin/models/sync` e botão
+  "Sincronizar agora" na página de modelos
+- Dicionário embutido de especificações de modelos com lookup por nome e aliases;
+  `BackfillSpecs` preenche apenas campos vazios
+
+## [0.8.0] - 2026-08-13
+
+### Added
+- Sincronização automática do catálogo de modelos: syncer fail-safe, job periódico e
+  subcomando `--sync-models`
+- `GET /v1/models` agregado do catálogo local
+- Rota pública `GET /setup/update-models.sh`
+- `output_limit` nos modelos; convite emite `limit{context,output}` para o OpenCode
+- Helm: `sync-models` roda após as migrations no job hook
+
+### Fixed
+- `golang.org/x/text` v0.39.0
+
+## [0.7.3] - 2026-07-17
+
+### Fixed
+- Timeouts de upstream aumentados para modelos de raciocínio
+
+### Security
+- Go 1.26.4 → 1.26.5 — CVE-2026-39822
+
+## [0.7.2] - 2026-07-14
+
+### Fixed
+- `last_used_at` do LRU é persistido e reconstruído no boot
+
+## [0.7.1] - 2026-07-07
+
+### Changed
+- Defaults do pool do Postgres (60/5) e HTTP read timeout de 60s
+
+## [0.7.0] - 2026-07-07
+
+### Fixed
+- FK de `invitation_tokens` (`created_by`/`used_by`) passa a `ON DELETE SET NULL` —
+  previne 500 ao deletar usuário
+
+## [0.6.0] - 2026-07-06
+
+### Added
+- Flag multimodal e `modalities` nos modelos, repassadas ao installer do OpenCode/MiMo
+
+### Changed
+- Modal de convite reescrito com Alpine.js (fetch + botão de copiar)
+
+## [0.5.1] - 2026-07-04
+
+### Fixed
+- Crash ao escanear colunas nullable (`used_by`/`created_by`) no convite
+
+## [0.5.0] - 2026-07-04
+
+### Added
+- Suporte ao MiMo-Code no script de setup do convite
+
+### Fixed
+- Script `curl | bash` lê de `/dev/tty` em vez do stdin
+
+## [0.4.0] - 2026-07-04
+
+### Added
+- Convite de usuários por token de uso único (24h) com setup automático do OpenCode
+
+## [0.3.0] - 2026-07-02
+
+### Added
+- CRUD completo e desabilitação de provedores, modelos, chaves, usuários e tokens no painel admin
+
+### Fixed
+- Imports `rafel/ai-pool` → `hacklabr/ai-pool`
+
+## [0.2.2] - 2026-07-01
+
+- Release de teste de deploy em produção; sem mudanças de código
+
+## [0.2.1] - 2026-07-01
+
+### Fixed
+- `values-prod.yaml`/`values-dev.yaml` versionados e removidos do `.gitignore`
+
+## [0.2.0] - 2026-07-01
+
+### Added
+- Deploy no workflow do GitHub; versões criadas a cada commit na `main`
+
+### Changed
+- Chart do PostgreSQL próprio no lugar do chart Bitnami; URL do repositório
+
+### Fixed
+- 4 falhas do CI (gosec, helm template, CVEs de deps); job de migration satisfaz a
+  validação de produção; pods isolados por labels de componente; tags de imagem sem o
+  prefixo `sha-`; `token_pepper` padronizado na docs
+
+## [0.1.0] - 2026-06-26
+
+### Added
+- Primeira versão: proxy compatível com a API OpenAI com load balancing e failover de
+  chaves, painel admin, Helm chart com PostgreSQL incluído por padrão (subchart
+  opcional), `INSTALL.md` e `README.md`
+
+[Unreleased]: https://github.com/hacklabr/ai-pool/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/hacklabr/ai-pool/compare/v0.13.0...v0.14.0
+[0.13.0]: https://github.com/hacklabr/ai-pool/compare/v0.12.0...v0.13.0
+[0.12.0]: https://github.com/hacklabr/ai-pool/compare/v0.11.2...v0.12.0
+[0.11.2]: https://github.com/hacklabr/ai-pool/compare/v0.11.1...v0.11.2
+[0.11.1]: https://github.com/hacklabr/ai-pool/compare/v0.11.0...v0.11.1
+[0.11.0]: https://github.com/hacklabr/ai-pool/compare/v0.10.2...v0.11.0
+[0.10.2]: https://github.com/hacklabr/ai-pool/compare/v0.10.1...v0.10.2
+[0.10.1]: https://github.com/hacklabr/ai-pool/compare/v0.10.0...v0.10.1
+[0.10.0]: https://github.com/hacklabr/ai-pool/compare/v0.9.1...v0.10.0
+[0.9.1]: https://github.com/hacklabr/ai-pool/compare/v0.9.0...v0.9.1
+[0.9.0]: https://github.com/hacklabr/ai-pool/compare/v0.8.0...v0.9.0
+[0.8.0]: https://github.com/hacklabr/ai-pool/compare/v0.7.3...v0.8.0
+[0.7.3]: https://github.com/hacklabr/ai-pool/compare/v0.7.2...v0.7.3
+[0.7.2]: https://github.com/hacklabr/ai-pool/compare/v0.7.1...v0.7.2
+[0.7.1]: https://github.com/hacklabr/ai-pool/compare/v0.7.0...v0.7.1
+[0.7.0]: https://github.com/hacklabr/ai-pool/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/hacklabr/ai-pool/compare/v0.5.1...v0.6.0
+[0.5.1]: https://github.com/hacklabr/ai-pool/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/hacklabr/ai-pool/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/hacklabr/ai-pool/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/hacklabr/ai-pool/compare/v0.2.2...v0.3.0
+[0.2.2]: https://github.com/hacklabr/ai-pool/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/hacklabr/ai-pool/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/hacklabr/ai-pool/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/hacklabr/ai-pool/tree/v0.1.0
