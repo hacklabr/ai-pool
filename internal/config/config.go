@@ -94,6 +94,12 @@ type Config struct {
 	UnderutilizationThresholdPct    float64 // AIPP_UNDERUTILIZATION_THRESHOLD_PCT (default 30)
 	UnderutilizationDaysBeforeReset int     // AIPP_UNDERUTILIZATION_DAYS_BEFORE_RESET (default 2)
 
+	// Desativação antecipada pela cota real (RF-17): intervalo da leitura
+	// periódica das chaves (0 desliga a tarefa) e quantas leituras rodam em
+	// paralelo por rodada (>= 1 quando a tarefa está ligada).
+	QuotaPollInterval    time.Duration // AIPP_QUOTA_POLL_INTERVAL (default 5m; 0 desliga)
+	QuotaPollConcurrency int           // AIPP_QUOTA_POLL_CONCURRENCY (default 4)
+
 	// Leitura da cota real dos planos (RF-14): tempo máximo de cada leitura
 	// na API de uso do provedor e idade máxima de uma leitura reaproveitada
 	// do painel. Ambos devem ser > 0.
@@ -166,6 +172,10 @@ func Load() (*Config, error) {
 		UnderutilizationThresholdPct:    getenvFloat64("AIPP_UNDERUTILIZATION_THRESHOLD_PCT", 30),
 		UnderutilizationDaysBeforeReset: getenvInt("AIPP_UNDERUTILIZATION_DAYS_BEFORE_RESET", 2),
 
+		// Go duration ("5m"); "0" desliga a leitura periódica.
+		QuotaPollInterval:    getduration("AIPP_QUOTA_POLL_INTERVAL", 5*time.Minute),
+		QuotaPollConcurrency: getenvInt("AIPP_QUOTA_POLL_CONCURRENCY", 4),
+
 		// Go duration ("8s", "15m").
 		QuotaReadTimeout: getduration("AIPP_QUOTA_READ_TIMEOUT", 8*time.Second),
 		QuotaSnapshotTTL: getduration("AIPP_QUOTA_SNAPSHOT_TTL", 15*time.Minute),
@@ -226,6 +236,12 @@ func (c *Config) Validate() error {
 	}
 	if c.UnderutilizationDaysBeforeReset < 0 {
 		return errors.New("config: AIPP_UNDERUTILIZATION_DAYS_BEFORE_RESET must be >= 0")
+	}
+	// Desativação antecipada (RF-17): com a tarefa ligada, sem paralelismo a
+	// rodada nunca anda. O intervalo não é validado — <= 0 simplesmente
+	// desliga a tarefa, e aí a concorrência é irrelevante.
+	if c.QuotaPollInterval > 0 && c.QuotaPollConcurrency < 1 {
+		return errors.New("config: AIPP_QUOTA_POLL_CONCURRENCY must be >= 1")
 	}
 	// Leitura da cota real (RF-14): timeout 0 cortaria a leitura antes de
 	// começar e TTL 0 invalidaria toda leitura — ambos precisam ser > 0.

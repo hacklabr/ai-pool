@@ -56,7 +56,8 @@ func TestValidate_QuotaMustBePositive(t *testing.T) {
 		QuotaReadTimeout:                8 * time.Second,
 		QuotaSnapshotTTL:                15 * time.Minute,
 		// Corte da escolha pela folga (RF-16): zero value é inválido.
-		QuotaSelectSkipPct: 100,
+		QuotaSelectSkipPct:   100,
+		QuotaPollConcurrency: 4,
 	}
 	if err := base.Validate(); err != nil {
 		t.Fatalf("config base deveria ser válida: %v", err)
@@ -136,6 +137,108 @@ func TestValidate_QuotaSelectSkipPctRange(t *testing.T) {
 		bad.QuotaSelectSkipPct = pct
 		if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "AIPP_QUOTA_SELECT_SKIP_PCT") {
 			t.Errorf("QuotaSelectSkipPct=%v: err = %v, want erro citando AIPP_QUOTA_SELECT_SKIP_PCT", pct, err)
+		}
+	}
+}
+
+// TestLoad_QuotaPollDefaults valida os defaults da leitura periódica (RF-17)
+// quando as variáveis não estão definidas.
+func TestLoad_QuotaPollDefaults(t *testing.T) {
+	t.Setenv("AIPP_QUOTA_POLL_INTERVAL", "")
+	t.Setenv("AIPP_QUOTA_POLL_CONCURRENCY", "")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.QuotaPollInterval != 5*time.Minute {
+		t.Errorf("QuotaPollInterval = %v, want 5m", cfg.QuotaPollInterval)
+	}
+	if cfg.QuotaPollConcurrency != 4 {
+		t.Errorf("QuotaPollConcurrency = %d, want 4", cfg.QuotaPollConcurrency)
+	}
+}
+
+// TestLoad_QuotaPollOverrides valida a leitura das env vars da leitura
+// periódica — inclusive o "0" que desliga a tarefa.
+func TestLoad_QuotaPollOverrides(t *testing.T) {
+	t.Setenv("AIPP_QUOTA_POLL_INTERVAL", "90s")
+	t.Setenv("AIPP_QUOTA_POLL_CONCURRENCY", "8")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.QuotaPollInterval != 90*time.Second {
+		t.Errorf("QuotaPollInterval = %v, want 90s", cfg.QuotaPollInterval)
+	}
+	if cfg.QuotaPollConcurrency != 8 {
+		t.Errorf("QuotaPollConcurrency = %d, want 8", cfg.QuotaPollConcurrency)
+	}
+
+	t.Setenv("AIPP_QUOTA_POLL_INTERVAL", "0")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load com intervalo 0: %v", err)
+	}
+	if cfg.QuotaPollInterval != 0 {
+		t.Errorf("QuotaPollInterval = %v, want 0 (tarefa desligada)", cfg.QuotaPollInterval)
+	}
+
+	// Tarefa desligada: a concorrência é irrelevante e não precisa ser válida.
+	t.Setenv("AIPP_QUOTA_POLL_CONCURRENCY", "0")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load com intervalo 0 e concorrência 0: %v", err)
+	}
+	if cfg.QuotaPollConcurrency != 0 {
+		t.Errorf("QuotaPollConcurrency = %d, want 0 (lido do ambiente, não validado)", cfg.QuotaPollConcurrency)
+	}
+}
+
+// TestValidate_QuotaPollConcurrency valida que o paralelismo da leitura
+// periódica precisa ser >= 1 SOMENTE quando a tarefa está ligada (0
+// travaria a rodada no semáforo); com o intervalo em 0 a tarefa está
+// desligada e a concorrência não é validada.
+func TestValidate_QuotaPollConcurrency(t *testing.T) {
+	base := Config{
+		LogLevel:                        "info",
+		LogFormat:                       "json",
+		DevMode:                         true,
+		UnderutilizationThresholdPct:    30,
+		UnderutilizationDaysBeforeReset: 2,
+		QuotaReadTimeout:                8 * time.Second,
+		QuotaSnapshotTTL:                15 * time.Minute,
+		QuotaSelectSkipPct:              100, // válido para a escolha pela folga (#41); isola o caso testado
+		QuotaPollInterval:               5 * time.Minute,
+		QuotaPollConcurrency:            4,
+	}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("config base deveria ser válida: %v", err)
+	}
+
+	// Tarefa ligada: concorrência inválida é erro.
+	for _, v := range []int{0, -1} {
+		bad := base
+		bad.QuotaPollConcurrency = v
+		if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "AIPP_QUOTA_POLL_CONCURRENCY") {
+			t.Errorf("ligada, QuotaPollConcurrency=%d: err = %v, want erro citando AIPP_QUOTA_POLL_CONCURRENCY", v, err)
+		}
+	}
+
+	// Tarefa desligada (intervalo <= 0): o intervalo é aceito e a
+	// concorrência não é validada.
+	for _, interval := range []time.Duration{0, -time.Minute} {
+		off := base
+		off.QuotaPollInterval = interval
+		if err := off.Validate(); err != nil {
+			t.Errorf("QuotaPollInterval=%v deveria ser válido (desliga a tarefa): %v", interval, err)
+		}
+		for _, v := range []int{0, -1} {
+			off.QuotaPollConcurrency = v
+			if err := off.Validate(); err != nil {
+				t.Errorf("desligada, QuotaPollConcurrency=%d não deveria ser validado: %v", v, err)
+			}
 		}
 	}
 }
