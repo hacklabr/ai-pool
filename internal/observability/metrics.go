@@ -29,6 +29,10 @@
 //     Conta cada leitura da cota real na API de uso do provedor (RF-14).
 //     source = leitor (zai|kimi|unknown); result = ok ou a classe do erro.
 //
+//   - aipp_quota_poll_disables_total
+//     Conta chaves tiradas do pool pela leitura periódica antes do primeiro
+//     erro (RF-17) — janela de cota esgotada com renovação futura.
+//
 // Filosofia (DevOps T1 §7.3):
 //   - Instrumentação sempre presente (custo baixo, pavimenta ROADMAP).
 //   - Endpoint /metrics GATEADO por env (default false no MVP). Quando chegar
@@ -119,6 +123,15 @@ var quotaReadsTotal = promauto.NewCounterVec(
 	[]string{"source", "result"},
 )
 
+// quotaPollDisablesTotal conta desativações antecipadas pelo poller de cota
+// (RF-17): chave ativa cuja janela esgotou, removida do pool antes de errar.
+var quotaPollDisablesTotal = promauto.NewCounter(
+	prometheus.CounterOpts{
+		Name: "aipp_quota_poll_disables_total",
+		Help: "Total provider keys disabled ahead of the first error by the quota poller (exhausted quota window).",
+	},
+)
+
 // =============================================================================
 // Helpers públicos — ponto ÚNICO de uso para cada métrica.
 //
@@ -182,6 +195,13 @@ func IncKeyReactivation() {
 // sucesso ou a classe do erro (mesmos valores de domain.QuotaErrorKind).
 func IncQuotaRead(source, result string) {
 	quotaReadsTotal.WithLabelValues(sanitizeQuotaSource(source), sanitizeQuotaResult(result)).Inc()
+}
+
+// IncQuotaPollDisable conta UMA desativação antecipada pelo poller de cota
+// (RF-17). Chamado só depois de a transição vencer no repositório — ao lado
+// de IncKeyDisabled("auto"), que conta a mesma chave em aipp_keys_disabled_total.
+func IncQuotaPollDisable() {
+	quotaPollDisablesTotal.Inc()
 }
 
 // =============================================================================

@@ -48,6 +48,9 @@ func TestMetrics_HelpersDoNotPanic(t *testing.T) {
 	IncQuotaRead("", "not_supported")      // source vazia → "unknown"
 	IncQuotaRead("bogus", "network_error") // source inválida → "unknown"
 	IncQuotaRead("zai", "qualquer")        // result inválida → "unknown"
+
+	IncQuotaPollDisable()
+	IncQuotaPollDisable()
 }
 
 // TestMetrics_SanitizeHelpers valida o comportamento dos sanitizers de labels.
@@ -166,6 +169,7 @@ func TestMetrics_NamesStable(t *testing.T) {
 		"aipp_keys_disabled_total",
 		"aipp_key_reactivations_total",
 		"aipp_quota_reads_total",
+		"aipp_quota_poll_disables_total",
 	}
 	for _, name := range expected {
 		// Checa que o descritor foi criado (lookup direto no descritor).
@@ -199,6 +203,10 @@ func TestMetrics_NamesStable(t *testing.T) {
 			if quotaReadsTotal == nil {
 				t.Errorf("metric %s is nil", name)
 			}
+		case "aipp_quota_poll_disables_total":
+			if quotaPollDisablesTotal == nil {
+				t.Errorf("metric %s is nil", name)
+			}
 		default:
 			t.Errorf("unknown metric name in test: %s", name)
 		}
@@ -206,7 +214,7 @@ func TestMetrics_NamesStable(t *testing.T) {
 
 	// Sanity: se este teste quebrar, ABORT — alguém renomeou métrica sem
 	// atualizar dashboards/alertas.
-	if len(expected) != 7 {
+	if len(expected) != 8 {
 		t.Fatalf("expected metric count drift: %d", len(expected))
 	}
 	_ = strings.TrimSpace // keep import (defensive)
