@@ -201,6 +201,7 @@ func TestKeyQuotaRoute_Erros(t *testing.T) {
 		{"provedor com mensagem de 80 runas inteiras", &domain.QuotaError{Kind: domain.QuotaErrProvider, Msg: strings.Repeat("y", 80)}, "erro do provedor: " + strings.Repeat("y", 80) + "<"},
 		{"resposta não reconhecida", &domain.QuotaError{Kind: domain.QuotaErrMalformed}, "resposta do provedor não reconhecida"},
 		{"rede", &domain.QuotaError{Kind: domain.QuotaErrNetwork}, "falha de rede"},
+		{"sem plano de código ativo (#60)", &domain.QuotaError{Kind: domain.QuotaErrNoPlan, Source: "zai", Status: 200, Msg: "conta sem plano de código no provedor"}, "sem plano de código ativo no provedor"},
 		{"chave inexistente", fmt.Errorf("quota: load key: %w", postgres.ErrNotFound), "chave não encontrada"},
 		{"erro de infra", errors.New("quota: decrypt key: kek antiga"), "não foi possível ler a cota"},
 	}

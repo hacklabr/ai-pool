@@ -114,6 +114,10 @@ func keyQuotaErrorText(err error) string {
 		return "autenticação recusada pelo provedor"
 	case domain.QuotaErrProvider:
 		return providerErrorText(err)
+	case domain.QuotaErrNoPlan:
+		// (#60 B) Caso próprio: a conta não tem plano de código ativo — o
+		// admin precisa ler isso, não "erro do provedor".
+		return "sem plano de código ativo no provedor"
 	case domain.QuotaErrMalformed:
 		return "resposta do provedor não reconhecida"
 	case domain.QuotaErrNetwork:
