@@ -19,7 +19,8 @@ func funcInt64String(t *testing.T, name string) func(int64) string {
 // TestFmtMTokens valida o formatador de tokens em milhões (issue #44):
 // 0 → "0"; abaixo de 10M com UMA casa decimal e vírgula; a partir de 10M
 // inteiro com separador pt-BR; arredondamento meio para longe do zero;
-// prefixo "-" defensivo para negativos; sem overflow no MinInt64.
+// prefixo "-" defensivo para negativos; sem overflow nas bordas MinInt64 /
+// MaxInt64 (aritmética só int64, arredondamento por quociente/resto).
 func TestFmtMTokens(t *testing.T) {
 	f := funcInt64String(t, "fmtMTokens")
 	tests := []struct {
@@ -50,10 +51,15 @@ func TestFmtMTokens(t *testing.T) {
 		{10_499_999, "10"},
 		{10_500_000, "11"},
 		{999_999_999, "1.000"},
-		// Negativos (defensivo) e limite do int64.
+		// Negativos (defensivo) e bordas do int64. MinInt64 é fixado em
+		// MaxInt64 pela negação — mesma saída após o arredondamento; MaxInt64
+		// exercita o arredondamento por quociente/resto no topo do tipo
+		// (somar 500.000 antes de dividir transbordaria).
 		{-500_000, "-0,5"},
 		{-74_261_798, "-74"},
+		{-1_627_943_371, "-1.628"},
 		{math.MinInt64, "-9.223.372.036.855"},
+		{math.MaxInt64, "9.223.372.036.855"},
 	}
 	for _, tc := range tests {
 		if got := f(tc.in); got != tc.want {

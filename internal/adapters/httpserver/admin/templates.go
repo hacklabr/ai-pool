@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html/template"
 	"io/fs"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -420,31 +421,43 @@ func groupThousands(n int64) string {
 // Só biblioteca padrão. O valor EXATO fica no atributo title via fmtNumber.
 // Nos gráficos a divisão por 1e6 é feita em JS sobre o número cru — a saída
 // daqui (vírgula/ponto pt-BR) nunca é embutida como literal numérico.
+//
+// Aritmética SOMENTE em int64 (gosec G115 acusa conversões int64↔uint64):
+// o valor absoluto vem da negação, com a borda de math.MinInt64 fixada em
+// math.MaxInt64 — diferença de 1 token, invisível após o arredondamento em
+// milhões e irrelevante para contagens. O arredondamento "meio para cima" é
+// feito por quociente/resto (divide antes de somar), então nada transborda
+// nem perto do topo do int64.
 func formatMTokens(n int64) string {
 	if n == 0 {
 		return "0"
 	}
-	// Valor absoluto via uint64 sem overflow no math.MinInt64.
-	neg := n < 0
-	var abs uint64
-	if neg {
-		abs = uint64(-(n + 1)) + 1
-	} else {
-		abs = uint64(n)
-	}
 	sign := ""
-	if neg {
+	if n < 0 {
 		sign = "-"
+		if n == math.MinInt64 {
+			n = math.MaxInt64 // borda: evita overflow ao negar; irrelevante p/ contagens
+		} else {
+			n = -n
+		}
 	}
-	if abs < 10_000_000 {
-		// Décimos de milhão: somar meio décimo antes de truncar arredonda
-		// meio para cima (no abs → meio para longe do zero).
-		tenths := (abs + 50_000) / 100_000
+	// Com n ≥ 0, "meio para cima" no valor absoluto é "meio para longe do
+	// zero".
+	if n < 10_000_000 {
+		// Décimos de milhão com UMA casa decimal.
+		tenths, rem := n/100_000, n%100_000
+		if rem >= 50_000 {
+			tenths++
+		}
 		if tenths >= 100 { // 9.999.999 → 10,0 → exibe como inteiro
 			return fmt.Sprintf("%s%d", sign, tenths/10)
 		}
 		return fmt.Sprintf("%s%d,%d", sign, tenths/10, tenths%10)
 	}
-	// Milhões inteiros, meio para cima; agrupamento pt-BR do fmtNumber.
-	return sign + groupThousands(int64((abs+500_000)/1_000_000))
+	// Milhões inteiros; agrupamento pt-BR do fmtNumber.
+	millions, rem := n/1_000_000, n%1_000_000
+	if rem >= 500_000 {
+		millions++
+	}
+	return sign + groupThousands(millions)
 }
