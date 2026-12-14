@@ -84,10 +84,22 @@ type AutoDisableManager struct {
 	// quotaRecorder registra medições empíricas de cota nas desativações por
 	// teto (issue #20, RF-05). nil-safe; best-effort.
 	quotaRecorder QuotaMeasurementRecorder
+	// quotaUnlock corrige, pela leitura da cota real (RF-15), a data de
+	// desbloqueio provisória gravada numa desativação por cota. nil-safe; a
+	// correção roda em segundo plano e nunca afeta o fluxo síncrono.
+	quotaUnlock *QuotaUnlockCorrector
 
 	mu     sync.RWMutex
 	states map[keyStateKey]*keyState
 }
+
+// Fontes da data de desbloqueio gravada numa desativação (valor de
+// audit_log.metadata.disabled_until_source). A correção posterior pela
+// leitura da cota real é evento próprio (AuditActionQuotaAdjust).
+const (
+	disabledUntilSourceErrorText = "error_text"
+	disabledUntilSourceBackoff   = "backoff"
+)
 
 // KeyRepoPort é a porta mínima do KeyRepo necessária ao manager.
 // Permite mock em testes sem depender de PostgreSQL.
@@ -136,6 +148,14 @@ func (m *AutoDisableManager) SetQuotaMeasurementRecorder(r QuotaMeasurementRecor
 	m.quotaRecorder = r
 }
 
+// SetQuotaUnlockCorrector injeta o corretor da data de desbloqueio pela
+// leitura da cota real (RF-15). Opcional (nil-safe): sem corretor, a data
+// provisória (texto do erro ou espera progressiva) fica valendo até a
+// reativação. Deve ser chamado antes de o manager receber tráfego.
+func (m *AutoDisableManager) SetQuotaUnlockCorrector(c *QuotaUnlockCorrector) {
+	m.quotaUnlock = c
+}
+
 // RecordError registra um erro para a chave e dispara auto-disable se atingir
 // threshold.
 //
@@ -146,6 +166,9 @@ func (m *AutoDisableManager) SetQuotaMeasurementRecorder(r QuotaMeasurementRecor
 //     usa backoff crescente; persiste via KeyRepo.TransitionToAutoDisabled
 //     (write-through CAS); notifica LRUStore.OnKeyDisabled; incrementa
 //     consecutiveDisableCount.
+//   - Transition venceu o CAS → dispara, SEM esperar, a correção da data de
+//     desbloqueio pela leitura da cota real (RF-15), quando o corretor está
+//     injetado. A data provisória gravada fica valendo até a correção chegar.
 //
 // Após disable, o contador da janela é RESETADO (a chave está desabilitada,
 // não receberá mais erros até ser reativada).
@@ -198,11 +221,13 @@ func (m *AutoDisableManager) RecordError(
 		disabledUntil time.Time
 		reason        domain.KeyDisabledReason
 		hint          *string
+		untilSource   string // de onde veio a data: texto do erro ou espera
 	)
 	if parseOK && resetAt.After(now) {
 		// Parser achou data futura → usa ela.
 		disabledUntil = resetAt
 		reason = domain.ReasonQuotaExceeded
+		untilSource = disabledUntilSourceErrorText
 		// Hint legível (não logar o body cru, só a data detectada).
 		h := resetAt.UTC().Format(time.RFC3339)
 		hint = &h
@@ -216,6 +241,7 @@ func (m *AutoDisableManager) RecordError(
 		idx := st.consecutiveDisableCount % len(m.cfg.BackoffSteps)
 		disabledUntil = now.Add(m.cfg.BackoffSteps[idx])
 		reason = domain.ReasonParseFailedRetry
+		untilSource = disabledUntilSourceBackoff
 		m.logger.Info("auto-disable: parse failed, using growing backoff",
 			"key_id", keyID,
 			"disabled_until", disabledUntil,
@@ -242,7 +268,15 @@ func (m *AutoDisableManager) RecordError(
 		// Auditoria da transição (issue #19, RF-03): camada do limite +
 		// mensagem upstream sanitizada. Best-effort — falha não derruba a
 		// transição já persistida.
-		m.auditAutoDisable(ctx, orgID, keyID, providerSlug, statusCode, errBody, reason, disabledUntil, now)
+		m.auditAutoDisable(ctx, orgID, keyID, providerSlug, statusCode, errBody, reason, disabledUntil, untilSource, now)
+		// Desbloqueio pela leitura (RF-15): a data recém-gravada é provisória
+		// (texto do erro ou espera). A leitura da cota real pode corrigi-la
+		// em segundo plano — nunca espera o request nem propaga erro; a
+		// decisão provisória fica valendo até a correção chegar.
+		if m.quotaUnlock != nil {
+			layer, _ := ClassifyLimitLayer(providerSlug, statusCode, string(errBody))
+			m.quotaUnlock.Schedule(ctx, orgID, keyID, disabledUntil, reason, layer)
+		}
 	}
 
 	// 3. Notifica LRUStore (remove das candidatas).
@@ -261,8 +295,9 @@ func (m *AutoDisableManager) RecordError(
 }
 
 // auditAutoDisable registra o evento de auto-disable no audit_log com a
-// camada do limite (ClassifyLimitLayer) e a mensagem upstream sanitizada
-// (SanitizeUpstreamMessage — nunca a chave de API). Best-effort.
+// camada do limite (ClassifyLimitLayer), a mensagem upstream sanitizada
+// (SanitizeUpstreamMessage — nunca a chave de API) e a FONTE da data de
+// desbloqueio gravada (untilSource: error_text | backoff). Best-effort.
 //
 // Também dispara a calibração empírica da cota (issue #20, RF-05) quando a
 // camada é um teto de janela do plano (window_5h/weekly/monthly).
@@ -275,18 +310,20 @@ func (m *AutoDisableManager) auditAutoDisable(
 	errBody []byte,
 	reason domain.KeyDisabledReason,
 	disabledUntil time.Time,
+	untilSource string,
 	now time.Time,
 ) {
 	layer, _ := ClassifyLimitLayer(providerSlug, statusCode, string(errBody))
 	if m.auditor != nil {
 		meta := map[string]any{
-			"reason":         string(reason),
-			"disabled_until": disabledUntil.UTC().Format(time.RFC3339),
-			"limit_layer":    layer,
-			"status_code":    statusCode,
-			"provider_slug":  providerSlug,
-			"error_message":  SanitizeUpstreamMessage(errBody),
-			"trigger":        "auto_disable",
+			"reason":                string(reason),
+			"disabled_until":        disabledUntil.UTC().Format(time.RFC3339),
+			"disabled_until_source": untilSource,
+			"limit_layer":           layer,
+			"status_code":           statusCode,
+			"provider_slug":         providerSlug,
+			"error_message":         SanitizeUpstreamMessage(errBody),
+			"trigger":               "auto_disable",
 		}
 		if err := m.auditor.AppendKeyTransition(ctx, orgID, keyID, AuditActionAutoDisable, meta); err != nil {
 			m.logger.Warn("auto-disable: audit append failed", "key_id", keyID, "err", err)
