@@ -95,7 +95,14 @@
   </div>
 </div>
 
-<script id="user-hourly-data" type="application/json">[{{range $i, $h := $c.Hourly}}{{if $i}},{{end}}{{$h.BucketHour.Unix}}000,{{$h.RequestCount}},{{$h.TotalTokens}},{{$h.CachedTokens}}{{end}}]</script>
+{{/* Dados do gráfico horário: uma linha [ms, requisições, tokens, cacheados]
+     por bucket — é o shape que o JS abaixo lê (r[0], r[1], r[2]).
+     Timestamp em MILLISEGUNDOS direto (UnixMilli): NÃO concatenar o Unix em
+     segundos com um literal "000" — o auto-escaping de html/template em
+     contexto JS insere espaços ao redor de números (" 1797242400 000"), o que
+     produz JSON inválido e aborta o script inteiro (issue #44). Espaços ao
+     redor de um único número são whitespace JSON válido. */}}
+<script id="user-hourly-data" type="application/json">[{{range $i, $h := $c.Hourly}}{{if $i}},{{end}}[{{$h.BucketHour.UnixMilli}},{{$h.RequestCount}},{{$h.TotalTokens}},{{$h.CachedTokens}}]{{end}}]</script>
 <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"
         integrity="sha384-Mx5lkUEQPM1pOJCwFtUICyX45KNojXbkWdYhkKUKsbv391mavbfoAmONbzkgYPzR"
         crossorigin="anonymous"></script>

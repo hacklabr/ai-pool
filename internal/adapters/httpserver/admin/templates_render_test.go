@@ -1,0 +1,141 @@
+package admin
+
+import (
+	"encoding/json"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hacklabr/ai-pool/internal/adapters/postgres"
+	"github.com/hacklabr/ai-pool/internal/domain"
+	webassets "github.com/hacklabr/ai-pool/web"
+)
+
+// =============================================================================
+// Testes de RENDERIZAÇÃO (saída HTML) das páginas de uso (issue #44).
+//
+// templates_test.go só valida parse + marcações soltas. Aqui o payload que os
+// gráficos consomem é de fato extraído do HTML e parseado, como o JS do
+// navegador faria — é o que captura JSON embutido inválido e expressões
+// Alpine que referenciam mágicas inexistentes.
+//
+// Os structs de conteúdo têm os MESMOS nomes de campo dos structs locais dos
+// handlers (detailContent em user_detail.go, dashboardContent em pages.go):
+// os tipos são locais às funções, então não dá para importá-los — o template
+// resolve por nome de campo.
+// =============================================================================
+
+// renderTestRenderer carrega o renderer a partir do embed.FS do pacote web
+// (mesmo caminho do NewTemplateRenderer em produção).
+func renderTestRenderer(t *testing.T) *templateRenderer {
+	t.Helper()
+	r, err := NewTemplateRenderer(webassets.TemplatesFS())
+	if err != nil {
+		t.Fatalf("NewTemplateRenderer failed: %v", err)
+	}
+	return r
+}
+
+// renderTestPage renderiza uma página com uma sessão admin fictícia (o layout
+// dereferencia .User.Username/.User.Role nos partials) e devolve o HTML.
+func renderTestPage(t *testing.T, r *templateRenderer, page, activeNav string, content any) string {
+	t.Helper()
+	sess := &sessionContext{
+		SessionID: "sess-test", CSRFToken: "test-csrf",
+		UserID: 1, OrgID: 1, Username: "admin", Role: "admin",
+	}
+	rec := httptest.NewRecorder()
+	data := pageData{
+		Title: "Test — AI Provider Pool", ActiveNav: activeNav,
+		User: sess, CSRFToken: sess.CSRFToken, Content: content,
+	}
+	if err := r.renderPage(rec, page, data); err != nil {
+		t.Fatalf("render %s: %v", page, err)
+	}
+	return rec.Body.String()
+}
+
+// extractBetween devolve o texto entre a primeira ocorrência de open e o
+// próximo close. Falha o teste se qualquer marcador estiver ausente.
+func extractBetween(t *testing.T, out, open, close string) string {
+	t.Helper()
+	start := strings.Index(out, open)
+	if start < 0 {
+		t.Fatalf("marcador de abertura %q ausente no HTML", open)
+	}
+	start += len(open)
+	end := strings.Index(out[start:], close)
+	if end < 0 {
+		t.Fatalf("marcador de fechamento %q ausente após %q", close, open)
+	}
+	return out[start : start+end]
+}
+
+// TestRenderUserDetail_HourlyJSONIsValid: o bloco
+// <script id="user-hourly-data" type="application/json"> precisa conter JSON
+// válido no shape de LINHAS que o JS da página lê (r[0]=ms, r[1]=requisições,
+// r[2]=tokens, r[3]=cacheados). Antes da correção:
+//   - o template concatenava o Unix em segundos com um literal "000"; o
+//     auto-escaping de html/template em contexto JS padeia números com
+//     espaços (" 1797242400 000"), gerando JSON inválido — o JSON.parse
+//     abortava o script e o gráfico "Utilização por hora" ficava em branco;
+//   - e o array era PLANO ([ms, req, tokens, cacheados, ms, ...]), enquanto
+//     o JS itera linhas — mascarado pelo erro de sintaxe.
+//
+// O timestamp agora sai de UnixMilli (um único número) e cada bucket vira um
+// sub-array.
+func TestRenderUserDetail_HourlyJSONIsValid(t *testing.T) {
+	r := renderTestRenderer(t)
+	h1 := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	h2 := h1.Add(time.Hour)
+
+	// Espelha detailContent (user_detail.go) — mesmos nomes de campo.
+	content := struct {
+		User       *domain.User
+		Totals     postgres.DashboardTotals
+		Hourly     []postgres.HourlyRow
+		KeyUsage   []postgres.KeyUsageRow
+		FromHourly time.Time
+		ToHourly   time.Time
+	}{
+		User: &domain.User{
+			ID: 7, Username: "ana", Role: domain.RoleUser,
+			Status: domain.UserStatusActive, CreatedAt: h1,
+		},
+		Totals: postgres.DashboardTotals{RequestCount: 2, TotalTokens: 300, CachedTokens: 50, NonCachedTokens: 250},
+		Hourly: []postgres.HourlyRow{
+			{BucketHour: h1, RequestCount: 1, TotalTokens: 100, CachedTokens: 10},
+			{BucketHour: h2, RequestCount: 1, TotalTokens: 200, CachedTokens: 40},
+		},
+		KeyUsage: []postgres.KeyUsageRow{{
+			KeyID: 3, Label: "chave-a", RequestCount: 2,
+			TotalTokens: 300, NonCachedTokens: 250, CachedTokens: 50,
+		}},
+		FromHourly: h1, ToHourly: h2,
+	}
+	out := renderTestPage(t, r, "pages/user_detail.html", "users", content)
+
+	payload := extractBetween(t, out,
+		`<script id="user-hourly-data" type="application/json">`, `</script>`)
+	var rows [][]int64
+	if err := json.Unmarshal([]byte(payload), &rows); err != nil {
+		t.Fatalf("JSON embutido do gráfico horário é inválido (%v): %q", err, payload)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("linhas = %d, want 2: %v", len(rows), rows)
+	}
+	for i, want := range content.Hourly {
+		got := rows[i]
+		if len(got) != 4 {
+			t.Fatalf("linha %d tem %d colunas, want 4 (ms, requisições, tokens, cacheados): %v", i, len(got), got)
+		}
+		if got[0] != want.BucketHour.UnixMilli() {
+			t.Errorf("linha %d: timestamp = %d, want %d (BucketHour.UnixMilli)", i, got[0], want.BucketHour.UnixMilli())
+		}
+		if got[1] != want.RequestCount || got[2] != want.TotalTokens || got[3] != want.CachedTokens {
+			t.Errorf("linha %d = %v, want [%d %d %d %d]", i, got,
+				want.BucketHour.UnixMilli(), want.RequestCount, want.TotalTokens, want.CachedTokens)
+		}
+	}
+}
