@@ -224,6 +224,27 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   `opencode-v2` → fallback para o fluxo V1 sem migrar; OpenCode V1 ou
   versão indetectável → layout V1 mantido.
 
+### RF-14 — Tokens por usuário e ordenação na tabela de usuários
+- A tabela de usuários (`/web/admin/users`) exibe, por usuário, os tokens
+  utilizados nas **últimas 24h, últimos 7 dias e últimos 30 dias** — janelas
+  **móveis** terminando agora; tokens = prompt + completion. Usuário sem
+  consumo mostra `0`; separador de milhar pt-BR.
+- Fonte: `usage_logs` direto (não rollups — janela móvel exata; mesma fonte
+  do detalhe do usuário, da página de chaves e do painel de estatísticas) em
+  **uma única consulta agregada por carga de página**
+  (`QueryUserTokenWindows`: `GROUP BY user_id`, um `SUM` com `FILTER` por
+  janela). Repo ausente ou erro de DB → zeros, sem 500. O contrato JSON de
+  `GET /api/web/admin/users` **não muda**.
+- **Ordenação por qualquer coluna** (Usuário, Role, Status, Último login,
+  Criado em, Tokens 24h/7d/30d) no servidor via
+  `?sort=<coluna>&order=<asc|desc>` — links puros, **funciona sem
+  JavaScript**, e a ordem é compartilhável pela URL. Coluna fora da whitelist
+  cai no padrão **Usuário A→Z** sem erro; `order` inválida/ausente cai em
+  `asc`. Colunas numéricas e de data iniciam em `desc`; texto em `asc`.
+  `Último login` vazio vai por último nas duas direções; desempate por
+  Usuário A→Z. Cabeçalho com `aria-sort` e indicador ▲/▼ (`aria-hidden`) só
+  na coluna ativa; Ações não é ordenável.
+
 ## 3. Requisitos não-funcionais
 
 ### RNF-S — Segurança
