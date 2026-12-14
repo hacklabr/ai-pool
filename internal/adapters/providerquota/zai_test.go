@@ -305,6 +305,44 @@ func TestParseZai_EnvelopeSemFalha(t *testing.T) {
 	}
 }
 
+// zaiRealWorkingFixture reproduz a resposta real de um plano "max" (ambiente
+// de integração, 2026-12-14; números alterados): envelope completo (code 200,
+// success:true, msg), só CREDIT_LIMIT (5h e semanal), sem TIME_LIMIT;
+// nextResetTime em milissegundos; percentage inteiro.
+const zaiRealWorkingFixture = `{"code":200,"msg":"Operation successful","data":{"limits":[` +
+	`{"type":"CREDIT_LIMIT","unit":3,"number":5,"usage":25000,"currentValue":9500,"remaining":15500,"percentage":38,"nextResetTime":1797260724485},` +
+	`{"type":"CREDIT_LIMIT","unit":6,"number":1,"usage":130000,"currentValue":9100,"remaining":120900,"percentage":7,"nextResetTime":1797827738997}],` +
+	`"level":"max"},"success":true}`
+
+// zaiRealNoPlanFixture é a resposta real das chaves sem plano de código (ids
+// 4, 5 e 15 do ambiente de integração): HTTP 200 com code 500 e
+// "当前用户不存在coding plan" (o usuário não tem coding plan). A chave é
+// válida — não é auth_failed —, mas não há cota para ler.
+const zaiRealNoPlanFixture = `{"code":500,"msg":"当前用户不存在coding plan","success":false}`
+
+// TestParseZai_RespostasReais: as duas formas reais do endpoint (estrutura
+// real, números alterados).
+func TestParseZai_RespostasReais(t *testing.T) {
+	const day = 24 * time.Hour
+
+	snap, err := parseZai(http.StatusOK, []byte(zaiRealWorkingFixture))
+	if err != nil {
+		t.Fatalf("plano max: %v", err)
+	}
+	if snap.Source != "zai" || snap.PlanLabel != "max" {
+		t.Errorf("Source/PlanLabel = %q/%q, want zai/max", snap.Source, snap.PlanLabel)
+	}
+	assertWindows(t, snap.Windows, []wantWindow{
+		{kind: domain.QuotaWindow5h, label: "5h", duration: 5 * time.Hour, pct: f(38), reset: ts(time.UnixMilli(1797260724485).UTC()), unit: "credits", used: f(9500), total: f(25000), remaining: f(15500)},
+		{kind: domain.QuotaWindowWeekly, label: "semanal", duration: 7 * day, pct: f(7), reset: ts(time.UnixMilli(1797827738997).UTC()), unit: "credits", used: f(9100), total: f(130000), remaining: f(120900)},
+	})
+
+	// Sem plano de código: provider_error com a mensagem do provedor
+	// preservada para o painel — a chave autentica, a conta não tem plano.
+	snap, err = parseZai(http.StatusOK, []byte(zaiRealNoPlanFixture))
+	assertQuotaError(t, snap, err, domain.QuotaErrProvider, "zai", http.StatusOK, "当前用户不存在coding plan")
+}
+
 func TestParseZai_Malformed(t *testing.T) {
 	cases := []struct{ name, body string }{
 		{"corpo vazio", ""},

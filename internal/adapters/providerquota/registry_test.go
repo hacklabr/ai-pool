@@ -249,6 +249,61 @@ func TestRegistry_ReadQuota_LeitoresDaTabelaDefault(t *testing.T) {
 	}
 }
 
+// TestRegistry_ReadQuota_RespostasReais: o caminho completo do Registry com
+// as quatro formas reais vistas no ambiente de integração (2026-12-14) — as
+// duas que deram certo e as duas que falharam — pelos leitores da tabela
+// default, com a URL trocada pela do httptest.Server.
+func TestRegistry_ReadQuota_RespostasReais(t *testing.T) {
+	const day = 24 * time.Hour
+	cases := []struct {
+		name    string
+		host    string
+		body    string
+		kind    domain.QuotaErrorKind // "" = sucesso
+		msg     string
+		windows []wantWindow
+	}{
+		{"zai: plano max", zaiHost, zaiRealWorkingFixture, "", "", []wantWindow{
+			{kind: domain.QuotaWindow5h, label: "5h", duration: 5 * time.Hour, pct: f(38), reset: ts(time.UnixMilli(1797260724485).UTC()), unit: "credits", used: f(9500), total: f(25000), remaining: f(15500)},
+			{kind: domain.QuotaWindowWeekly, label: "semanal", duration: 7 * day, pct: f(7), reset: ts(time.UnixMilli(1797827738997).UTC()), unit: "credits", used: f(9100), total: f(130000), remaining: f(120900)},
+		}},
+		{"zai: sem plano de código", zaiHost, zaiRealNoPlanFixture, domain.QuotaErrProvider, "当前用户不存在coding plan", nil},
+		{"kimi: plano híbrido 5h + 7d", kimiHost, kimiRealHybridFixture, "", "", []wantWindow{
+			{kind: domain.QuotaWindow5h, label: "5h", duration: 5 * time.Hour, pct: f(5.61), reset: ts(time.Date(2026, 12, 14, 12, 34, 56, 0, time.UTC))},
+			{kind: domain.QuotaWindowWeekly, label: "semanal", duration: 7 * day, pct: f(9.52), reset: ts(time.Date(2026, 12, 21, 12, 34, 56, 0, time.UTC))},
+		}},
+		{"kimi: chave sem plano (payload vazio)", kimiHost, `{}`, domain.QuotaErrProvider, "empty usage payload", nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srv, _ := newRecordedServer(t, respond(200, c.body))
+			r := NewRegistry(nil)
+			entry := r.hosts[c.host]
+			entry.usageURL = srv.URL + "/x"
+			r.hosts[c.host] = entry
+
+			snap, err := r.ReadQuota(context.Background(), "https://"+c.host+"/v1", testKey)
+			if c.kind == "" {
+				if err != nil {
+					t.Fatalf("ReadQuota: %v", err)
+				}
+				if snap.Source == "" || snap.KeyID != 0 || !snap.ReadAt.IsZero() {
+					t.Errorf("fotografia inesperada: %+v", snap)
+				}
+				assertWindows(t, snap.Windows, c.windows)
+				return
+			}
+			var qe *domain.QuotaError
+			if snap != nil || !errors.As(err, &qe) {
+				t.Fatalf("esperava *QuotaError, got (%+v, %v)", snap, err)
+			}
+			if qe.Kind != c.kind || qe.Msg != c.msg || qe.Status != 200 || qe.Source == "" {
+				t.Errorf("erro = {%s %q %d %q}, want {%s <origem> 200 %q}", qe.Kind, qe.Source, qe.Status, qe.Msg, c.kind, c.msg)
+			}
+		})
+	}
+}
+
 // TestRegistry_LogSemSegredo_CaminhosDeErro: nos caminhos de erro dos
 // leitores reais (status de erro, envelope success:false, corpo
 // irreconhecível) a chave não aparece nos logs — mesmo quando o provedor a

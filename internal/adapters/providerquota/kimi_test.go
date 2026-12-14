@@ -235,6 +235,85 @@ func TestParseKimi_StatusErro(t *testing.T) {
 	assertQuotaError(t, snap, err, domain.QuotaErrAuthFailed, "kimi", 403, `{"usages":{"limit_5h":{"used_ratio":0.5}}}`)
 }
 
+func TestParseKimi_PayloadVazio(t *testing.T) {
+	// HTTP 200 sem dado de uso algum — o que o endpoint real devolve para uma
+	// chave sem plano de código (kimi-13 do ambiente de integração): o
+	// provedor respondeu, mas não tinha janela. É erro do provedor com
+	// mensagem própria, não formato não reconhecido.
+	for _, body := range []string{
+		`{}`,
+		`{"usage":null,"limits":[]}`,
+		`{"limits":null,"usage":null}`,
+		`{"usages":{},"usage":null,"limits":[]}`,
+		`{"usages":[]}`,
+		`{"usages":null,"limits":null}`,
+		`{"usage":{},"limits":[],"usages":null,"extra":1}`,
+		`{"usage":{"resetTime":null},"limits":[]}`,
+	} {
+		snap, err := parseKimi(http.StatusOK, []byte(body))
+		assertQuotaError(t, snap, err, domain.QuotaErrProvider, "kimi", http.StatusOK, "empty usage payload")
+	}
+}
+
+func TestParseKimi_ErroNoCorpo200(t *testing.T) {
+	// Objeto de erro entregue dentro de um HTTP 200: credencial/permissão é
+	// auth_failed; o resto é erro do provedor — sempre com a mensagem dele.
+	cases := []struct {
+		name string
+		body string
+		kind domain.QuotaErrorKind
+		msg  string
+	}{
+		{"sonda sem credencial com status 200", `{"error":{"message":"Invalid Authentication","type":"invalid_authentication_error"}}`, domain.QuotaErrAuthFailed, "Invalid Authentication"},
+		{"permissão pelo type", `{"error":{"message":"not allowed","type":"permission_error"}}`, domain.QuotaErrAuthFailed, "not allowed"},
+		{"chave inválida pelo code", `{"error":{"message":"req failed","code":"invalid_api_key"}}`, domain.QuotaErrAuthFailed, "req failed"},
+		{"token expirado", `{"error":{"message":"Token expired"}}`, domain.QuotaErrAuthFailed, "Token expired"},
+		{"erro como texto", `{"error":"Unauthorized"}`, domain.QuotaErrAuthFailed, "Unauthorized"},
+		{"cota do provedor", `{"error":{"message":"Insufficient quota","type":"insufficient_quota"}}`, domain.QuotaErrProvider, "Insufficient quota"},
+		{"token como unidade não é credencial", `{"error":{"message":"token limit exceeded","type":"rate_limit"}}`, domain.QuotaErrProvider, "token limit exceeded"},
+		{"sem message: o objeto é a mensagem", `{"error":{"type":"server_error","code":500}}`, domain.QuotaErrProvider, `{"code":500,"type":"server_error"}`},
+		{"erro não é texto nem objeto", `{"error":42}`, domain.QuotaErrProvider, "usage api error"},
+		{"erro nulo não é erro", `{"error":null,"usage":{"limit":"1","used":"1"}}`, "", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			snap, err := parseKimi(http.StatusOK, []byte(c.body))
+			if c.kind == "" {
+				if err != nil || snap == nil || len(snap.Windows) != 1 {
+					t.Fatalf("erro nulo virou erro: (%+v, %v)", snap, err)
+				}
+				return
+			}
+			assertQuotaError(t, snap, err, c.kind, "kimi", http.StatusOK, c.msg)
+		})
+	}
+}
+
+// kimiRealHybridFixture reproduz a resposta real do endpoint para um plano
+// com janelas de 5h e 7d (ambiente de integração, 2026-12-14; números
+// alterados): o formato novo (`usages`, sem limit_month_total) vem JUNTO com
+// o antigo (`usage` agora traz remaining; limits[] repete a 5h de forma
+// grosseira). Só o `usages` vira janela.
+const kimiRealHybridFixture = `{"usage":{"limit":"100","used":"10","remaining":"90","resetTime":"2026-12-14T12:34:56.123456Z"},` +
+	`"limits":[{"window":{"duration":300,"timeUnit":"TIME_UNIT_MINUTE"},"detail":{"limit":"100","used":"6","remaining":"94","resetTime":"2026-12-14T12:34:56.123456Z"}}],` +
+	`"usages":{"limit_5h":{"used_ratio":0.0561,"reset_time":"2026-12-14T12:34:56Z"},"limit_7d":{"used_ratio":0.0952,"reset_time":"2026-12-21T12:34:56Z"}}}`
+
+func TestParseKimi_RespostasReais(t *testing.T) {
+	// Plano real (híbrido): as janelas vêm do usages, na ordem fixa.
+	snap, err := parseKimi(http.StatusOK, []byte(kimiRealHybridFixture))
+	if err != nil {
+		t.Fatalf("parseKimi: %v", err)
+	}
+	assertWindows(t, snap.Windows, []wantWindow{
+		{kind: domain.QuotaWindow5h, label: "5h", duration: 5 * time.Hour, pct: f(5.61), reset: ts(time.Date(2026, 12, 14, 12, 34, 56, 0, time.UTC))},
+		{kind: domain.QuotaWindowWeekly, label: "semanal", duration: 7 * 24 * time.Hour, pct: f(9.52), reset: ts(time.Date(2026, 12, 21, 12, 34, 56, 0, time.UTC))},
+	})
+
+	// Chave sem plano de código: `{}` → provider_error com a mensagem nossa.
+	snap, err = parseKimi(http.StatusOK, []byte(`{}`))
+	assertQuotaError(t, snap, err, domain.QuotaErrProvider, "kimi", http.StatusOK, "empty usage payload")
+}
+
 func TestParseKimi_Malformed(t *testing.T) {
 	cases := []struct{ name, body string }{
 		{"corpo vazio", ""},
@@ -243,15 +322,12 @@ func TestParseKimi_Malformed(t *testing.T) {
 		{"null", "null"},
 		{"lista", `[]`},
 		{"texto", `"ok"`},
-		{"objeto vazio", `{}`},
-		{"uso nulo e limits vazio", `{"usage":null,"limits":[]}`},
 		{"usage não é objeto", `{"usage":"x","limits":[]}`},
-		{"limits null", `{"limits":null,"usage":null}`},
-		{"usages vazio e sem formato antigo", `{"usages":{},"usage":null,"limits":[]}`},
-		{"usages lista", `{"usages":[]}`},
 		{"limits sem detail", `{"limits":[{}, null, "x", 7, {"window":{"duration":5,"timeUnit":"TIME_UNIT_HOUR"}}]}`},
 		{"detail não é objeto", `{"limits":[{"window":{"duration":5,"timeUnit":"TIME_UNIT_HOUR"},"detail":"100"}]}`},
-		{"envelope de erro da Kimi com status 200", `{"error":{"message":"Invalid Authentication","type":"invalid_authentication_error"}}`},
+		{"usages com conteúdo desconhecido", `{"usages":{"limit_month_code":{"used_ratio":0.19}}}`},
+		{"usages com razão inválida e sem formato antigo", `{"usages":{"limit_5h":{"used_ratio":"abc"}},"limits":[]}`},
+		{"campo desconhecido com valor não é payload vazio", `{"usage":{"limite":"100","usado":"1"},"limits":[]}`},
 		{"lixo após o objeto", `{"usage":{"limit":"1","used":"0"}} x`},
 		{"dois objetos", `{"usage":{"limit":"1","used":"0"}}{}`},
 		{"json quebrado", `{"usage":{"limit":"1","used":"0"}`},
