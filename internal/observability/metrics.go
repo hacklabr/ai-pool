@@ -27,7 +27,8 @@
 //
 //   - aipp_quota_reads_total{source,result}
 //     Conta cada leitura da cota real na API de uso do provedor (RF-14).
-//     source = leitor (zai|kimi|unknown); result = ok ou a classe do erro.
+//     source = leitor (zai|kimi|unknown); result = ok ou a classe do erro
+//     (inclui no_plan: conta sem plano de código ativo).
 //
 //   - aipp_quota_poll_disables_total
 //     Conta chaves tiradas do pool pela leitura periódica antes do primeiro
@@ -114,7 +115,7 @@ var keyReactivationsTotal = promauto.NewCounter(
 
 // quotaReadsTotal conta cada leitura da cota real na API de uso do provedor
 // (RF-14). Labels: source (zai|kimi|unknown) e result (ok|not_supported|
-// auth_failed|provider_error|malformed_response|network_error).
+// auth_failed|provider_error|malformed_response|network_error|no_plan).
 var quotaReadsTotal = promauto.NewCounterVec(
 	prometheus.CounterOpts{
 		Name: "aipp_quota_reads_total",
@@ -285,7 +286,7 @@ func sanitizeQuotaSource(s string) string {
 // lista é bug do caller e cai em "unknown" (nunca cria label nova).
 func sanitizeQuotaResult(r string) string {
 	switch r {
-	case "ok", "not_supported", "auth_failed", "provider_error", "malformed_response", "network_error":
+	case "ok", "not_supported", "auth_failed", "provider_error", "malformed_response", "network_error", "no_plan":
 		return r
 	default:
 		return "unknown"

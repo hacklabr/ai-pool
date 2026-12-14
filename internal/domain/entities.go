@@ -127,7 +127,7 @@ type ProviderKey struct {
 	Status          KeyStatus
 	DisabledReason  *KeyDisabledReason
 	DisabledAt      *time.Time
-	DisabledUntil   *time.Time // não-null quando Status == KeyStatusAutoDisabled (reativação agendada)
+	DisabledUntil   *time.Time // não-null quando a reativação está agendada (auto_disabled com data); NULL sem retorno agendado (manual, auth_failed, no_plan)
 	ErrorCount      int
 	// ConsecutiveErrors conta falhas consecutivas (reset em qualquer sucesso).
 	// Distinto de ErrorCount (janela deslizante): usado para critério rápido
@@ -170,6 +170,13 @@ const (
 	ReasonErrorThreshold   KeyDisabledReason = "error_threshold"
 	ReasonAuthFailed       KeyDisabledReason = "auth_failed"
 	ReasonParseFailedRetry KeyDisabledReason = "parse_failed_retry"
+	// ReasonNoPlan: a conta da chave não tem plano de código ativo no
+	// provedor (leitura da API de uso). É uma desativação do sistema SEM
+	// retorno agendado — disabled_until fica NULL, então nem o agendador de
+	// reativação nem a reativação lazy a devolvem. Ela volta só quando uma
+	// leitura normal do plano chega (o poller libera a data) ou por reativação
+	// manual/teste, ambos protegidos pela mesma leitura.
+	ReasonNoPlan KeyDisabledReason = "no_plan"
 )
 
 // IsUsable indica se a chave está elegível para seleção (LRU/afinidade/failover).

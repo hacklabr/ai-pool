@@ -137,6 +137,12 @@ const (
 	QuotaErrProvider     QuotaErrorKind = "provider_error"
 	QuotaErrMalformed    QuotaErrorKind = "malformed_response"
 	QuotaErrNetwork      QuotaErrorKind = "network_error"
+	// QuotaErrNoPlan é o caso POSITIVO "a conta desta chave não tem plano de
+	// código ativo no provedor": a chave autentica, o provedor respondeu, mas
+	// não há plano de onde ler cota. É a única classe de erro que autoriza a
+	// tirar a chave do pool e a recusar a sua ativação — rede, provedor e
+	// formato não dizem nada sobre o plano.
+	QuotaErrNoPlan QuotaErrorKind = "no_plan"
 )
 
 // QuotaError é o erro classificado de uma leitura de cota.

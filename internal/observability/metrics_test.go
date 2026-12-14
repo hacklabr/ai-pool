@@ -3,6 +3,8 @@ package observability
 import (
 	"strings"
 	"testing"
+
+	"github.com/hacklabr/ai-pool/internal/domain"
 )
 
 // TestMetrics_HelpersDoNotPanic valida que cada helper pode ser chamado sem
@@ -45,6 +47,7 @@ func TestMetrics_HelpersDoNotPanic(t *testing.T) {
 
 	IncQuotaRead("zai", "ok")
 	IncQuotaRead("kimi", "auth_failed")
+	IncQuotaRead("zai", "no_plan")         // conta sem plano de código: resultado próprio
 	IncQuotaRead("", "not_supported")      // source vazia → "unknown"
 	IncQuotaRead("bogus", "network_error") // source inválida → "unknown"
 	IncQuotaRead("zai", "qualquer")        // result inválida → "unknown"
@@ -101,13 +104,30 @@ func TestMetrics_SanitizeHelpers(t *testing.T) {
 		t.Errorf("sanitizeQuotaSource(deepseek) = %q, want %q (conjunto fechado)", got, "unknown")
 	}
 
-	for _, r := range []string{"ok", "not_supported", "auth_failed", "provider_error", "malformed_response", "network_error"} {
+	for _, r := range []string{"ok", "not_supported", "auth_failed", "provider_error", "malformed_response", "network_error", "no_plan"} {
 		if got := sanitizeQuotaResult(r); got != r {
 			t.Errorf("sanitizeQuotaResult(%s) = %q, want %q", r, got, r)
 		}
 	}
 	if got := sanitizeQuotaResult("bogus"); got != "unknown" {
 		t.Errorf("sanitizeQuotaResult(bogus) = %q, want %q", got, "unknown")
+	}
+}
+
+// TestMetrics_IncQuotaRead_NoPlan: a leitura "sem plano de código" conta como
+// resultado próprio (no_plan), um por source — nunca cai em "unknown".
+func TestMetrics_IncQuotaRead_NoPlan(t *testing.T) {
+	quotaReadsTotal.Reset()
+	IncQuotaRead("zai", string(domain.QuotaErrNoPlan))
+	IncQuotaRead("kimi", string(domain.QuotaErrNoPlan))
+
+	for _, source := range []string{"zai", "kimi"} {
+		if !quotaReadsTotal.DeleteLabelValues(source, "no_plan") {
+			t.Errorf("série {%s,no_plan} deveria existir após IncQuotaRead", source)
+		}
+	}
+	if quotaReadsTotal.DeleteLabelValues("zai", "unknown") {
+		t.Error("no_plan não deveria virar série {zai,unknown}")
 	}
 }
 

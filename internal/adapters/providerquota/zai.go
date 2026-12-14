@@ -52,8 +52,8 @@ const (
 	zaiMCPToolsLabel    = "MCP Tools"
 	zaiMCPToolsDuration = 30 * 24 * time.Hour
 
-	// zaiMsgNoCodingPlan substitui a mensagem do provedor quando ele diz que
-	// a conta não tem plano de código (resposta real de uma chave válida sem
+	// zaiMsgNoCodingPlan é a mensagem do erro no_plan: o provedor diz que a
+	// conta não tem plano de código (resposta real de uma chave válida sem
 	// plano: code 500 + "当前用户不存在coding plan"). Texto nosso, para o
 	// painel — em PT-BR, sem ecoar o chinês.
 	zaiMsgNoCodingPlan = "conta sem plano de código no provedor"
@@ -66,9 +66,9 @@ var reZaiNoCodingPlan = regexp.MustCompile(`(?i)coding\s+plan`)
 // parseZai interpreta a resposta da API de uso da Z.ai:
 //
 //   - status ≠ 200 → statusError (401/403 = auth_failed; resto provider_error);
-//   - corpo 200 com falha no envelope → auth_failed (códigos 1001–1004, 401,
-//     403) ou provider_error, com a msg sanitizada e curta (a msg de "conta
-//     sem plano de código" vira texto nosso em PT-BR);
+//   - corpo 200 com falha no envelope → no_plan (msg "…coding plan": a conta
+//     não tem plano de código), auth_failed (códigos 1001–1004, 401, 403) ou
+//     provider_error, com a msg sanitizada e curta;
 //   - data.level → PlanLabel; data.limits[] → uma janela por TOKENS_LIMIT,
 //     CREDIT_LIMIT ou TIME_LIMIT (demais tipos e entradas que não sejam
 //     objeto são puladas), na ordem em que o provedor as informa;
@@ -122,6 +122,10 @@ func parseZai(status int, body []byte) (*domain.QuotaSnapshot, error) {
 // token inválido, expirado…); 401 e 403 têm o mesmo sentido que na camada
 // HTTP. Os demais códigos são erro do provedor. O conjunto é pequeno e
 // ajustável na validação ao vivo.
+//
+// A msg "…coding plan" é um caso próprio, avaliado antes do código: a chave
+// autentica, mas a conta não tem plano de código — classe no_plan, com texto
+// nosso em PT-BR.
 func zaiEnvelopeError(root map[string]any, status int) *domain.QuotaError {
 	success, hasSuccess := root["success"].(bool)
 	code, hasCode := asNumber(root["code"])
@@ -132,11 +136,15 @@ func zaiEnvelopeError(root map[string]any, status int) *domain.QuotaError {
 	if !failed {
 		return nil
 	}
+	msg, hasMsg := asString(root["msg"])
+	if hasMsg && reZaiNoCodingPlan.MatchString(msg) {
+		return &domain.QuotaError{Kind: domain.QuotaErrNoPlan, Source: sourceZai, Status: status, Msg: zaiMsgNoCodingPlan}
+	}
 	qerr := &domain.QuotaError{Kind: domain.QuotaErrProvider, Source: sourceZai, Status: status}
 	if hasCode && isZaiAuthCode(code) {
 		qerr.Kind = domain.QuotaErrAuthFailed
 	}
-	qerr.Msg = zaiFailureMsg(root["msg"], code, hasCode)
+	qerr.Msg = zaiFailureMsg(msg, code, hasCode)
 	return qerr
 }
 
@@ -151,16 +159,12 @@ func isZaiAuthCode(code float64) bool {
 	return false
 }
 
-// zaiFailureMsg devolve a msg do envelope para o painel: a mensagem "conta sem
-// plano de código" do provedor vira texto nosso em PT-BR; qualquer outra vem
-// sanitizada (whitespace colapsado, truncada) e curta; sem msg utilizável, um
-// texto curto com o código.
-func zaiFailureMsg(msg any, code float64, hasCode bool) string {
-	if s, ok := asString(msg); ok {
-		if reZaiNoCodingPlan.MatchString(s) {
-			return zaiMsgNoCodingPlan
-		}
-		return routing.SanitizeUpstreamMessage([]byte(s))
+// zaiFailureMsg devolve a msg do envelope para o painel, sanitizada
+// (whitespace colapsado, truncada) e curta; sem msg utilizável, um texto
+// curto com o código.
+func zaiFailureMsg(msg string, code float64, hasCode bool) string {
+	if msg != "" {
+		return routing.SanitizeUpstreamMessage([]byte(msg))
 	}
 	if !hasCode {
 		return "erro da API de uso do provedor"
