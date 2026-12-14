@@ -172,7 +172,7 @@ rede entra no caminho do request. Não há migration: só leitura de colunas exi
 | `internal/quota/service.go` | `Service`: chave → provedor → `Supports`? (senão `not_supported`, sem decifrar nem rede) → `Decrypt` (zeroiza) → `ReadQuota` com timeout → carimba `KeyID/ProviderID/ReadAt` → `view.Put` → `aipp_quota_reads_total`; `GetKeyQuota` reaproveita a leitura por `SnapshotTTL`; `force` ignora a view | consome `KeySource`, `ProviderSource`, `domain.KeyDecryptor`, `domain.QuotaReader`, `domain.QuotaView` |
 | `internal/quota/resolver.go` | `Resolver`: leitura nova → `BlockedReset`; falha = `ok=false` | implementa `routing.QuotaResetResolver` |
 | `internal/routing/quota_unlock.go` | `QuotaUnlockCorrector`: depois de uma desativação por cota, agenda (sem esperar, semáforo de 16, `WithoutCancel` + timeout) a resolução e ajusta a data/motivo; auditoria `provider_key.quota_adjust` (`trigger: quota_api`) | consome `QuotaResetResolver`, `QuotaAdjuster`, `KeyTransitionAuditor` |
-| `internal/quota/poller.go` | `Poller`: tarefa periódica (primeira rodada imediata + ticker) que relê a cota de todas as chaves elegíveis, alimenta a view, desativa a chave ativa com janela esgotada (ajuste idempotente: motivo já `quota_exceeded` e data igual à renovação ±1 s → sem gravação nem evento) e tira a chave sem plano (`no_plan`, 2 leituras consecutivas em memória, `disabled_until` NULL, `WithPollerNoPlanDisable`); auditoria com `trigger: quota_poll` | consome `*Service`, `KeySource`, `ProviderSource`, `PollerDeps` (`TransitionToAutoDisabled`, `AdjustAutoDisabled`, `ApplyTestStatus`), `domain.LRUStore`, `KeyTransitionAuditor` |
+| `internal/quota/poller.go` | `Poller`: tarefa periódica (primeira rodada imediata + ticker) que relê a cota de todas as chaves elegíveis, alimenta a view, desativa a chave ativa com janela esgotada (ajuste idempotente: motivo já `quota_exceeded` e data igual à renovação ±1 s → sem gravação nem evento) e tira a chave sem plano (`no_plan`, 2 leituras consecutivas em memória, `disabled_until` NULL — inclusive **convertendo** a auto-desativada por cota/espera com retorno agendado, idempotente, `WithPollerNoPlanDisable`); auditoria com `trigger: quota_poll` | consome `*Service`, `KeySource`, `ProviderSource`, `PollerDeps` (`TransitionToAutoDisabled`, `AdjustAutoDisabled`, `ApplyTestStatus`), `domain.LRUStore`, `KeyTransitionAuditor` |
 
 **Fluxos:**
 
@@ -184,11 +184,13 @@ rede entra no caminho do request. Não há migration: só leitura de colunas exi
    texto carrega o motivo informado por ele (mensagem já sanitizada e sem a chave, truncada em
    80 runas — ex.: "erro do provedor: Service Unavailable"), o `no_plan` tem texto próprio
    ("sem plano de código ativo no provedor") e cada erro tem tom (`warning` = pede ação;
-   `muted` = sem leitura, nada a fazer). O bloco traz, por janela,
-   percentual arredondado a uma casa (`role="meter"`), barra com faixas de cor (normal < 70%,
-   atenção ≥ 70%, crítica ≥ 95%, "esgotada" ≥ 100%) e o cartão mostra a data de retorno em
-   destaque e o motivo em PT-BR (`keyDisabledReasonLabel`); "Atualizar cotas" relê todas
-   (`?refresh=1`) e "Testar todas" faz a página voltar com a cota nova (flag em `sessionStorage`).
+   `muted` = sem leitura, nada a fazer). O bloco traz **uma linha compacta por janela** (rótulo
+   · barra curta, até 12 rem · percentual arredondado a uma casa com `role="meter"` · selo
+   "esgotada" · detalhe), com faixas de cor (normal < 70%, atenção ≥ 70%, crítica ≥ 95%,
+   "esgotada" ≥ 100%), o cartão mostra a data de retorno em destaque e o motivo em PT-BR
+   (`keyDisabledReasonLabel`), e a legenda "Estados" fica numa linha única quebrável
+   (`.c-key-legend`); "Atualizar cotas" relê todas (`?refresh=1`) e "Testar todas" faz a página
+   voltar com a cota nova (flag em `sessionStorage`).
 2. **Poller → view.** A cada `AIPP_QUOTA_POLL_INTERVAL` o `Poller` lista as chaves da
    organização, pula `manual_disabled`, provedores inativos e sem leitor, e lê as demais com
    até `AIPP_QUOTA_POLL_CONCURRENCY` em paralelo (cada leitura também conta na métrica).
@@ -210,7 +212,12 @@ nil)` — nem o agendador nem a reativação lazy a devolvem. Como `ApplyTestSta
 a chave é **recarregada antes de gravar** e só segue se ainda estiver ativa (encurta, sem
 eliminar, a janela de corrida com um disable manual — limitação documentada em `disableNoPlan`).
 O interruptor `AIPP_QUOTA_NO_PLAN_DISABLE` chega por `WithPollerNoPlanDisable` e desliga só a
-desativação automática. As **guardas de ativação** ficam no admin (`providers.go` e
+desativação automática. A **mesma contagem** converte a chave já `auto_disabled` por
+`quota_exceeded` ou `parse_failed_retry` com retorno agendado: na segunda leitura `no_plan`
+consecutiva ela vira `no_plan` com `disabled_until` NULL — o agendador olha só a data e a
+devolveria ao pool sem plano (visto ao vivo nas chaves Z.ai 4, 5 e 15); a conversão é
+idempotente (quem já está `no_plan` não é tocada) e a auditoria leva motivo e data anteriores.
+As **guardas de ativação** ficam no admin (`providers.go` e
 `key_tester.go`), todas com leitura forçada (`force=true`) e só barrando o `no_plan` positivo:
 force-enable recusado com 409 + envelope `no_plan`; teste de chave cujo 200 ativaria mantém
 `auto_disabled` + `no_plan` (auditoria `provider_key.test_disable`, `trigger: quota_read`);

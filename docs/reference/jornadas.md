@@ -98,12 +98,14 @@ visibilidade de uso.
    `enabled / auto_disabled / manual_disabled`, motivo em PT-BR (ex.: "cota do
    plano esgotada", "sem plano de código ativo"), contadores de erro e, para
    `auto_disabled`, a data de retorno em destaque no cabeçalho ("↻ volta …",
-   "↻ reativação pendente", ou "sem data de reativação agendada"); pode forçar
-   disable/enable. O bloco **"cota no provedor"** de cada chave mostra as
-   janelas que o provedor informar — nos planos do pool, 5h e semanal — com o
-   % usado em destaque, barra de medição com faixas de cor (atenção a partir
-   de 70%, crítica a partir de 95%, "esgotada" a partir de 100%), quando
-   renova, plano e horário da leitura; carregado sob demanda, com botão ↻ por
+   "↻ reativação pendente", ou "sem data de reativação agendada"); a legenda
+   "Estados" ocupa uma linha única quebrável; pode forçar disable/enable. O
+   bloco **"cota no provedor"** de cada chave mostra as
+   janelas que o provedor informar — nos planos do pool, 5h e semanal — em
+   **uma linha compacta por janela**: rótulo, barra curta (até 12 rem) com
+   faixa de cor (atenção a partir de 70%, crítica a partir de 95%, "esgotada"
+   a partir de 100%), % usado em destaque, quando renova, plano e horário da
+   leitura; carregado sob demanda, com botão ↻ por
    chave e **"Atualizar cotas"** para todas (sem testar conexões). Em provedor
    sem leitura ou com falha aparece um texto — no erro do provedor, com o
    motivo informado por ele —, nunca 0% (RF-14). Chaves se auto-desabilitam
@@ -113,7 +115,10 @@ visibilidade de uso.
    sozinhas na data certa (scheduler 30 s + lazy). A chave cuja conta não tem
    plano de código ativo **permanece inativa** (RF-18): sai do pool na segunda
    leitura consecutiva, sem data de retorno, e só volta quando o plano volta —
-   nem "Forçar reativação", nem o teste, nem o cadastro a colocam de volta.
+   nem "Forçar reativação", nem o teste, nem o cadastro a colocam de volta. A
+   que já estava desativada por cota com retorno agendado é **convertida**
+   para `no_plan` na mesma contagem, antes da data, para o agendador não a
+   acordar sem plano.
 6. **Uso e custos:** Dashboard com KPIs (requests, tokens, **cached_tokens** —
    economia de cache, erros) e gráficos por usuário/provedor/modelo em janela
    de tempo. (Custo em dólar: pavimentado, ainda não calculado — ROADMAP.)

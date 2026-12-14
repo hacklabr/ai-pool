@@ -286,12 +286,13 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   `hx-trigger="load"`), o bloco **"cota no provedor"** (`partials/key_quota.html`)
   por `GET /web/admin/keys/{id}/quota` (sessão + papel admin, grupo de páginas);
   `?refresh=1` ignora a última leitura em memória. O bloco traz cabeçalho
-  (plano, "lido HH:MM", botão ↻) e uma linha por janela com o percentual
-  arredondado a uma casa em destaque (`role="meter"`), barra de medição com
-  faixas de cor (normal < 70%; atenção ≥ 70%; crítica ≥ 95%; selo "esgotada" a
-  partir de 100%), valores usado/total e "renova …". Erros aparecem como texto
-  claro com tom visual (`warning` quando pede ação — autenticação recusada ou
-  erro do provedor; `muted` quando não há o que fazer — provedor sem leitura):
+  (plano, "lido HH:MM", botão ↻) e **uma linha compacta por janela**: rótulo,
+  barra de medição curta (até 12 rem) com faixa de cor (normal < 70%; atenção
+  ≥ 70%; crítica ≥ 95%), percentual arredondado a uma casa em destaque
+  (`role="meter"`), selo "esgotada" a partir de 100% e valores usado/total +
+  "renova …". Erros aparecem como texto claro com tom visual (`warning` quando
+  pede ação — autenticação recusada ou erro do provedor; `muted` quando não há
+  o que fazer — provedor sem leitura):
   "sem leitura de cota para este provedor", "autenticação recusada pelo
   provedor", "resposta do provedor não reconhecida", "falha de rede", "sem plano
   de código ativo no provedor" (RF-18) e, no erro do provedor,
@@ -306,7 +307,9 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   ações. O botão **"Atualizar cotas"** relê a cota de todas as chaves
   (`?refresh=1`, sem testar conexões); **"Testar todas"** grava uma flag
   (`sessionStorage`) que faz a página recarregar já com a cota nova de cada
-  chave.
+  chave. A **legenda de estados** ("Estados:" com os selos Ativa / Manual /
+  Auto-desativada e as explicações) ocupa uma única linha quebrável
+  (`.c-key-legend`).
 - **Última leitura em memória** (`store.MemoryQuotaView`, porta
   `domain.QuotaView`): `Put` só substitui por leitura mais recente; `Get` é
   O(1), sem I/O — pode ser consultada no caminho da escolha de chave. Perde-se
@@ -423,6 +426,15 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   automática — as guardas de ativação e a devolução continuam valendo). Auditoria
   `provider_key.auto_disable` com `trigger: quota_poll`, `reason: no_plan` e
   `consecutive`.
+- **Conversão de chave com retorno agendado:** a **mesma regra** atinge a chave
+  já `auto_disabled` por `quota_exceeded` ou `parse_failed_retry` com data
+  futura — na segunda leitura `no_plan` consecutiva, ela vira `no_plan` com
+  `disabled_until` NULL. Sem isso, o agendador (que olha só a data) a devolvia
+  ao pool sem plano na data e só duas rodadas depois ela sairia de novo (visto
+  ao vivo nas chaves Z.ai 4, 5 e 15). A conversão é **idempotente** (quem já
+  está `no_plan` não é tocada, inclusive entre réplicas), audita motivo e data
+  anteriores, e `auth_failed`, `rate_limited`, `error_threshold` e
+  `manual_disabled` continuam fora da regra.
 - **Guardas de ativação** (sempre com leitura NOVA, `force=true`; só o
   `no_plan` positivo bloqueia — rede, provedor, formato, sem leitor ou sem
   serviço de cota deixam o comportamento de antes):

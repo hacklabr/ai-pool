@@ -399,3 +399,35 @@
 - **Reference document updated:** `docs/rounds/R12-2026-12-cota-real-planos/deviations.md`
   (esta nota) — nenhum documento de referência descreve o modelo usado na
   implementação.
+
+## Deviation 20 — #60 depois da revisão visual e do teste real: linhas compactas, conversão e legenda
+- **Planned:** o polimento da #60 saiu com uma barra de medição por linha de
+  janela e a regra `no_plan` só sobre a chave ATIVA; a chave já auto-desativada
+  por cota ficava com o retorno agendado; a legenda "Estados" estava fora do
+  escopo do polimento.
+- **Implemented:**
+  - Cada janela virou **uma linha compacta** (rótulo · barra curta, até 12 rem ·
+    percentual + selo "esgotada" · detalhe), depois da revisão visual do
+    facilitador, que pediu linhas compactas (commit `419fcda`).
+  - A chave já auto-desativada por `quota_exceeded` ou `parse_failed_retry`
+    cuja conta não tem plano é **convertida** a `no_plan` com `disabled_until`
+    NULL na segunda leitura consecutiva (commit `c6c3ea7`). O teste real
+    mostrou as chaves Z.ai 4, 5 e 15 sendo acordadas pelo agendador sem plano:
+    o agendador olha só a data. A conversão é idempotente (quem já está
+    `no_plan` não é tocada, inclusive entre réplicas), a auditoria leva motivo
+    e data anteriores, e o interruptor `AIPP_QUOTA_NO_PLAN_DISABLE` desliga a
+    conversão também.
+  - A legenda "Estados" virou **uma linha única quebrável** (`.c-key-legend`,
+    commit `585d5d8`): bug de layout pré-existente, corrigido dentro do
+    polimento (não era um RF).
+  - `groupThousands` deixou de ser duplicado no view-model da cota e passou a
+    usar o helper compartilhado da #44 (commit `ca8bd37`, após o merge da `main`).
+- **Reason:** os dois primeiros pontos só apareceram na revisão visual e no
+  teste com dados reais — sem a conversão, o agendador desfazia a regra
+  "permanece inativa" na data agendada, exatamente o caso das chaves sem plano
+  que já tinham passado por `quota_exceeded`.
+- **Decision registered at:** issue #60; épico #38; commits `419fcda`,
+  `c6c3ea7`, `585d5d8` e `ca8bd37`.
+- **Reference document updated:** `docs/reference/prd.md` (RF-14 e RF-18);
+  `docs/reference/architecture.md` §2 e §4; `docs/reference/jornadas.md`
+  (Jornada 2, item 5).
