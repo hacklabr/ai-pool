@@ -179,7 +179,12 @@ em paralelo (4 por padrão), e tira do pool, antes do primeiro erro, a chave
 ativa cuja janela estourou — a data de desbloqueio é a renovação real
 informada pelo provedor. Chave já desativada por cota tem a data corrigida
 quando a janela renova; leitura recusada ou falha nunca muda o estado de uma
-chave.
+chave. A mesma tarefa tira do pool, **sem data de retorno agendado**, a chave
+cuja conta não tem plano de código ativo no provedor (duas leituras
+consecutivas de `no_plan`) e a devolve quando o plano volta.
+`AIPP_QUOTA_NO_PLAN_DISABLE` (`true` por padrão) desliga essa desativação
+automática; reativação manual, teste de chave e cadastro continuam recusando
+ativar uma chave que o provedor diz não ter plano.
 
 ---
 

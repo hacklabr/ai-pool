@@ -267,12 +267,12 @@ func TestRegistry_ReadQuota_RespostasReais(t *testing.T) {
 			{kind: domain.QuotaWindow5h, label: "5h", duration: 5 * time.Hour, pct: f(38), reset: ts(time.UnixMilli(1797260724485).UTC()), unit: "credits", used: f(9500), total: f(25000), remaining: f(15500)},
 			{kind: domain.QuotaWindowWeekly, label: "semanal", duration: 7 * day, pct: f(7), reset: ts(time.UnixMilli(1797827738997).UTC()), unit: "credits", used: f(9100), total: f(130000), remaining: f(120900)},
 		}},
-		{"zai: sem plano de código", zaiHost, zaiRealNoPlanFixture, domain.QuotaErrProvider, "conta sem plano de código no provedor", nil},
+		{"zai: sem plano de código", zaiHost, zaiRealNoPlanFixture, domain.QuotaErrNoPlan, "conta sem plano de código no provedor", nil},
 		{"kimi: plano híbrido 5h + 7d", kimiHost, kimiRealHybridFixture, "", "", []wantWindow{
 			{kind: domain.QuotaWindow5h, label: "5h", duration: 5 * time.Hour, pct: f(5.61), reset: ts(time.Date(2026, 12, 14, 12, 34, 56, 0, time.UTC))},
 			{kind: domain.QuotaWindowWeekly, label: "semanal", duration: 7 * day, pct: f(9.52), reset: ts(time.Date(2026, 12, 21, 12, 34, 56, 0, time.UTC))},
 		}},
-		{"kimi: chave sem plano (payload vazio)", kimiHost, `{}`, domain.QuotaErrProvider, "resposta vazia do provedor (conta sem plano de código?)", nil},
+		{"kimi: chave sem plano (payload vazio)", kimiHost, `{}`, domain.QuotaErrNoPlan, "resposta vazia do provedor (conta sem plano de código)", nil},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

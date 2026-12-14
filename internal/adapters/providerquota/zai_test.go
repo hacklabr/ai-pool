@@ -260,8 +260,10 @@ func TestParseZai_FalhaNoEnvelope(t *testing.T) {
 		{"code 1004", `{"code":1004,"msg":"invalid","success":false}`, domain.QuotaErrAuthFailed, "invalid"},
 		{"code como texto", `{"code":"1002","msg":"expired","success":false}`, domain.QuotaErrAuthFailed, "expired"},
 		{"code 401 no corpo: token expirado (referência Zhipu)", `{"code":401,"msg":"令牌已过期或验证不正确","success":false}`, domain.QuotaErrAuthFailed, "令牌已过期或验证不正确"},
-		{"sem plano de código (resposta real, code 500)", zaiRealNoPlanFixture, domain.QuotaErrProvider, "conta sem plano de código no provedor"},
-		{"sem plano de código: msg em inglês, sem diferenciar maiúsculas", `{"code":500,"msg":"No Coding Plan found for this account","success":false}`, domain.QuotaErrProvider, "conta sem plano de código no provedor"},
+		{"sem plano de código (resposta real, code 500)", zaiRealNoPlanFixture, domain.QuotaErrNoPlan, "conta sem plano de código no provedor"},
+		{"sem plano de código: msg em inglês, sem diferenciar maiúsculas", `{"code":500,"msg":"No Coding Plan found for this account","success":false}`, domain.QuotaErrNoPlan, "conta sem plano de código no provedor"},
+		{"sem plano de código prevalece sobre o código de auth", `{"code":1001,"msg":"当前用户不存在coding plan","success":false}`, domain.QuotaErrNoPlan, "conta sem plano de código no provedor"},
+		{"sem plano de código declarado só pelo código", `{"code":500,"msg":"当前用户不存在coding plan"}`, domain.QuotaErrNoPlan, "conta sem plano de código no provedor"},
 		{"coding sem plan não é o caso sem plano", `{"code":500,"msg":"coding quota exceeded","success":false}`, domain.QuotaErrProvider, "coding quota exceeded"},
 		{"code 403 no corpo", `{"code":403,"msg":"forbidden","success":false}`, domain.QuotaErrAuthFailed, "forbidden"},
 		{"código desconhecido", `{"code":500,"msg":"internal error","success":false}`, domain.QuotaErrProvider, "internal error"},
@@ -320,8 +322,8 @@ const zaiRealWorkingFixture = `{"code":200,"msg":"Operation successful","data":{
 // zaiRealNoPlanFixture é a resposta real das chaves sem plano de código (ids
 // 4, 5 e 15 do ambiente de integração): HTTP 200 com code 500 e
 // "当前用户不存在coding plan" (o usuário não tem coding plan). A chave é
-// válida — não é auth_failed —, mas não há cota para ler; a msg vira texto
-// nosso em PT-BR (zaiMsgNoCodingPlan).
+// válida — não é auth_failed —, mas não há cota para ler: é o caso positivo
+// no_plan, com texto nosso em PT-BR (zaiMsgNoCodingPlan).
 const zaiRealNoPlanFixture = `{"code":500,"msg":"当前用户不存在coding plan","success":false}`
 
 // TestParseZai_RespostasReais: as duas formas reais do endpoint (estrutura
@@ -341,10 +343,10 @@ func TestParseZai_RespostasReais(t *testing.T) {
 		{kind: domain.QuotaWindowWeekly, label: "semanal", duration: 7 * day, pct: f(7), reset: ts(time.UnixMilli(1797827738997).UTC()), unit: "credits", used: f(9100), total: f(130000), remaining: f(120900)},
 	})
 
-	// Sem plano de código: provider_error com a mensagem do provedor
-	// preservada para o painel — a chave autentica, a conta não tem plano.
+	// Sem plano de código: no_plan com a mensagem nossa — a chave autentica,
+	// a conta não tem plano. É a classe que autoriza tirar a chave do pool.
 	snap, err = parseZai(http.StatusOK, []byte(zaiRealNoPlanFixture))
-	assertQuotaError(t, snap, err, domain.QuotaErrProvider, "zai", http.StatusOK, "conta sem plano de código no provedor")
+	assertQuotaError(t, snap, err, domain.QuotaErrNoPlan, "zai", http.StatusOK, "conta sem plano de código no provedor")
 }
 
 func TestParseZai_Malformed(t *testing.T) {

@@ -37,6 +37,7 @@ type KeyQuotaService interface {
 type keyQuotaView struct {
 	KeyID      int64
 	ErrorText  string // não vazio: só o erro é exibido
+	ErrorTone  string // tom do erro: "" (neutro) | "warning" | "muted"
 	PlanLabel  string
 	ReadAtText string // "HH:MM" no fuso local
 	Windows    []keyQuotaWindowView
@@ -46,10 +47,32 @@ type keyQuotaView struct {
 type keyQuotaWindowView struct {
 	Label      string
 	UsedText   string // "42" / "12.5" (percentual, sem o sinal) — vazio se o provedor não informa
-	DetailText string // "1.200 / 5.000 credits" — vazio sem valores absolutos
+	HasPct     bool   // o provedor informa percentual: UsedPct/Band/BarPct são válidos
+	UsedPct    float64
+	Band       string // quotaBandNormal / quotaBandAttention / quotaBandCritical — "" sem percentual
+	BarPct     string // "42.5" — largura da barra (--pct) e aria-valuenow, limitada a 100
 	Exhausted  bool   // UsedPct >= 100
+	DetailText string // "1.200 / 5.000 credits" — vazio sem valores absolutos
 	ResetAt    *time.Time
 }
+
+// Faixas visuais da janela de cota (cor do número e da barra no cartão):
+// normal abaixo de 70% usado, atenção a partir de 70%, crítica a partir de
+// 95%. A partir de 100% a janela ganha o selo "esgotada".
+const (
+	quotaBandNormal    = "normal"
+	quotaBandAttention = "attention"
+	quotaBandCritical  = "critical"
+
+	quotaBandAttentionPct = 70.0
+	quotaBandCriticalPct  = 95.0
+)
+
+// Tons do texto de erro no bloco de cota.
+const (
+	quotaErrorToneWarning = "warning" // pede ação do admin
+	quotaErrorToneMuted   = "muted"   // nada a fazer: só informa
+)
 
 // handleAdminKeyQuota devolve o trecho de tela com a cota real de uma chave.
 //
@@ -83,7 +106,7 @@ func (a *App) handleAdminKeyQuota(w http.ResponseWriter, r *http.Request) {
 	force := r.URL.Query().Get("refresh") == "1"
 	snap, err := a.keyQuotaService.GetKeyQuota(r.Context(), domain.OrganizationID(sess.OrgID), domain.ID(id), force)
 	if err != nil {
-		a.renderKeyQuota(w, keyQuotaView{KeyID: id, ErrorText: keyQuotaErrorText(err)})
+		a.renderKeyQuota(w, newKeyQuotaErrorView(id, err))
 		return
 	}
 	a.renderKeyQuota(w, newKeyQuotaView(id, snap))
@@ -114,6 +137,10 @@ func keyQuotaErrorText(err error) string {
 		return "autenticação recusada pelo provedor"
 	case domain.QuotaErrProvider:
 		return providerErrorText(err)
+	case domain.QuotaErrNoPlan:
+		// (#60 B) Caso próprio: a conta não tem plano de código ativo — o
+		// admin precisa ler isso, não "erro do provedor".
+		return "sem plano de código ativo no provedor"
 	case domain.QuotaErrMalformed:
 		return "resposta do provedor não reconhecida"
 	case domain.QuotaErrNetwork:
@@ -126,6 +153,34 @@ func keyQuotaErrorText(err error) string {
 // providerErrorMsgMax é o tamanho máximo, em runas, da mensagem do provedor
 // exibida no cartão.
 const providerErrorMsgMax = 80
+
+// newKeyQuotaErrorView monta o view-model de erro: texto claro + tom visual.
+func newKeyQuotaErrorView(keyID int64, err error) keyQuotaView {
+	return keyQuotaView{
+		KeyID:     keyID,
+		ErrorText: keyQuotaErrorText(err),
+		ErrorTone: keyQuotaErrorTone(err),
+	}
+}
+
+// keyQuotaErrorTone escolhe o tom do texto de erro no bloco de cota:
+// "warning" para o que pede ação do admin (chave recusada, provedor
+// reclamando), "muted" quando não há nada a fazer (provedor sem leitura de
+// cota) e "" (neutro) para o resto — rede, resposta estranha, infra local.
+func keyQuotaErrorTone(err error) string {
+	kind, ok := domain.QuotaErrorKindOf(err)
+	if !ok {
+		return ""
+	}
+	switch kind {
+	case domain.QuotaErrAuthFailed, domain.QuotaErrProvider:
+		return quotaErrorToneWarning
+	case domain.QuotaErrNotSupported:
+		return quotaErrorToneMuted
+	default:
+		return ""
+	}
+}
 
 // providerErrorText mostra o motivo que o próprio provedor informou no erro
 // (plano expirado, sem pacote, payload vazio…) — o admin precisa ler "sem
@@ -147,18 +202,14 @@ func providerErrorText(err error) string {
 // newKeyQuotaView monta o view-model a partir da fotografia da cota.
 func newKeyQuotaView(keyID int64, snap domain.QuotaSnapshot) keyQuotaView {
 	vm := keyQuotaView{
-		KeyID:      keyID,
-		PlanLabel:  snap.PlanLabel,
-		ReadAtText: snap.ReadAt.Local().Format("15:04"),
+		KeyID:     keyID,
+		PlanLabel: snap.PlanLabel,
+	}
+	if !snap.ReadAt.IsZero() {
+		vm.ReadAtText = snap.ReadAt.Local().Format("15:04")
 	}
 	for _, w := range snap.Windows {
-		vm.Windows = append(vm.Windows, keyQuotaWindowView{
-			Label:      w.Label,
-			UsedText:   formatQuotaPct(w.UsedPct),
-			DetailText: formatQuotaDetail(w),
-			Exhausted:  w.UsedPct != nil && *w.UsedPct >= 100,
-			ResetAt:    w.ResetAt,
-		})
+		vm.Windows = append(vm.Windows, newKeyQuotaWindowView(w))
 	}
 	if len(vm.Windows) == 0 {
 		// O leitor nunca devolve fotografia sem janela; se devolver, não há
@@ -168,12 +219,44 @@ func newKeyQuotaView(keyID int64, snap domain.QuotaSnapshot) keyQuotaView {
 	return vm
 }
 
-// formatQuotaPct formata o percentual sem o sinal ("42", "12.5"); vazio se nil.
-func formatQuotaPct(p *float64) string {
-	if p == nil {
-		return ""
+// newKeyQuotaWindowView formata uma janela. O percentual é arredondado a uma
+// casa decimal e ÉSSE número alimenta o texto, a faixa, a barra e o
+// aria-valuenow — a tela nunca se contradiz ("70%" verde com "atenção a
+// partir de 70"). A largura da barra é limitada a 100% (provedores podem
+// informar mais de 100).
+func newKeyQuotaWindowView(w domain.QuotaWindow) keyQuotaWindowView {
+	v := keyQuotaWindowView{
+		Label:      w.Label,
+		DetailText: formatQuotaDetail(w),
+		ResetAt:    w.ResetAt,
 	}
-	return strconv.FormatFloat(*p, 'f', -1, 64)
+	if w.UsedPct == nil {
+		return v
+	}
+	pct := math.Round(*w.UsedPct*10) / 10
+	v.HasPct, v.UsedPct = true, pct
+	v.UsedText = formatQuotaPct(pct)
+	v.Band = quotaBand(pct)
+	v.Exhausted = pct >= 100
+	v.BarPct = formatQuotaPct(math.Min(math.Max(pct, 0), 100))
+	return v
+}
+
+// quotaBand classifica o percentual usado (já arredondado) numa faixa visual.
+func quotaBand(pct float64) string {
+	switch {
+	case pct >= quotaBandCriticalPct:
+		return quotaBandCritical
+	case pct >= quotaBandAttentionPct:
+		return quotaBandAttention
+	default:
+		return quotaBandNormal
+	}
+}
+
+// formatQuotaPct formata o percentual sem o sinal ("42", "12.5").
+func formatQuotaPct(p float64) string {
+	return strconv.FormatFloat(p, 'f', -1, 64)
 }
 
 // formatQuotaDetail formata "usado / total unidade" quando ambos existem.

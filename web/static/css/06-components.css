@@ -295,20 +295,39 @@
 }
 
 /* === c-key-row (tela de chaves — a mais complexa) ======================== */
+/* Grade de duas colunas: cabeçalho (rótulo + provedor) e, à direita, o status
+ * com a data de retorno em destaque; abaixo, em largura total, o grupo de meta
+ * (uso 7d, user agent, plano), o bloco de cota (c-quota) e o rodapé (motivo +
+ * ações). Em telas estreitas tudo empilha (fim do bloco). */
 .c-key-row {
   display: grid;
-  grid-template-columns: 1fr auto auto;
-  gap: var(--spacing-3);
-  align-items: center;
-  padding: var(--spacing-3) var(--spacing-4);
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "head   status"
+    "meta   meta"
+    "quota  quota"
+    "foot   foot";
+  gap: var(--spacing-2) var(--spacing-4);
+  align-items: start;
+  padding: var(--spacing-4);
   border-bottom: 1px solid var(--color-border);
 }
 
 .c-key-row:last-child { border-bottom: none; }
 
+.c-key-row__head {
+  grid-area: head;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--spacing-1) var(--spacing-3);
+  min-width: 0;
+}
+
 .c-key-row__label {
   font-weight: var(--font-weight-medium);
   color: var(--color-text);
+  overflow-wrap: anywhere;
 }
 
 .c-key-row__provider {
@@ -318,15 +337,61 @@
   letter-spacing: 0.05em;
 }
 
+.c-key-row__status {
+  grid-area: status;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--spacing-1);
+  max-width: 18rem;
+  text-align: right;
+}
+
+/* Data de retorno da chave auto-desativada: a informação que o olho deve
+ * achar primeiro — fonte maior que o corpo do cartão, peso médio, tom de
+ * alerta legível (contraste AA). O horário absoluto fica discreto abaixo. */
+.c-key-row__return {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  font-size: var(--font-size-xl);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--line-height-tight);
+  color: var(--color-warning-text);
+}
+
+.c-key-row__return-at {
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-normal);
+  color: var(--color-text-muted);
+}
+
+.c-key-row__meta-group { grid-area: meta; min-width: 0; }
+
 .c-key-row__meta {
   font-size: var(--font-size-xs);
   color: var(--color-text-muted);
   margin-top: 0.125rem;
+  overflow-wrap: anywhere;
+}
+
+.c-key-row__quota { grid-area: quota; min-width: 0; }
+
+.c-key-row__foot {
+  grid-area: foot;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-2) var(--spacing-3);
+  margin-top: var(--spacing-1);
 }
 
 .c-key-row__actions {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--spacing-2);
+  margin-left: auto;
 }
 
 /* Estados visuais (4 estados — Frontend §2.6) */
@@ -336,6 +401,21 @@
 .c-key-row--backoff { border-left: 3px solid var(--color-neutral-accent); }
 
 .c-key-row.is-loading { opacity: 0.5; pointer-events: none; }
+
+@media (max-width: 48rem) {
+  .c-key-row {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "head"
+      "status"
+      "meta"
+      "quota"
+      "foot";
+  }
+  .c-key-row__status { align-items: flex-start; max-width: none; text-align: left; }
+  .c-key-row__return { align-items: flex-start; }
+  .c-key-row__actions { margin-left: 0; }
+}
 
 /* === c-provider-card ===================================================== */
 .c-provider-card {
@@ -380,6 +460,208 @@
   font-family: var(--font-family-mono);
   word-break: break-all;
 }
+
+/* === c-quota (cota real no provedor — bloco do cartão de chave) ========= */
+/* Fragmento trocado pelo HTMX dentro de div#key-quota-{id}. Textos vêm
+ * pré-formatados do view-model; a faixa da janela (--normal / --attention /
+ * --critical, pelo % usado) é um modifier que colore o número e a barra. A
+ * largura da barra é a custom property --pct (0..100%) — único estilo inline.
+ *
+ * Estados sem dados (--loading, --error) dispensam o painel: só o rótulo e a
+ * linha de texto, para não pesar o cartão. */
+.c-quota {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-2);
+  padding: var(--spacing-3) var(--spacing-4);
+  background-color: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  transition: opacity var(--transition-fast);
+}
+
+.c-quota--loading,
+.c-quota--error {
+  background-color: transparent;
+  border-color: transparent;
+}
+
+/* Durante uma releitura (htmx.ajax com source = o contêiner #key-quota-{id})
+ * o HTMX marca o contêiner com .htmx-request: o bloco escurece até a troca. */
+.htmx-request > .c-quota { opacity: 0.6; }
+
+.c-quota__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-2) var(--spacing-3);
+}
+
+.c-quota__heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--spacing-1) var(--spacing-2);
+  min-width: 0;
+  line-height: var(--line-height-normal);
+}
+
+.c-quota__title {
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--color-text-muted);
+}
+
+/* Plano do provedor: título pequeno do bloco. */
+.c-quota__plan {
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text);
+}
+
+.c-quota__tools {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-2);
+  margin-left: auto;
+}
+
+.c-quota__readat {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+
+/* Botão só com o glifo ↻: alvo de pelo menos 24px de toque. */
+.c-quota__refresh {
+  --button-padding-x: var(--spacing-2);
+  min-width: 1.5rem;
+  min-height: 1.5rem;
+  line-height: 1;
+}
+
+.c-quota__loading,
+.c-quota__error {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-2);
+  min-height: 1.25rem;
+  font-size: var(--font-size-sm);
+  color: var(--color-text);
+}
+
+.c-quota__loading { color: var(--color-text-muted); }
+.c-quota__error--muted { color: var(--color-text-muted); }
+.c-quota__error--warning { color: var(--color-warning-text); font-weight: var(--font-weight-medium); }
+
+.c-quota__spinner {
+  flex-shrink: 0;
+  width: 1rem;
+  height: 1rem;
+  border-radius: var(--radius-full);
+  border: 2px solid var(--color-border-strong);
+  border-top-color: var(--color-text-muted);
+  animation: c-quota-spin 0.8s linear infinite;
+}
+
+@keyframes c-quota-spin {
+  to { transform: rotate(360deg); }
+}
+
+.c-quota__windows {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-2);
+}
+
+/* Uma linha por janela: rótulo · número · (barra + texto secundário). A
+ * última coluna é flexível para o texto quebrar sem estourar o cartão. */
+.c-quota__window {
+  display: grid;
+  grid-template-columns: max-content max-content minmax(4rem, 1fr);
+  grid-template-areas: "label value body";
+  align-items: start;
+  column-gap: var(--spacing-3);
+}
+
+.c-quota__label {
+  grid-area: label;
+  font-size: var(--font-size-sm);
+  line-height: var(--line-height-normal);
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+
+.c-quota__value {
+  grid-area: value;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-2);
+}
+
+/* O número é o destaque da linha — e é ele que expõe role="meter". */
+.c-quota__pct {
+  font-size: var(--font-size-lg);
+  font-weight: var(--font-weight-semibold);
+  line-height: var(--line-height-tight);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--color-text);
+}
+
+.c-quota__pct--none {
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-normal);
+  color: var(--color-text-muted);
+}
+
+.c-quota__body {
+  grid-area: body;
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-1);
+  min-width: 0;
+}
+
+/* Barra decorativa (o valor acessível está no número): fina, com a margem
+ * necessária para cruzar o meio óptico do número ao lado. */
+.c-quota__meter {
+  display: block;
+  height: var(--spacing-1);
+  margin-top: var(--spacing-2);
+  border-radius: var(--radius-full);
+  background-color: var(--color-surface-hover);
+  overflow: hidden;
+}
+
+.c-quota__bar {
+  display: block;
+  width: var(--pct, 0%);
+  height: 100%;
+  border-radius: inherit;
+}
+
+.c-quota__detail {
+  font-size: var(--font-size-xs);
+  line-height: var(--line-height-normal);
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+/* Faixas pelo % usado: número em tom de texto (contraste AA sobre a
+ * superfície), barra no tom cheio do token semântico. */
+.c-quota__window--normal .c-quota__pct { color: var(--color-success-text); }
+.c-quota__window--normal .c-quota__bar { background-color: var(--color-success); }
+.c-quota__window--attention .c-quota__pct { color: var(--color-warning-text); }
+.c-quota__window--attention .c-quota__bar { background-color: var(--color-warning); }
+.c-quota__window--critical .c-quota__pct { color: var(--color-danger-text); }
+.c-quota__window--critical .c-quota__bar { background-color: var(--color-danger); }
+
+/* Selo "esgotada": o mesmo pill do c-status-badge, com o texto no tom AA. */
+.c-quota__badge { color: var(--color-danger-text); }
 
 /* === c-topbar ============================================================ */
 .c-topbar {

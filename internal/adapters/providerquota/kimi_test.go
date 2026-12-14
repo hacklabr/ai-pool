@@ -238,8 +238,8 @@ func TestParseKimi_StatusErro(t *testing.T) {
 func TestParseKimi_PayloadVazio(t *testing.T) {
 	// HTTP 200 sem dado de uso algum — o que o endpoint real devolve para uma
 	// chave sem plano de código (kimi-13 do ambiente de integração): o
-	// provedor respondeu, mas não tinha janela. É erro do provedor com
-	// mensagem própria, não formato não reconhecido.
+	// provedor respondeu, mas não tinha janela. É o caso positivo no_plan, com
+	// mensagem própria — não formato não reconhecido.
 	for _, body := range []string{
 		`{}`,
 		`{"usage":null,"limits":[]}`,
@@ -251,7 +251,7 @@ func TestParseKimi_PayloadVazio(t *testing.T) {
 		`{"usage":{"resetTime":null},"limits":[]}`,
 	} {
 		snap, err := parseKimi(http.StatusOK, []byte(body))
-		assertQuotaError(t, snap, err, domain.QuotaErrProvider, "kimi", http.StatusOK, "resposta vazia do provedor (conta sem plano de código?)")
+		assertQuotaError(t, snap, err, domain.QuotaErrNoPlan, "kimi", http.StatusOK, "resposta vazia do provedor (conta sem plano de código)")
 	}
 }
 
@@ -309,9 +309,9 @@ func TestParseKimi_RespostasReais(t *testing.T) {
 		{kind: domain.QuotaWindowWeekly, label: "semanal", duration: 7 * 24 * time.Hour, pct: f(9.52), reset: ts(time.Date(2026, 12, 21, 12, 34, 56, 0, time.UTC))},
 	})
 
-	// Chave sem plano de código: `{}` → provider_error com a mensagem nossa.
+	// Chave sem plano de código: `{}` → no_plan com a mensagem nossa.
 	snap, err = parseKimi(http.StatusOK, []byte(`{}`))
-	assertQuotaError(t, snap, err, domain.QuotaErrProvider, "kimi", http.StatusOK, "resposta vazia do provedor (conta sem plano de código?)")
+	assertQuotaError(t, snap, err, domain.QuotaErrNoPlan, "kimi", http.StatusOK, "resposta vazia do provedor (conta sem plano de código)")
 }
 
 func TestParseKimi_Malformed(t *testing.T) {

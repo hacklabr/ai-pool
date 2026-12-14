@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -319,12 +320,29 @@ func (a *App) handleAdminCreateKey(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "internal", "could not create key")
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{
+
+	// Guarda do plano (#60): cadastrar continua possível, mas a chave cuja
+	// conta não tem plano de código ativo (leitura nova, force=true) nasce
+	// fora do pool — auto_disabled + no_plan, sem retorno agendado. Ela volta
+	// sozinha quando o plano for contratado (poller) ou por teste/reativação,
+	// ambos com a mesma guarda. Qualquer outro resultado da leitura, inclusive
+	// falha de rede ou provedor sem leitor, deixa a chave ativa como hoje.
+	status, noPlan := guardNewKeyNoPlan(r.Context(), a.keyQuotaService, a.keyRepo, domain.OrganizationID(sess.OrgID), id)
+	if noPlan {
+		a.auditKeyTransition(r, sess, int64(id), "provider_key.auto_disable",
+			map[string]any{"reason": string(domain.ReasonNoPlan), "trigger": "key_create", "status": string(status)})
+	}
+	resp := map[string]any{
 		"id":          int64(id),
 		"provider_id": req.ProviderID,
 		"label":       label,
-		"status":      string(domain.KeyStatusEnabled),
-	})
+		"status":      string(status),
+	}
+	if noPlan {
+		resp["disabled_reason"] = string(domain.ReasonNoPlan)
+		resp["message"] = msgCreateNoPlan
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 // handleAdminForceDisableKey aplica disable manual (admin override).
@@ -359,6 +377,9 @@ func (a *App) handleAdminForceDisableKey(w http.ResponseWriter, r *http.Request)
 
 // handleAdminForceEnableKey reativa manualmente uma key.
 // Limpa status, disabled_reason, disabled_until, ZERA error_count e consecutive_errors.
+// Guarda do plano (#60): antes de reativar, lê a cota com force=true; se o
+// provedor disser que a conta não tem plano de código (no_plan), recusa com
+// 409 + envelope de erro — qualquer outro resultado segue como hoje.
 func (a *App) handleAdminForceEnableKey(w http.ResponseWriter, r *http.Request) {
 	sess := sessionFromContext(r.Context())
 	if sess == nil {
@@ -370,7 +391,11 @@ func (a *App) handleAdminForceEnableKey(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusBadRequest, "bad_request", "invalid key id")
 		return
 	}
-	if err := a.keyRepo.Reactivate(r.Context(), domain.OrganizationID(sess.OrgID), domain.ID(id)); err != nil {
+	if err := forceEnableWithGuard(r.Context(), a.keyQuotaService, a.keyRepo, domain.OrganizationID(sess.OrgID), domain.ID(id)); err != nil {
+		if errors.Is(err, errKeyNoPlan) {
+			writeAPIError(w, http.StatusConflict, "no_plan", msgNoPlanEnableRefused)
+			return
+		}
 		if errors.Is(err, postgres.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "not_found", "key not found")
 			return
@@ -715,4 +740,130 @@ func pathKeyID(p string) int64 {
 		return 0
 	}
 	return n
+}
+
+// =============================================================================
+// Guarda do plano de código (#60): a chave cuja conta NÃO tem plano de coding
+// ativo no provedor permanece inativa — não há caminho admin que a ative.
+//
+// Só o caso POSITIVO de uma leitura NOVA (force=true) classificada no_plan
+// bloqueia: reativação manual (force-enable), teste de chave que ativaria
+// (200) e cadastro. Qualquer outro resultado — leitura normal, erro de rede,
+// provedor indisponível, formato não reconhecido, provedor sem leitor, erro
+// local ou ausência do serviço de cota — comporta-se exatamente como hoje.
+// O interruptor AIPP_QUOTA_NO_PLAN_DISABLE não entra aqui: ele só desliga a
+// desativação automática do poller.
+// =============================================================================
+
+const (
+	// noPlanHint é a dica gravada na chave mantida fora do pool por não ter
+	// plano de código (last_error_hint): não há data de liberação, o texto
+	// diz o porquê.
+	noPlanHint = "sem plano de código ativo no provedor"
+	// msgTestNoPlan é a mensagem do teste de chave cuja ativação foi barrada.
+	msgTestNoPlan = "sem plano de código ativo no provedor — chave mantida desativada"
+	// msgNoPlanEnableRefused é a recusa da reativação manual.
+	msgNoPlanEnableRefused = "A conta desta chave não tem plano de código ativo no provedor; não é possível reativá-la."
+	// msgCreateNoPlan é a observação devolvida no cadastro de uma chave sem
+	// plano: ela é registrada, mas já nasce fora do pool.
+	msgCreateNoPlan = "Chave cadastrada, mas mantida desativada: a conta não tem plano de código ativo no provedor."
+
+	// triggerQuotaRead identifica, na auditoria, a origem da decisão: a
+	// leitura da cota feita pela guarda (e não a sonda de chat do teste).
+	triggerQuotaRead = "quota_read"
+)
+
+// errKeyNoPlan marca a recusa de ativação pela guarda do plano (#60).
+var errKeyNoPlan = errors.New("provider key has no coding plan")
+
+// quotaReadSaysNoPlan reporta se o erro de uma leitura de cota é o caso
+// POSITIVO "conta sem plano de código" (domain.QuotaErrNoPlan). Qualquer
+// outro valor — nil (fotografia ou sem serviço), rede, provedor, formato,
+// erro local — NÃO bloqueia nada.
+func quotaReadSaysNoPlan(err error) bool {
+	kind, ok := domain.QuotaErrorKindOf(err)
+	return ok && kind == domain.QuotaErrNoPlan
+}
+
+// freshQuotaError lê a cota da chave FORÇANDO leitura nova (force=true) e
+// devolve o erro classificado; nil quando a leitura rendeu fotografia ou
+// quando não há serviço de cota injetado — nos dois casos, nada é bloqueado.
+func freshQuotaError(ctx context.Context, svc KeyQuotaService, orgID domain.OrganizationID, keyID domain.ID) error {
+	if svc == nil {
+		return nil
+	}
+	_, err := svc.GetKeyQuota(ctx, orgID, keyID, true)
+	return err
+}
+
+// keyReactivator é a operação de reativação usada pela reativação manual;
+// satisfeita por *postgres.KeyRepo.
+type keyReactivator interface {
+	Reactivate(ctx context.Context, orgID domain.OrganizationID, keyID domain.ID) error
+}
+
+// forceEnableWithGuard aplica a guarda do plano (#60) à reativação manual:
+// antes de reativar, lê a cota com force=true; só o no_plan positivo recusa
+// (errKeyNoPlan). Todo o resto segue como hoje: Reactivate.
+func forceEnableWithGuard(ctx context.Context, svc KeyQuotaService, keys keyReactivator, orgID domain.OrganizationID, keyID domain.ID) error {
+	if quotaReadSaysNoPlan(freshQuotaError(ctx, svc, orgID, keyID)) {
+		return errKeyNoPlan
+	}
+	return keys.Reactivate(ctx, orgID, keyID)
+}
+
+// testGuardAction é a ação do teste de chave depois da guarda do plano (#60).
+// blocked marca a ativação barrada: a chave fica auto_disabled, motivo
+// no_plan, sem data, com dica e mensagem próprias.
+type testGuardAction struct {
+	newStatus string
+	reason    domain.KeyDisabledReason
+	until     *time.Time
+	persist   bool
+	blocked   bool
+	hint      string
+	message   string
+}
+
+// keyTestStatusWriter grava o estado de uma chave recém-cadastrada;
+// satisfeita por *postgres.KeyRepo.
+type keyTestStatusWriter interface {
+	ApplyTestStatus(ctx context.Context, orgID domain.OrganizationID, keyID domain.ID, ok bool, reason domain.KeyDisabledReason, disabledUntil *time.Time, lastErrorHint *string) error
+}
+
+// guardNewKeyNoPlan aplica a guarda do plano (#60) ao cadastro: lê a cota da
+// chave recém-criada com force=true e, no caso positivo no_plan, deixa-a
+// auto_disabled + no_plan + disabled_until NULL (ApplyTestStatus com ok=false
+// e até nil — a única chamada que grava sem retorno agendado). Devolve o
+// status final e se a guarda disparou. Falha na gravação deixa a chave ativa
+// como hoje (o poller a alcança em duas rodadas); qualquer outro resultado da
+// leitura não muda nada.
+func guardNewKeyNoPlan(ctx context.Context, svc KeyQuotaService, keys keyTestStatusWriter, orgID domain.OrganizationID, keyID domain.ID) (domain.KeyStatus, bool) {
+	if !quotaReadSaysNoPlan(freshQuotaError(ctx, svc, orgID, keyID)) {
+		return domain.KeyStatusEnabled, false
+	}
+	hint := noPlanHint
+	if err := keys.ApplyTestStatus(ctx, orgID, keyID, false, domain.ReasonNoPlan, nil, &hint); err != nil {
+		return domain.KeyStatusEnabled, false
+	}
+	return domain.KeyStatusAutoDisabled, true
+}
+
+// applyNoPlanGuard aplica a guarda do plano à ação decidida pela sonda de
+// chat: se ela ATIVARIA a chave (200) e a leitura fresca é no_plan, a ação
+// vira auto_disabled + no_plan, sem data. Fora isso devolve a ação original —
+// inclusive quando a leitura falhou por rede ou não existe leitor.
+func applyNoPlanGuard(newStatus string, reason domain.KeyDisabledReason, until *time.Time, persist bool, quotaErr error) testGuardAction {
+	action := testGuardAction{newStatus: newStatus, reason: reason, until: until, persist: persist}
+	if !persist || newStatus != string(domain.KeyStatusEnabled) || !quotaReadSaysNoPlan(quotaErr) {
+		return action
+	}
+	return testGuardAction{
+		newStatus: string(domain.KeyStatusAutoDisabled),
+		reason:    domain.ReasonNoPlan,
+		persist:   true,
+		blocked:   true,
+		hint:      noPlanHint,
+		message:   msgTestNoPlan,
+	}
 }
