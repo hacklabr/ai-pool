@@ -124,28 +124,45 @@ window.echartsInit = (config) => ({
       const series = (data.series || []).filter(s => s[config.metric] > 0).slice(0, 10);
       const labels = series.map(s => s.label);
       const values = series.map(s => s[config.metric] / 1e6);
-      const fmtM = (v) => v.toLocaleString('pt-BR', { maximumFractionDigits: 1 }) + ' M';
+      // fmtTick: números pt-BR (vírgula decimal, ponto de milhar) nos eixos —
+      // o ECharts agrupa milhares com vírgula por padrão ("50,000").
+      // fmtM: o mesmo com a unidade, para o tooltip.
+      const fmtTick = (v) => v.toLocaleString('pt-BR', { maximumFractionDigits: 1 });
+      const fmtM = (v) => fmtTick(v) + ' M';
 
       let option;
       if (config.type === 'pie') {
+        // Donut: nomes do provedor na LEGENDA (rodapé) e só o percentual nas
+        // fatias. No card de ~450px os rótulos externos ("kimi\n22%") eram
+        // truncados pelo ECharts ("kimi 22...."). Fatias finas (< 8°) ficam
+        // sem rótulo — nome e valor exato continuam na legenda e no tooltip.
         option = {
           tooltip: { trigger: 'item',
             formatter: (p) => p.name + ': ' + fmtM(p.value) + ' (' + p.percent + '%)' },
+          legend: { bottom: 0, type: 'scroll' },
           series: [{
             type: 'pie', radius: ['40%', '70%'], avoidLabelOverlap: true,
-            label: { show: true, formatter: '{b}\n{d}%' },
+            minShowLabelAngle: 8,
+            label: { show: true, position: 'inside', formatter: '{d}%', overflow: 'none' },
+            labelLine: { show: false },
             data: series.map(s => ({ name: s.label, value: s[config.metric] / 1e6 }))
           }]
         };
       } else {
         const horizontal = config.orient === 'horizontal';
+        // Eixo de VALORES em MTokens: rótulos pt-BR e nome no MEIO do eixo —
+        // em nameLocation 'end' o nome saía pela borda direita do gráfico
+        // horizontal. As margens do grid reservam o espaço do nome (o
+        // containLabel só considera rótulos, não o nome).
+        const valueAxis = (nameGap) => ({
+          type: 'value', name: 'MTokens', nameLocation: 'middle', nameGap,
+          axisLabel: { formatter: fmtTick }
+        });
         option = {
           tooltip: { trigger: 'axis', valueFormatter: fmtM },
-          grid: { left: '3%', right: '4%', bottom: '3%', containLabel: true },
-          xAxis: { type: horizontal ? 'value' : 'category', data: horizontal ? null : labels,
-                   name: horizontal ? 'MTokens' : null },
-          yAxis: { type: horizontal ? 'category' : 'value', data: horizontal ? labels : null,
-                   name: horizontal ? null : 'MTokens' },
+          grid: { left: horizontal ? '3%' : 64, right: '4%', bottom: horizontal ? 44 : '3%', containLabel: true },
+          xAxis: horizontal ? valueAxis(28) : { type: 'category', data: labels },
+          yAxis: horizontal ? { type: 'category', data: labels } : valueAxis(52),
           series: [{ type: config.type || 'bar', data: values, itemStyle: { borderRadius: [4,4,0,0] } }]
         };
       }

@@ -117,14 +117,23 @@
   const cats = raw.map(r => new Date(r[0]).toLocaleString('pt-BR', {day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}));
   // Tokens em MILHÕES (MTokens): divisão do valor CRU por 1e6 feita aqui no
   // JS (nunca embutir a saída pt-BR de fmtMTokens como literal numérico).
-  const fmtM = (v) => v.toLocaleString('pt-BR', {maximumFractionDigits: 1}) + ' M';
+  // fmtTick/fmtM: números pt-BR (vírgula decimal, ponto de milhar) — o ECharts
+  // agrupa milhares com vírgula por padrão ("50,000").
+  const fmtTick = (v) => v.toLocaleString('pt-BR', {maximumFractionDigits: 1});
+  const fmtM = (v) => fmtTick(v) + ' M';
+  const fmtInt = (v) => v.toLocaleString('pt-BR', {maximumFractionDigits: 0});
   chart.setOption({
     tooltip: { trigger: 'axis' },
-    grid: { left: 50, right: 20, top: 30, bottom: 60 },
+    // grid.right reserva rótulos do eixo direito + o nome (este grid não usa
+    // containLabel).
+    grid: { left: 50, right: 72, top: 30, bottom: 60 },
     xAxis: { type: 'category', data: cats, axisLabel: { rotate: 45, fontSize: 10 } },
     yAxis: [
-      { type: 'value', name: 'Requisições' },
-      { type: 'value', name: 'MTokens' }
+      { type: 'value', name: 'Requisições', minInterval: 1, axisLabel: { formatter: fmtInt } },
+      // Nome no MEIO do eixo: em nameLocation 'end' ele era cortado na borda
+      // direita do card.
+      { type: 'value', name: 'MTokens', nameLocation: 'middle', nameGap: 56,
+        axisLabel: { formatter: fmtTick } }
     ],
     series: [
       { name: 'Requisições', type: 'bar', data: raw.map(r => r[1]) },

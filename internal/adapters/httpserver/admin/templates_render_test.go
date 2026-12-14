@@ -297,24 +297,56 @@ func TestRenderUsagePages_TokensInMillions(t *testing.T) {
 	}
 
 	// Página-specifics.
+	// Em todos os eixos de valor de MTokens: rótulos pt-BR (fmtTick), nome no
+	// MEIO do eixo (nameLocation 'middle' — 'end' cortava o nome na borda
+	// direita dos gráficos horizontais) e margens do grid reservando o nome.
 	out := renderTestPage(t, r, "pages/usage_stats.html", "usage", usageStats)
-	for _, want := range []string{"yAxis: [\n            { type: 'value', name: 'MTokens' }", "p.total_tokens / 1e6", "r.total_tokens / 1e6"} {
+	for _, want := range []string{
+		"p.total_tokens / 1e6", "r.total_tokens / 1e6",
+		"name: 'MTokens', nameLocation: 'middle', nameGap: nameGap",
+		"axisLabel: { formatter: fmtTick }",
+		"grid: { left: 64, right: '4%', bottom: '3%', containLabel: true }",
+		"yAxis: [\n            mValueAxis(52),",
+		"xAxis: horizontal ? mValueAxis(28) : { type: 'category', data: labels }",
+		"bottom: horizontal ? 44 : '3%'",
+		// Eixo de requisições: inteiro pt-BR (sem frações).
+		"name: 'Req', minInterval: 1", "axisLabel: { formatter: fmtInt }",
+	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("usage_stats: ausente %q", want)
 		}
 	}
 	out = renderTestPage(t, r, "pages/dashboard.html", "dashboard", dashboard)
-	for _, want := range []string{"s[config.metric] / 1e6", "name: horizontal ? 'MTokens' : null", "name: horizontal ? null : 'MTokens'", "valueFormatter: fmtM"} {
+	for _, want := range []string{
+		"s[config.metric] / 1e6", "valueFormatter: fmtM",
+		"type: 'value', name: 'MTokens', nameLocation: 'middle', nameGap,",
+		"axisLabel: { formatter: fmtTick }",
+		"xAxis: horizontal ? valueAxis(28) : { type: 'category', data: labels }",
+		"yAxis: horizontal ? { type: 'category', data: labels } : valueAxis(52)",
+		"grid: { left: horizontal ? '3%' : 64, right: '4%', bottom: horizontal ? 44 : '3%'",
+		// Donut: nomes na legenda do rodapé, só o percentual dentro das fatias.
+		"legend: { bottom: 0, type: 'scroll' }", "minShowLabelAngle: 8",
+		"label: { show: true, position: 'inside', formatter: '{d}%', overflow: 'none' }",
+		"labelLine: { show: false }",
+	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("dashboard: ausente %q", want)
 		}
+	}
+	if strings.Contains(out, `formatter: '{b}\n{d}%'`) {
+		t.Errorf("dashboard: rótulo externo do donut (truncado no card estreito) não deveria existir")
 	}
 	out = renderTestPage(t, r, "pages/user_detail.html", "users", userDetail)
 	for _, want := range []string{
 		"MTokens não cacheados", `title="1.627.943.371 tokens">1.628<`,
 		"Tokens consumidos (M)", "Não cacheados (M)", "Em cache (M)",
 		`title="5.200.000 tokens">5,2<`, // tabela: 5,2 M com exato no title
-		"{ type: 'value', name: 'MTokens' }", "raw.map(r => r[2] / 1e6)",
+		"raw.map(r => r[2] / 1e6)",
+		// Eixo direito: nome no meio + grid.right para rótulos e nome.
+		"{ type: 'value', name: 'MTokens', nameLocation: 'middle', nameGap: 56,\n        axisLabel: { formatter: fmtTick } }",
+		"grid: { left: 50, right: 72, top: 30, bottom: 60 }",
+		// Eixo de requisições: inteiro pt-BR.
+		"{ type: 'value', name: 'Requisições', minInterval: 1, axisLabel: { formatter: fmtInt } }",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("user_detail: ausente %q", want)

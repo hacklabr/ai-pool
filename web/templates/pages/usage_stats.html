@@ -163,20 +163,34 @@
     c.setOption({ title: { text: 'Não foi possível carregar.', left: 'center',
       top: 'middle', textStyle: { color: '#999', fontSize: 13, fontWeight: 'normal' } } });
   }
-  // Tooltip em MTokens: série e breakdowns dividem o valor CRU por 1e6 antes
-  // de plotar (nunca embutir a saída pt-BR de fmtMTokens como literal JS).
+  // fmtTick: números pt-BR (vírgula decimal, ponto de milhar) nos eixos — o
+  // ECharts agrupa milhares com vírgula por padrão ("50,000"). fmtM: o mesmo
+  // com a unidade, para o tooltip. A divisão por 1e6 é sempre sobre o valor
+  // CRU em JS (nunca embutir a saída pt-BR de fmtMTokens como literal).
+  function fmtTick(v) {
+    return v.toLocaleString('pt-BR', { maximumFractionDigits: 1 });
+  }
+  function fmtInt(v) {
+    return v.toLocaleString('pt-BR', { maximumFractionDigits: 0 });
+  }
   function fmtM(v) {
-    return v.toLocaleString('pt-BR', { maximumFractionDigits: 1 }) + ' M';
+    return fmtTick(v) + ' M';
+  }
+  // Eixo de VALORES em MTokens: rótulos pt-BR e nome no MEIO do eixo — em
+  // nameLocation 'end' o nome saía pela borda direita das barras horizontais.
+  // As margens do grid reservam o espaço do nome (containLabel só considera
+  // rótulos, não o nome).
+  function mValueAxis(nameGap) {
+    return { type: 'value', name: 'MTokens', nameLocation: 'middle', nameGap: nameGap,
+             axisLabel: { formatter: fmtTick } };
   }
   function bar(c, labels, values, orient) {
     var horizontal = orient === 'horizontal';
     c.setOption({
       tooltip: { trigger: 'axis', valueFormatter: fmtM },
-      grid: { left: '3%', right: '4%', bottom: '3%', containLabel: true },
-      xAxis: { type: horizontal ? 'value' : 'category', data: horizontal ? null : labels,
-               name: horizontal ? 'MTokens' : null },
-      yAxis: { type: horizontal ? 'category' : 'value', data: horizontal ? labels : null,
-               name: horizontal ? null : 'MTokens' },
+      grid: { left: horizontal ? '3%' : 64, right: '4%', bottom: horizontal ? 44 : '3%', containLabel: true },
+      xAxis: horizontal ? mValueAxis(28) : { type: 'category', data: labels },
+      yAxis: horizontal ? { type: 'category', data: labels } : mValueAxis(52),
       series: [{ type: 'bar', data: values, itemStyle: { borderRadius: [4,4,0,0] } }]
     });
   }
@@ -198,14 +212,15 @@
         seriesChart.setOption({
           tooltip: { trigger: 'axis' },
           legend: { data: ['MTokens', 'Requisições'] },
-          grid: { left: '3%', right: '4%', bottom: '3%', containLabel: true },
+          grid: { left: 64, right: '4%', bottom: '3%', containLabel: true },
           xAxis: { type: 'category', data: pts.map(function (p) {
             return new Date(p.bucket).toLocaleString('pt-BR',
               { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
           }) },
           yAxis: [
-            { type: 'value', name: 'MTokens' },
-            { type: 'value', name: 'Req', splitLine: { show: false } }
+            mValueAxis(52),
+            { type: 'value', name: 'Req', minInterval: 1, splitLine: { show: false },
+              axisLabel: { formatter: fmtInt } }
           ],
           series: [
             { name: 'MTokens', type: 'bar', tooltip: { valueFormatter: fmtM },
