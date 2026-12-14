@@ -122,6 +122,12 @@ type App struct {
 	// (RF-14) para o trecho "cota no provedor" do cartão de chaves.
 	// nil-safe: sem o serviço, o trecho diz que a leitura não está configurada.
 	keyQuotaService KeyQuotaService
+	// quotaOutcomeView lê o desfecho da última tentativa por chave. É opcional:
+	// sem ele, o cartão mantém exatamente a apresentação de status/retorno antiga.
+	quotaOutcomeView domain.QuotaOutcomeView
+	// keyReturnRepo permite testar o fragmento OOB sem DB; em produção, quando
+	// nil, o carregamento usa o mesmo keyRepo concreto das demais operações.
+	keyReturnRepo keyReturnSource
 	// quotaUnlock corrige, em segundo plano, a data de desbloqueio de uma
 	// chave desativada pelo teste (429) pela leitura da cota real (RF-15).
 	// nil-safe: sem o corretor, a data provisória fica valendo.
@@ -246,6 +252,13 @@ func (a *App) SetModelSyncRunner(r ModelSyncRunner) {
 // trecho exibe "leitura de cota não configurada".
 func (a *App) SetKeyQuotaService(s KeyQuotaService) {
 	a.keyQuotaService = s
+}
+
+// SetQuotaOutcomeView injeta a visão do desfecho da última leitura por chave.
+// Deve ser a MESMA instância da view usada pelo serviço de cota. Nil-safe: sem
+// ela, a página e o fragmento não alteram a apresentação de retorno da chave.
+func (a *App) SetQuotaOutcomeView(v domain.QuotaOutcomeView) {
+	a.quotaOutcomeView = v
 }
 
 // SetKeyPoolNotifier injeta o notificador que tira uma chave das candidatas

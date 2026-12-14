@@ -1,0 +1,24 @@
+{{/*
+  Partial: status e retorno de uma chave. A página e o fragmento de cota usam
+  o mesmo keyReturnView; no fragmento, OutOfBand acrescenta hx-swap-oob para
+  substituir div#key-return-{id} sem esperar um reload. Enquanto a última
+  leitura for no_plan, o aviso substitui qualquer data persistida.
+*/}}
+{{define "partials/key_return.html"}}<div class="c-key-row__status" id="key-return-{{.ID}}"{{if .OutOfBand}} hx-swap-oob="true"{{end}}>
+  <span class="c-status-badge {{keyStatusClass .Status}}">{{keyStatusLabel .Status}}</span>
+  {{if .NoPlan}}
+    <p class="c-key-row__return" role="status">
+      <span class="c-key-row__return-in">⚠ sem plano de código ativo no provedor — sem reativação automática</span>
+    </p>
+  {{else if eq .Status "auto_disabled"}}
+    {{if .DisabledUntil}}
+      {{$rel := fmtTimeUntil .DisabledUntil}}
+      <p class="c-key-row__return">
+        <span class="c-key-row__return-in">{{if eq $rel "vencido"}}↻ reativação pendente{{else}}↻ volta {{$rel}}{{end}}</span>
+        <time class="c-key-row__return-at" datetime="{{.DisabledUntil.UTC.Format "2006-01-02T15:04:05Z"}}">{{fmtTime .DisabledUntil}}</time>
+      </p>
+    {{else}}
+      <p class="c-key-row__meta">⚠ sem data de reativação agendada</p>
+    {{end}}
+  {{end}}
+</div>{{end}}

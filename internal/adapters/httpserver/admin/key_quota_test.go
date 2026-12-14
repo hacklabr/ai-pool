@@ -35,9 +35,9 @@ func (f *fakeKeyQuotaService) GetKeyQuota(_ context.Context, orgID domain.Organi
 	return f.snap, f.err
 }
 
-// newKeyQuotaTestApp monta um App com templates reais (embed.FS), sessão de
-// admin (ou outra role) e o serviço de cota injetado.
-func newKeyQuotaTestApp(t *testing.T, role domain.Role, svc KeyQuotaService) http.Handler {
+// newKeyQuotaTestAppInstance monta um App com templates reais (embed.FS),
+// sessão de admin (ou outra role) e o serviço de cota injetado.
+func newKeyQuotaTestAppInstance(t *testing.T, role domain.Role, svc KeyQuotaService) *App {
 	t.Helper()
 	store := &mockSessionStore{sess: &domain.Session{
 		ID: "sess-quota", UserID: 1, OrgID: 1, Username: "admin",
@@ -52,7 +52,12 @@ func newKeyQuotaTestApp(t *testing.T, role domain.Role, svc KeyQuotaService) htt
 	if svc != nil {
 		a.SetKeyQuotaService(svc)
 	}
-	return a.Handler()
+	return a
+}
+
+func newKeyQuotaTestApp(t *testing.T, role domain.Role, svc KeyQuotaService) http.Handler {
+	t.Helper()
+	return newKeyQuotaTestAppInstance(t, role, svc).Handler()
 }
 
 func newAdminGetRequest(path string) *http.Request {
@@ -564,7 +569,7 @@ func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 	}
 	sess := &sessionContext{UserID: 1, OrgID: 1, Username: "admin", Role: "admin", CSRFToken: "csrf"}
 	until := time.Now().Add(time.Hour) // futuro: "↻ volta em 60 min"
-	data := pageData{Title: "Chaves", ActiveNav: "keys", User: sess, CSRFToken: "csrf", Content: keysContent{
+	content := keysContent{
 		Keys: []keyListItem{
 			{ID: 5, ProviderID: 3, Label: "principal", Status: "enabled", PlanName: ptrS("Lite"), PlanRenewalDate: ptrS("2026-12-20")},
 			{ID: 6, ProviderID: 3, Label: "secundária", Status: "auto_disabled", DisabledUntil: &until,
@@ -575,7 +580,11 @@ func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 		KeyUsage:  map[int64]postgres.KeyUsageRow{},
 		// Chave 5 com plano configurado: o bloco de uso estimado renderiza.
 		PlanUsage: map[int64]keyPlanUsage{5: {PlanConfigured: true}},
-	}}
+	}
+	for i := range content.Keys {
+		content.Keys[i].Return = newKeyReturnView(content.Keys[i], nil, false)
+	}
+	data := pageData{Title: "Chaves", ActiveNav: "keys", User: sess, CSRFToken: "csrf", Content: content}
 
 	var buf strings.Builder
 	if err := r.pages["pages/keys.html"].ExecuteTemplate(&buf, "layouts/base.html", data); err != nil {
@@ -685,7 +694,8 @@ func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 		t.Errorf("motivo deveria vir depois do bloco de cota (rodapé): %s", row6)
 	}
 	// Data vencida: o texto não diz "volta vencido".
-	data.Content.(keysContent).Keys[1].DisabledUntil = ptrT(time.Now().Add(-time.Hour))
+	content.Keys[1].DisabledUntil = ptrT(time.Now().Add(-time.Hour))
+	content.Keys[1].Return = newKeyReturnView(content.Keys[1], nil, false)
 	buf.Reset()
 	if err := r.pages["pages/keys.html"].ExecuteTemplate(&buf, "layouts/base.html", data); err != nil {
 		t.Fatalf("render keys failed: %v", err)
