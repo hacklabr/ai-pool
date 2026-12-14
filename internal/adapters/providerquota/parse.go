@@ -219,6 +219,6 @@ func malformed(source string, status int) *domain.QuotaError {
 		Kind:   domain.QuotaErrMalformed,
 		Source: source,
 		Status: status,
-		Msg:    "no readable quota window in usage response",
+		Msg:    "resposta da API de uso sem janela de cota legível",
 	}
 }

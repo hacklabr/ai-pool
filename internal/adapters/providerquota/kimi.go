@@ -1,32 +1,41 @@
 package providerquota
 
 import (
+	"encoding/json"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/hacklabr/ai-pool/internal/domain"
+	"github.com/hacklabr/ai-pool/internal/routing"
 )
 
 // =============================================================================
 // Leitor da Kimi — GET https://api.kimi.com/coding/v1/usages.
 //
-// Formato de referência: openchamber (providers/kimi.ts, utils/formatters.ts).
-// Dois formatos convivem:
+// Formato de referência: openchamber (providers/kimi.ts, utils/formatters.ts)
+// e a resposta real do ambiente de integração (2026-12-14):
 //
-//   - novo (planos migrados, capturado em 2026-10-08): usages.limit_5h,
+//   - formato novo (planos migrados, capturado em 2026-10-08): usages.limit_5h,
 //     usages.limit_7d e usages.limit_month_total, cada um
-//     {used_ratio (0..1), reset_time}. Quando `usages` é um objeto, o limits[]
-//     do formato antigo é ignorado: ele repete a janela de 5h de forma mais
-//     grosseira (e limit_month_code é uma fatia do mensal, não outra cota).
-//     Se `usages` não render nenhuma janela, o formato antigo é tentado.
+//     {used_ratio (0..1), reset_time}. O endpoint real devolve o `usages` JUNTO
+//     com o formato antigo (usage + limits[] repetem a 5h e a semanal de forma
+//     mais grosseira; nem todo plano tem limit_month_total): quando `usages` é
+//     um objeto com janela, o resto é ignorado. Se `usages` não render
+//     nenhuma janela, o formato antigo é tentado.
 //   - antigo: usage {limit, used, remaining, resetTime} (janela semanal) e
 //     limits[] com window {duration, timeUnit} + detail {limit, used,
 //     remaining, resetTime}.
+//   - vazio: `{}` (HTTP 200) é o que o endpoint devolve para uma chave sem
+//     plano de código — o provedor respondeu, mas não tinha janela. Vira
+//     provider_error com mensagem própria, não malformed_response: o formato
+//     é reconhecido, não é defeito do leitor.
+//   - erro dentro de um 200: {"error": {"message", "type"}} ou {"error":
+//     "texto"} (o formato de erro da API, que hoje chega com 401/403 — sonda
+//     sem credencial de 2026-12-11 — mas pode vir com 200).
 //
-// A sonda sem credencial (2026-12-11) devolve HTTP 401 com
-// {"error":{"message":"Invalid Authentication",...}}: aqui a recusa de
-// autenticação chega pelo status, classificada por statusError.
-// Formato desconhecido vira malformed_response — nunca número.
+// Formato desconhecido continua sendo malformed_response — nunca número.
 // =============================================================================
 
 const (
@@ -45,7 +54,19 @@ const (
 	kimiHourSeconds   = 3600
 	kimiDaySeconds    = 24 * 3600
 	kimiWeeklyLabel   = "semanal"
+
+	// kimiMsgEmptyPayload é a mensagem do erro de payload vazio: o provedor
+	// não mandou mensagem nenhuma, o texto é nosso — e vai para o painel, por
+	// isso em PT-BR.
+	kimiMsgEmptyPayload = "resposta vazia do provedor (conta sem plano de código?)"
 )
+
+// reKimiAuthError casa o vocabulário de credencial no erro entregue no corpo
+// (message, type ou code): recusa de chave/permissão/sessão/token →
+// auth_failed. "token" só conta qualificado (expirado, inválido…): "token
+// quota exceeded" é erro do provedor, não da chave.
+var reKimiAuthError = regexp.MustCompile(`authentic|authoriz|permission|forbidden|api[ _-]?key|credential|logged[ _-]?in|login|` +
+	`token[ _-]?(expired|invalid|revoked|inactive)|(invalid|expired|revoked|inactive)[ _-]?token`)
 
 // kimiRatioSpec descreve uma janela do formato novo: a chave em `usages`, a
 // classificação e a duração (0 quando o provedor não informa — o mensal).
@@ -68,9 +89,13 @@ var kimiRatioSpecs = []kimiRatioSpec{
 // parseKimi interpreta a resposta da API de uso da Kimi:
 //
 //   - status 401/403 → auth_failed; qualquer outro ≠ 200 → provider_error;
-//   - corpo 200: formato novo quando `usages` é objeto; sem janela dele (ou
-//     sem `usages`), o formato antigo (`usage` + `limits[]`);
-//   - nenhuma janela → malformed_response.
+//   - corpo 200 com {"error": …} → auth_failed (credencial/permissão) ou
+//     provider_error, com a mensagem do provedor sanitizada;
+//   - formato novo quando `usages` rende alguma janela; senão o formato
+//     antigo (`usage` + `limits[]`);
+//   - sem janela com payload vazio ({}, ou usage/limits/usages todos nulos
+//     ou vazios) → provider_error "empty usage payload";
+//   - sem janela com conteúdo que não se reconhece → malformed_response.
 //
 // KeyID, ProviderID e ReadAt ficam zero: quem chama carimba.
 func parseKimi(status int, body []byte) (*domain.QuotaSnapshot, error) {
@@ -83,14 +108,106 @@ func parseKimi(status int, body []byte) (*domain.QuotaSnapshot, error) {
 	if !ok {
 		return nil, malformed(sourceKimi, status)
 	}
+	if qerr := kimiBodyError(root, status); qerr != nil {
+		return nil, qerr
+	}
 	windows := kimiRatioWindows(root["usages"])
 	if len(windows) == 0 {
 		windows = kimiLegacyWindows(root)
 	}
 	if len(windows) == 0 {
+		if kimiEmptyUsage(root) {
+			return nil, &domain.QuotaError{
+				Kind: domain.QuotaErrProvider, Source: sourceKimi, Status: status, Msg: kimiMsgEmptyPayload,
+			}
+		}
 		return nil, malformed(sourceKimi, status)
 	}
 	return &domain.QuotaSnapshot{Source: sourceKimi, Windows: windows}, nil
+}
+
+// kimiBodyError classifica um objeto de erro entregue dentro de um HTTP 200.
+// A mensagem vem de error.message (ou do próprio error, quando é texto; ou do
+// objeto compacto, sem message) e vai sanitizada e curta. Vocabulário de
+// credencial/permissão em message, type ou code → auth_failed; qualquer outro
+// erro do provedor → provider_error.
+func kimiBodyError(root map[string]any, status int) *domain.QuotaError {
+	raw, exists := root["error"]
+	if !exists || raw == nil {
+		return nil
+	}
+	kind := domain.QuotaErrProvider
+	msg := kimiErrorMessage(raw)
+	if kimiIsAuthError(raw, msg) {
+		kind = domain.QuotaErrAuthFailed
+	}
+	return &domain.QuotaError{Kind: kind, Source: sourceKimi, Status: status, Msg: msg}
+}
+
+// kimiErrorMessage extrai a mensagem do campo error (sanitizada e curta);
+// sem mensagem utilizável, um texto curto genérico.
+func kimiErrorMessage(raw any) string {
+	switch e := raw.(type) {
+	case string:
+		if s, ok := asString(e); ok {
+			return routing.SanitizeUpstreamMessage([]byte(s))
+		}
+	case map[string]any:
+		if s, ok := asString(e["message"]); ok {
+			return routing.SanitizeUpstreamMessage([]byte(s))
+		}
+		if b, err := json.Marshal(e); err == nil {
+			return routing.SanitizeUpstreamMessage(b)
+		}
+	}
+	return "erro da API de uso do provedor"
+}
+
+// kimiIsAuthError reporta se o campo error fala de credencial/permissão —
+// pela mensagem, pelo type ou pelo code.
+func kimiIsAuthError(raw any, msg string) bool {
+	text := msg
+	if obj, ok := asObject(raw); ok {
+		for _, key := range []string{"type", "code"} {
+			if s, ok := asString(obj[key]); ok {
+				text += " " + s
+			}
+		}
+	}
+	return reKimiAuthError.MatchString(strings.ToLower(text))
+}
+
+// kimiEmptyUsage reporta um corpo 200 sem dado de uso algum: os campos
+// conhecidos (usage, limits, usages) ausentes, nulos ou vazios — objeto sem
+// chave ou só com valores nulos, lista vazia. É o que o endpoint devolve para
+// uma chave sem plano de código. Conteúdo que existe mas não se lê (nome de
+// campo desconhecido) não é vazio: é formato não reconhecido.
+func kimiEmptyUsage(root map[string]any) bool {
+	for _, key := range []string{"usage", "limits", "usages"} {
+		if !isEmptyValue(root[key]) {
+			return false
+		}
+	}
+	return true
+}
+
+// isEmptyValue reporta ausência de dado: nulo, objeto vazio ou só com valores
+// nulos, lista vazia.
+func isEmptyValue(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return true
+	case map[string]any:
+		for _, item := range x {
+			if item != nil {
+				return false
+			}
+		}
+		return true
+	case []any:
+		return len(x) == 0
+	}
+	return false
 }
 
 // kimiRatioWindows lê o formato novo. Entrada que não é objeto, ou sem
@@ -126,12 +243,13 @@ func kimiRatioWindows(v any) []domain.QuotaWindow {
 	return out
 }
 
-// kimiLegacyWindows lê o formato antigo: o bloco `usage` (quando objeto) é a
-// janela semanal — sem duração, o provedor não informa — seguido de uma
-// janela por entrada de limits[] que tenha `detail` (objeto com os números).
+// kimiLegacyWindows lê o formato antigo: o bloco `usage` (quando objeto com
+// algum campo conhecido — um bloco vazio não é janela) é a janela semanal, sem
+// duração porque o provedor não informa, seguido de uma janela por entrada de
+// limits[] que tenha `detail` (objeto com os números).
 func kimiLegacyWindows(root map[string]any) []domain.QuotaWindow {
 	var out []domain.QuotaWindow
-	if usage, ok := asObject(root["usage"]); ok {
+	if usage, ok := asObject(root["usage"]); ok && hasKimiUsageFields(usage) {
 		w := domain.QuotaWindow{Kind: domain.QuotaWindowWeekly, Label: kimiWeeklyLabel}
 		w.UsedPct = kimiUsedPercent(asNumberPtr(usage["limit"]), asNumberPtr(usage["used"]), asNumberPtr(usage["remaining"]))
 		if t, ok := parseTimestamp(usage["resetTime"]); ok {
@@ -161,6 +279,20 @@ func kimiLegacyWindows(root map[string]any) []domain.QuotaWindow {
 		out = append(out, w)
 	}
 	return out
+}
+
+// kimiUsageFields são os campos do bloco semanal `usage` do formato antigo.
+var kimiUsageFields = []string{"limit", "used", "remaining", "resetTime"}
+
+// hasKimiUsageFields reporta se o bloco `usage` traz algum campo conhecido
+// (presente e não nulo).
+func hasKimiUsageFields(usage map[string]any) bool {
+	for _, key := range kimiUsageFields {
+		if v, exists := usage[key]; exists && v != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // kimiWindowDuration é window.duration × timeUnit (minuto, hora ou dia).

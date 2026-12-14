@@ -128,7 +128,7 @@ func (s *Service) ReadForKey(ctx context.Context, orgID domain.OrganizationID, k
 			"key_id", key.ID, "host", host)
 		return domain.QuotaSnapshot{}, &domain.QuotaError{
 			Kind: domain.QuotaErrNotSupported,
-			Msg:  "no quota reader for provider host",
+			Msg:  "sem leitor de cota para o host do provedor",
 		}
 	}
 
@@ -205,7 +205,7 @@ const resultOK = "ok"
 // contrato; tratada como resposta não reconhecida.
 var errNilSnapshot = &domain.QuotaError{
 	Kind: domain.QuotaErrMalformed,
-	Msg:  "quota reader returned no snapshot",
+	Msg:  "leitor de cota não devolveu fotografia",
 }
 
 // fail classifica o erro do leitor, conta na métrica, loga (sem segredo) e
@@ -220,7 +220,7 @@ func (s *Service) fail(keyID domain.ID, host string, took time.Duration, err err
 			"key_id", keyID, "host", host, "error_type", fmt.Sprintf("%T", err),
 			"duration_ms", took.Milliseconds())
 		kind = domain.QuotaErrMalformed
-		err = &domain.QuotaError{Kind: kind, Msg: "quota reader returned unexpected error"}
+		err = &domain.QuotaError{Kind: kind, Msg: "leitor de cota devolveu erro fora do contrato"}
 	} else {
 		var qe *domain.QuotaError
 		errors.As(err, &qe)
