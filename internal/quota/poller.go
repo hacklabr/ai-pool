@@ -31,14 +31,27 @@ import (
 //     quota_exceeded); leitura sem janela esgotada e motivo quota_exceeded →
 //     a data vira agora (só se a chave ainda estiver bloqueada), e o
 //     agendador de reativação existente devolve a chave no próximo tick.
+//   - Chave ATIVA cuja conta NÃO tem plano de código (#60, leitura no_plan):
+//     na SEGUNDA leitura consecutiva sai do pool sem retorno agendado —
+//     ApplyTestStatus(ok=false, até nil) grava auto_disabled + no_plan +
+//     disabled_until NULL, então nem o agendador nem a reativação lazy a
+//     devolvem. A chave desativada por no_plan cuja leitura volta ao normal
+//     (o plano foi contratado) tem a data ajustada para agora e volta pelo
+//     agendador; se a leitura vier com a janela esgotada, vira quota_exceeded
+//     com a renovação real. O interruptor AIPP_QUOTA_NO_PLAN_DISABLE desliga
+//     a desativação automática (WithPollerNoPlanDisable).
 //   - Qualquer outra razão de desativação (auth_failed, rate_limited,
 //     error_threshold, manual), provedor inativo e leitura com erro → NENHUM
 //     estado muda. Motivo: no Kimi uma chave comum é recusada no endpoint de
 //     uso e ainda assim conversa.
 //
-// Erro de uma chave nunca derruba a rodada. Multi-réplica: a desativação é CAS
-// no repositório (quem chega segundo recebe conflito e só loga); o ajuste
-// escreve sempre os mesmos valores.
+// Erro de uma chave nunca derruba a rodada. Multi-réplica: a desativação por
+// cota é CAS no repositório (quem chega segundo recebe conflito e só loga); o
+// ajuste escreve sempre os mesmos valores. A desativação por no_plan usa a
+// única chamada existente que grava disabled_until NULL (ApplyTestStatus), que
+// não tem CAS: antes de escrever, a chave é recarregada e só segue se ainda
+// estiver ativa — o que encurta a janela de corrida com um disable manual,
+// mas não a elimina (ver disableNoPlan).
 //
 // Lifecycle: inicia no main (`go poller.Start(ctx)`), para no shutdown
 // (cancel ctx); a primeira rodada é imediata, como nas outras tarefas
@@ -49,6 +62,11 @@ import (
 const (
 	DefaultPollInterval    = 5 * time.Minute
 	DefaultPollConcurrency = 4
+
+	// noPlanDisableThreshold é quantas leituras CONSECUTIVAS no_plan tiram
+	// a chave ativa do pool (#60): uma leitura isolada não basta — o provedor
+	// pode responder vazio ou fora do ar num instante —, duas seguidas sim.
+	noPlanDisableThreshold = 2
 )
 
 // auditTriggerQuotaPoll identifica, nos eventos de auditoria, a origem da
@@ -58,6 +76,10 @@ const auditTriggerQuotaPoll = "quota_poll"
 // kindLocal marca, nos logs, uma falha de leitura que não é QuotaError
 // (provedor não carregado, falha de decifragem) — logo, sem classe do leitor.
 const kindLocal = "local"
+
+// noPlanHint é a dica gravada na chave desativada por no_plan (last_error_hint):
+// não há data de liberação, então o texto diz o porquê.
+const noPlanHint = "sem plano de código ativo no provedor"
 
 // PollerConfig ajusta a tarefa periódica.
 type PollerConfig struct {
@@ -70,6 +92,9 @@ type PollerConfig struct {
 type PollerDeps interface {
 	TransitionToAutoDisabled(ctx context.Context, orgID domain.OrganizationID, keyID domain.ID, reason domain.KeyDisabledReason, disabledUntil time.Time, errorCount int, consecutiveErrors int, lastErrorHint *string) error
 	AdjustAutoDisabled(ctx context.Context, orgID domain.OrganizationID, keyID domain.ID, reason domain.KeyDisabledReason, disabledUntil time.Time, lastErrorHint *string) error
+	// ApplyTestStatus, com ok=false e disabledUntil nil, é a única chamada do
+	// repositório que grava auto_disabled SEM retorno agendado (#60).
+	ApplyTestStatus(ctx context.Context, orgID domain.OrganizationID, keyID domain.ID, ok bool, reason domain.KeyDisabledReason, disabledUntil *time.Time, lastErrorHint *string) error
 }
 
 // PollReport resume uma rodada. Chaves manual_disabled, de provedor inativo
@@ -79,8 +104,8 @@ type PollerDeps interface {
 // cuja gravação de estado falhou depois da leitura.
 type PollReport struct {
 	Read     int // leituras tentadas (sucessos e falhas)
-	Disabled int // chaves ativas desativadas por janela esgotada
-	Adjusted int // chaves auto-desativadas com data/motivo corrigidos
+	Disabled int // chaves ativas desativadas: janela esgotada ou conta sem plano de código
+	Adjusted int // chaves auto-desativadas com data/motivo corrigidos ou devolvidas (plano de volta)
 	Skipped  int // chaves sem leitura: manual_disabled, provedor inativo ou sem leitor
 	Failed   int // chaves com erro: leitura, provedor ou gravação do estado
 }
@@ -98,6 +123,14 @@ func WithPollerClock(now func() time.Time) PollerOption {
 // teto — vale o do serviço.
 func WithPollerReadTimeout(d time.Duration) PollerOption {
 	return func(p *Poller) { p.readTimeout = d }
+}
+
+// WithPollerNoPlanDisable liga (default) ou desliga a desativação automática
+// pela leitura no_plan (#60) — o interruptor AIPP_QUOTA_NO_PLAN_DISABLE. Só
+// a desativação é desligada: a devolução da chave quando o plano volta, e as
+// proteções de ativação (reativação manual, teste), continuam valendo.
+func WithPollerNoPlanDisable(enabled bool) PollerOption {
+	return func(p *Poller) { p.noPlanDisable = enabled }
 }
 
 // pollCounters isola os contadores Prometheus do poller (mesmo padrão do
@@ -122,6 +155,18 @@ type Poller struct {
 	logger      *slog.Logger
 	now         func() time.Time
 	count       pollCounters
+	// noPlanDisable é o interruptor da desativação automática por "conta sem
+	// plano de código" (#60); ligado por default (WithPollerNoPlanDisable).
+	noPlanDisable bool
+	// noPlanMu guarda noPlanStreak: leituras no_plan CONSECUTIVAS por chave
+	// ativa. Qualquer outro resultado (leitura normal ou outro erro) zera a
+	// contagem da chave; a desativação concluída também. O mapa só contém
+	// chaves com contagem pendente — nunca cresce com o número de rodadas.
+	// A contagem vive em memória: um restart a perde e a chave sem plano
+	// precisa de mais duas rodadas para sair do pool — aceitável, o poller
+	// volta a rodar imediatamente após o deploy.
+	noPlanMu     sync.Mutex
+	noPlanStreak map[domain.ID]int
 }
 
 // NewPoller cria o poller. lru e auditor são opcionais (nil-safe). Config com
@@ -164,6 +209,8 @@ func NewPoller(
 			keyDisabled:      observability.IncKeyDisabled,
 			quotaPollDisable: observability.IncQuotaPollDisable,
 		},
+		noPlanDisable: true,
+		noPlanStreak:  make(map[domain.ID]int),
 	}
 	for _, opt := range opts {
 		opt(p)
@@ -334,7 +381,7 @@ type keyOutcome int
 
 const (
 	outcomeRead     keyOutcome = iota // lida; nada a mudar
-	outcomeDisabled                   // ativa → auto_disabled (quota_exceeded)
+	outcomeDisabled                   // ativa → auto_disabled (quota_exceeded ou no_plan)
 	outcomeAdjusted                   // auto_disabled com data/motivo corrigidos
 	outcomeFailed                     // leitura ou gravação falhou
 )
@@ -357,6 +404,11 @@ func (r *PollReport) record(o keyOutcome) {
 func (p *Poller) processKey(ctx context.Context, key *domain.ProviderKey, prov *domain.Provider) keyOutcome {
 	now := p.now()
 	host := hostOf(prov.BaseURL)
+	if key.Status != domain.KeyStatusEnabled {
+		// Chave fora do pool não carrega contagem de "sem plano": se voltar a
+		// ser ativa, precisa das leituras consecutivas desde o zero.
+		p.forgetNoPlan(key.ID)
+	}
 
 	readCtx := ctx
 	if p.readTimeout > 0 {
@@ -366,6 +418,13 @@ func (p *Poller) processKey(ctx context.Context, key *domain.ProviderKey, prov *
 	}
 	snap, err := p.svc.ReadForKey(readCtx, p.orgID, key)
 	if err != nil {
+		var qe *domain.QuotaError
+		if errors.As(err, &qe) && qe.Kind == domain.QuotaErrNoPlan {
+			// "Conta sem plano de código" (#60): caso positivo, com regra
+			// própria — as demais classes de erro não mudam nada.
+			return p.noPlanRead(ctx, key, host, now, qe)
+		}
+		p.forgetNoPlan(key.ID)
 		// O serviço já contou a métrica e avisou; a chave fica exatamente
 		// como está. O erro não é logado aqui: um leitor com bug poderia
 		// embutir a chave no texto.
@@ -377,11 +436,22 @@ func (p *Poller) processKey(ctx context.Context, key *domain.ProviderKey, prov *
 			"key_id", key.ID, "host", host, "kind", kind)
 		return outcomeFailed
 	}
+	// Leitura normal: encerra qualquer sequência de "sem plano"…
+	p.forgetNoPlan(key.ID)
 
 	reset, blocked := snap.BlockedReset(now)
 	switch {
 	case key.Status == domain.KeyStatusEnabled && blocked:
 		return p.disable(ctx, key, host, snap, reset)
+	case key.Status == domain.KeyStatusAutoDisabled && isNoPlanReason(key.DisabledReason):
+		if blocked {
+			// O plano voltou, mas com a janela esgotada: a chave vira
+			// quota_exceeded com a renovação real — mesmo tratamento da espera
+			// progressiva após falha de parse — e o agendador a devolve na data.
+			return p.adjust(ctx, key, host, snap, reset, false, domain.ReasonQuotaExceeded)
+		}
+		// Plano de volta com folga: a chave volta agora, pelo agendador.
+		return p.releaseNoPlan(ctx, key, host, snap, now)
 	case key.Status == domain.KeyStatusAutoDisabled && isQuotaReason(key.DisabledReason):
 		if blocked {
 			// Ainda esgotada: a data provisória vira a renovação real — a menos
@@ -393,7 +463,7 @@ func (p *Poller) processKey(ctx context.Context, key *domain.ProviderKey, prov *
 					"key_id", key.ID, "host", host)
 				return outcomeRead
 			}
-			return p.adjust(ctx, key, host, snap, reset, false)
+			return p.adjust(ctx, key, host, snap, reset, false, domain.ReasonQuotaExceeded)
 		}
 		if *key.DisabledReason == domain.ReasonQuotaExceeded {
 			// Janela renovada: a chave volta agora, pelo agendador existente —
@@ -405,21 +475,137 @@ func (p *Poller) processKey(ctx context.Context, key *domain.ProviderKey, prov *
 					"key_id", key.ID, "host", host)
 				return outcomeRead
 			}
-			return p.adjust(ctx, key, host, snap, now, true)
+			return p.adjust(ctx, key, host, snap, now, true, domain.ReasonQuotaExceeded)
 		}
 	}
 	return outcomeRead
 }
 
+// -----------------------------------------------------------------------------
+// Conta sem plano de código (#60)
+// -----------------------------------------------------------------------------
+
+// noPlanRead trata a leitura "conta sem plano de código" de uma chave. Só a
+// chave ATIVA conta a leitura; com o interruptor ligado e a segunda leitura
+// CONSECUTIVA, sai do pool sem retorno agendada. Qualquer outro caso (chave
+// já desativada, uma leitura só, interruptor desligado) não muda nada e conta
+// como falha de leitura — não há fotografia, como nas demais classes de erro.
+func (p *Poller) noPlanRead(ctx context.Context, key *domain.ProviderKey, host string, now time.Time, qe *domain.QuotaError) keyOutcome {
+	if !p.noPlanDisable || key.Status != domain.KeyStatusEnabled {
+		p.logger.Debug("quota poll: read says no coding plan; key unchanged",
+			"key_id", key.ID, "host", host, "kind", string(domain.QuotaErrNoPlan))
+		return outcomeFailed
+	}
+	streak := p.bumpNoPlan(key.ID)
+	p.logger.Debug("quota poll: read says no coding plan",
+		"key_id", key.ID, "host", host, "kind", string(domain.QuotaErrNoPlan), "consecutive", streak)
+	if streak < noPlanDisableThreshold {
+		return outcomeFailed
+	}
+	return p.disableNoPlan(ctx, key, host, now, streak, qe)
+}
+
+// disableNoPlan tira do pool, sem retorno agendado, a chave ativa cuja conta
+// não tem plano de código (#60): ApplyTestStatus(ok=false, até nil) grava
+// auto_disabled + no_plan + disabled_until NULL — é a única chamada do
+// repositório com esse efeito, mas não tem CAS. Por isso a chave é recarregada
+// e só segue se ainda estiver ativa: um disable manual dado durante a rodada
+// (a listagem é um retrato) não é sobrescrito, salvo se acontecer nos
+// milissegundos entre a recarga e a gravação. Os contadores de erro não são
+// tocados por ApplyTestStatus. A sequência de leituras é zerada: se a chave
+// voltar a ser ativa e o plano continuar ausente, são outras duas leituras.
+func (p *Poller) disableNoPlan(ctx context.Context, key *domain.ProviderKey, host string, now time.Time, streak int, qe *domain.QuotaError) keyOutcome {
+	fresh, gerr := p.keys.GetByID(ctx, p.orgID, key.ID)
+	if gerr != nil || fresh == nil {
+		p.logger.Warn("quota poll: reload before no_plan disable failed; key unchanged",
+			"key_id", key.ID, "host", host, "err", gerr)
+		return outcomeFailed
+	}
+	if fresh.Status != domain.KeyStatusEnabled {
+		p.logger.Debug("quota poll: status changed during the round; left as is",
+			"key_id", key.ID, "host", host, "status", string(fresh.Status))
+		return outcomeFailed
+	}
+
+	hint := noPlanHint
+	if werr := p.deps.ApplyTestStatus(ctx, p.orgID, key.ID, false, domain.ReasonNoPlan, nil, &hint); werr != nil {
+		p.logger.Warn("quota poll: ApplyTestStatus(no_plan) failed",
+			"key_id", key.ID, "host", host, "err", werr)
+		return outcomeFailed
+	}
+	p.forgetNoPlan(key.ID)
+	p.count.keyDisabled("auto")
+
+	p.logger.Info("quota poll: key disabled: no coding plan",
+		"key_id", key.ID, "host", host, "source", qe.Source, "consecutive", streak)
+
+	// Efeitos de uma transição já persistida não dependem do contexto da
+	// rodada: seguem mesmo se o shutdown chegar nesse instante.
+	sideCtx := context.WithoutCancel(ctx)
+	p.audit(sideCtx, key.ID, routing.AuditActionAutoDisable, map[string]any{
+		"reason":      string(domain.ReasonNoPlan),
+		"trigger":     auditTriggerQuotaPoll,
+		"source":      qe.Source,
+		"read_at":     rfc3339(now), // leitura com erro não tem ReadAt: vale o relógio do poller
+		"consecutive": streak,
+	})
+	if p.lru != nil {
+		if lerr := p.lru.OnKeyDisabled(sideCtx, key.ID); lerr != nil {
+			p.logger.Warn("quota poll: LRUStore.OnKeyDisabled failed", "key_id", key.ID, "err", lerr)
+		}
+	}
+	return outcomeDisabled
+}
+
+// releaseNoPlan devolve ao pool a chave desativada por no_plan cuja leitura
+// voltou ao normal COM folga — o plano foi contratado (ou voltou a responder):
+// a data de desbloqueio vira agora e o agendador de reativação existente a
+// devolve no próximo tick, com o motivo no_plan até lá (não é cota esgotada).
+// A leitura com janela esgotada não chega aqui: vira quota_exceeded com a
+// renovação real (processKey). Com a data já vencida (ajuste anterior ainda
+// não consumido) nada é reescrito.
+func (p *Poller) releaseNoPlan(ctx context.Context, key *domain.ProviderKey, host string, snap domain.QuotaSnapshot, now time.Time) keyOutcome {
+	if key.DisabledUntil != nil && !key.DisabledUntil.After(now) {
+		p.logger.Debug("quota poll: coding plan is back but key already due; left to the reactivation scheduler",
+			"key_id", key.ID, "host", host)
+		return outcomeRead
+	}
+	return p.adjust(ctx, key, host, snap, now, true, domain.ReasonNoPlan)
+}
+
+// bumpNoPlan acrescenta uma leitura no_plan à sequência da chave e devolve o
+// tamanho atual.
+func (p *Poller) bumpNoPlan(keyID domain.ID) int {
+	p.noPlanMu.Lock()
+	defer p.noPlanMu.Unlock()
+	p.noPlanStreak[keyID]++
+	return p.noPlanStreak[keyID]
+}
+
+// forgetNoPlan encerra a sequência de leituras no_plan da chave (resultado
+// diferente, chave desativada ou fora do pool).
+func (p *Poller) forgetNoPlan(keyID domain.ID) {
+	p.noPlanMu.Lock()
+	delete(p.noPlanStreak, keyID)
+	p.noPlanMu.Unlock()
+}
+
 // isQuotaReason diz se a chave auto-desativada está sob uma razão que a
 // leitura da cota pode corrigir: cota esgotada (data a refinar ou revogar) ou
 // espera progressiva após falha de parse (a leitura pode revelar a janela
-// esgotada). As demais razões nunca são tocadas pelo poller.
+// esgotada). no_plan tem a entrada própria ao lado (isNoPlanReason); as
+// demais razões nunca são tocadas pelo poller.
 func isQuotaReason(reason *domain.KeyDisabledReason) bool {
 	if reason == nil {
 		return false
 	}
 	return *reason == domain.ReasonQuotaExceeded || *reason == domain.ReasonParseFailedRetry
+}
+
+// isNoPlanReason diz se a chave está fora do pool por não ter plano de código
+// (#60) — o único motivo sem data agendada que a leitura normal devolve.
+func isNoPlanReason(reason *domain.KeyDisabledReason) bool {
+	return reason != nil && *reason == domain.ReasonNoPlan
 }
 
 // adjustTolerance é a folga de comparação entre a data armazenada e a renovação
@@ -483,20 +669,22 @@ func (p *Poller) disable(ctx context.Context, key *domain.ProviderKey, host stri
 }
 
 // adjust corrige motivo e data de desbloqueio de uma chave já auto-desativada
-// por cota. renewed=true marca a janela que voltou a ter espaço (data = agora).
-func (p *Poller) adjust(ctx context.Context, key *domain.ProviderKey, host string, snap domain.QuotaSnapshot, until time.Time, renewed bool) keyOutcome {
+// por cota (reason = quota_exceeded) ou por falta de plano (reason = no_plan,
+// #60). renewed=true marca o caso em que a chave volta a ter espaço ou plano
+// (data = agora).
+func (p *Poller) adjust(ctx context.Context, key *domain.ProviderKey, host string, snap domain.QuotaSnapshot, until time.Time, renewed bool, reason domain.KeyDisabledReason) keyOutcome {
 	hint := rfc3339(until)
-	if err := p.deps.AdjustAutoDisabled(ctx, p.orgID, key.ID, domain.ReasonQuotaExceeded, until, &hint); err != nil {
+	if err := p.deps.AdjustAutoDisabled(ctx, p.orgID, key.ID, reason, until, &hint); err != nil {
 		p.logger.Warn("quota poll: AdjustAutoDisabled failed", "key_id", key.ID, "host", host, "err", err)
 		return outcomeFailed
 	}
 	p.logger.Info("quota poll: disabled_until adjusted",
 		"key_id", key.ID, "host", host, "disabled_until", until,
-		"renewed", renewed, "source", snap.Source)
+		"renewed", renewed, "reason", string(reason), "source", snap.Source)
 
 	meta := map[string]any{
 		"trigger":        auditTriggerQuotaPoll,
-		"reason":         string(domain.ReasonQuotaExceeded),
+		"reason":         string(reason),
 		"disabled_until": hint,
 		"source":         snap.Source,
 		"read_at":        rfc3339(snap.ReadAt),
