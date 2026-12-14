@@ -613,6 +613,15 @@ func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 		t.Errorf("botão Atualizar cotas não deveria testar chaves nem recarregar a página: %s", refreshButton)
 	}
 
+	// Falhas da API mostram error.message (ex.: 409 no_plan), com o texto HTTP
+	// anterior como fallback para corpos sem esse envelope.
+	for _, prefix := range []string{"Falha no teste em lote", "Falha no teste", "Falha ao reativar"} {
+		want := "let m='" + prefix + " (HTTP '+s+')';try{const d=JSON.parse(event.detail.xhr.responseText);if(d.error&&d.error.message){m=d.error.message}}catch(e){}alert(m)"
+		if !strings.Contains(out, want) {
+			t.Errorf("handler %q sem error.message e fallback HTTP: %s", prefix, out)
+		}
+	}
+
 	// Chave 6 (auto-desativada com data): retorno em destaque, no alto à
 	// direita (dentro do bloco de status, antes da meta), com horário absoluto.
 	row6 := out[strings.Index(out, `id="key-row-6"`):]

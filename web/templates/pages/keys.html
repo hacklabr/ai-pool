@@ -19,7 +19,7 @@
             hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
             hx-confirm="Testar TODAS as chaves? Será feito um /chat/completions (max_tokens=1) por chave. Chaves com falha de auth ou sem cota serão DESATIVADAS."
             hx-disabled-elt="this"
-            hx-on::after-request="if(event.detail.successful){try{sessionStorage.setItem('aipp.quota.refresh','1')}catch(e){}alert('Teste concluído. A página será recarregada.');location.reload()}else{const s=event.detail.xhr.status;alert('Falha no teste em lote (HTTP '+s+')')}">
+            hx-on::after-request="if(event.detail.successful){try{sessionStorage.setItem('aipp.quota.refresh','1')}catch(e){}alert('Teste concluído. A página será recarregada.');location.reload()}else{const s=event.detail.xhr.status;let m='Falha no teste em lote (HTTP '+s+')';try{const d=JSON.parse(event.detail.xhr.responseText);if(d.error&&d.error.message){m=d.error.message}}catch(e){}alert(m)}">
       Testar todas
     </button>
     {{if $c.Keys}}
@@ -106,7 +106,7 @@
                       hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
                       hx-confirm="Testar chave '{{$k.Label}}'? Será feito um /chat/completions (max_tokens=1) e o status atualizado conforme a resposta."
                       hx-disabled-elt="this"
-                      hx-on::after-request="if(event.detail.successful){try{const d=JSON.parse(event.detail.xhr.responseText);alert(d.message||'Teste concluído.');location.reload()}catch(e){alert('Teste concluído.');location.reload()}}else{const s=event.detail.xhr.status;alert('Falha no teste (HTTP '+s+')')}">
+                      hx-on::after-request="if(event.detail.successful){try{const d=JSON.parse(event.detail.xhr.responseText);alert(d.message||'Teste concluído.');location.reload()}catch(e){alert('Teste concluído.');location.reload()}}else{const s=event.detail.xhr.status;let m='Falha no teste (HTTP '+s+')';try{const d=JSON.parse(event.detail.xhr.responseText);if(d.error&&d.error.message){m=d.error.message}}catch(e){}alert(m)}">
                 Testar
               </button>
               {{if eq $k.Status "enabled"}}
@@ -122,7 +122,7 @@
                         hx-post="/api/web/admin/keys/{{$k.ID}}/force-enable"
                         hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
                         hx-confirm="Forçar reativação da chave '{{$k.Label}}'? Erros serão zerados."
-                        hx-on::after-request="if(event.detail.successful){location.reload()}else{alert('Falha ao reativar ('+event.detail.xhr.status+')')}">
+                        hx-on::after-request="if(event.detail.successful){location.reload()}else{const s=event.detail.xhr.status;let m='Falha ao reativar (HTTP '+s+')';try{const d=JSON.parse(event.detail.xhr.responseText);if(d.error&&d.error.message){m=d.error.message}}catch(e){}alert(m)}">
                   Forçar reativação
                 </button>
               {{end}}
