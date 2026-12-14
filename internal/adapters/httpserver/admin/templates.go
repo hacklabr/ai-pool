@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/hacklabr/ai-pool/internal/domain"
 )
 
 // =============================================================================
@@ -307,6 +309,25 @@ func templateFuncMap() template.FuncMap {
 				return status
 			}
 		},
+		// keyDisabledReasonLabel traduz o motivo da desativação (disabled_reason
+		// cru do DB) para o painel. Aceita *string, string, nil e o tipo do
+		// domínio — o cartão de chave traz *string.
+		"keyDisabledReasonLabel": func(v any) string {
+			switch x := v.(type) {
+			case nil:
+				return ""
+			case *string:
+				if x == nil {
+					return ""
+				}
+				return keyDisabledReasonLabel(domain.KeyDisabledReason(*x))
+			case string:
+				return keyDisabledReasonLabel(domain.KeyDisabledReason(x))
+			case domain.KeyDisabledReason:
+				return keyDisabledReasonLabel(x)
+			}
+			return ""
+		},
 		"tokenStatusClass": func(status string) string {
 			switch status {
 			case "active":
@@ -395,5 +416,30 @@ func templateFuncMap() template.FuncMap {
 			}
 			return 0
 		},
+	}
+}
+
+// keyDisabledReasonLabel devolve o rótulo em PT-BR de cada motivo de
+// desativação conhecido (domain.Reason*); um motivo desconhecido — vindo de
+// uma versão mais nova do banco — aparece pelo valor cru, nunca some.
+// keyStatusLabel/keyStatusClass continuam só sobre o status.
+func keyDisabledReasonLabel(reason domain.KeyDisabledReason) string {
+	switch reason {
+	case domain.ReasonManual:
+		return "desativada manualmente"
+	case domain.ReasonQuotaExceeded:
+		return "cota do plano esgotada"
+	case domain.ReasonRateLimited:
+		return "limite de requisições"
+	case domain.ReasonErrorThreshold:
+		return "erros consecutivos"
+	case domain.ReasonAuthFailed:
+		return "autenticação recusada"
+	case domain.ReasonParseFailedRetry:
+		return "nova tentativa agendada"
+	case domain.ReasonNoPlan:
+		return "sem plano de código ativo"
+	default:
+		return string(reason)
 	}
 }
