@@ -150,7 +150,13 @@ func main() {
 			postgres.NewKeyRepo(pool),
 			postgres.NewProviderRepo(pool),
 			buildDecryptor(cfg, logger),
-			providerquota.NewRegistry(upstreamClient, providerquota.WithLogger(logger)),
+			// O teto do Registry precisa acompanhar AIPP_QUOTA_READ_TIMEOUT: sem
+			// a opção ele fixa 8 s e um valor maior no env não teria efeito (vale
+			// o menor dos dois timeouts).
+			providerquota.NewRegistry(upstreamClient,
+				providerquota.WithLogger(logger),
+				providerquota.WithTimeout(cfg.QuotaReadTimeout),
+			),
 			quotaView,
 			quota.Config{ReadTimeout: cfg.QuotaReadTimeout, SnapshotTTL: cfg.QuotaSnapshotTTL},
 			logger,
