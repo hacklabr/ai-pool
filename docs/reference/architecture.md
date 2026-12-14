@@ -158,18 +158,20 @@ Invariantes importantes:
 
 Os planos Z.ai GLM Coding Plan e Kimi Code expõem uma **API de uso** autenticada pela própria
 chave do plano. O pool lê essa API e guarda a **última leitura de cada chave em memória**
-(`domain.QuotaView`); toda decisão de roteamento consulta só essa memória — nenhuma chamada de
-rede entra no caminho do request. Não há migration: só leitura de colunas existentes e um
-`UPDATE` novo (`KeyRepo.AdjustAutoDisabled`).
+(`domain.QuotaView`); a mesma `MemoryQuotaView` também guarda, pela extensão opcional
+`domain.QuotaOutcomeView`, o desfecho e o instante da última tentativa (sucesso ou classe de
+erro), inclusive quando não há fotografia. Toda decisão de roteamento consulta só essa memória —
+nenhuma chamada de rede entra no caminho do request. Não há migration: só leitura de colunas
+existentes e um `UPDATE` novo (`KeyRepo.AdjustAutoDisabled`).
 
 **Componentes** (cada um atrás de uma porta mínima; tudo nil-safe e com interruptor):
 
 | Componente | Papel | Porta que satisfaz / consome |
 |---|---|---|
-| `internal/domain/quota.go` | Contrato puro: `QuotaSnapshot`/`QuotaWindow` (janelas `5h`/`weekly`/`monthly`/`other`, % usado, renovação, unidade), helpers (`IsFresh`, `MaxUsedPct`, `HeadroomPct`, `BlockedReset` = renovação mais tardia entre as janelas esgotadas), `QuotaError`/`QuotaErrorKind`, portas `QuotaReader` e `QuotaView` | — |
-| `internal/adapters/store/quota_view.go` | `MemoryQuotaView`: `map[ID]QuotaSnapshot` sob `RWMutex`; `Put` só substitui por leitura mais recente | implementa `domain.QuotaView` |
+| `internal/domain/quota.go` | Contrato puro: `QuotaSnapshot`/`QuotaWindow` (janelas `5h`/`weekly`/`monthly`/`other`, % usado, renovação, unidade), helpers (`IsFresh`, `MaxUsedPct`, `HeadroomPct`, `BlockedReset` = renovação mais tardia entre as janelas esgotadas), `QuotaError`/`QuotaErrorKind`, `QuotaOutcome`, portas `QuotaReader`, `QuotaView` e a extensão opcional `QuotaOutcomeView` | — |
+| `internal/adapters/store/quota_view.go` | `MemoryQuotaView`: `map[ID]QuotaSnapshot` e `map[ID]QuotaOutcome` sob `RWMutex`; `Put` e `PutOutcome` só substituem por leitura não mais antiga | implementa `domain.QuotaView` e `domain.QuotaOutcomeView` |
 | `internal/adapters/providerquota` | `Registry` (`domain.QuotaReader`): tabela FIXA host → URL de uso + interpretador (`zai.go`, `kimi.go`, helpers em `parse.go`); GET com `Authorization: Bearer`, corpo limitado, timeout por contexto, classificação das falhas; remove a chave de qualquer mensagem de erro | implementa `domain.QuotaReader` |
-| `internal/quota/service.go` | `Service`: chave → provedor → `Supports`? (senão `not_supported`, sem decifrar nem rede) → `Decrypt` (zeroiza) → `ReadQuota` com timeout → carimba `KeyID/ProviderID/ReadAt` → `view.Put` → `aipp_quota_reads_total`; `GetKeyQuota` reaproveita a leitura por `SnapshotTTL`; `force` ignora a view | consome `KeySource`, `ProviderSource`, `domain.KeyDecryptor`, `domain.QuotaReader`, `domain.QuotaView` |
+| `internal/quota/service.go` | `Service`: chave → provedor → `Supports`? (senão `not_supported`, sem decifrar nem rede) → `Decrypt` (zeroiza) → `ReadQuota` com timeout → carimba `KeyID/ProviderID/ReadAt` → `view.Put` → registra sucesso ou `QuotaErrorKind` na extensão `QuotaOutcomeView` → `aipp_quota_reads_total`; falhas locais anteriores ao provedor não viram outcome; `GetKeyQuota` reaproveita a leitura por `SnapshotTTL`; `force` ignora a view | consome `KeySource`, `ProviderSource`, `domain.KeyDecryptor`, `domain.QuotaReader`, `domain.QuotaView` |
 | `internal/quota/resolver.go` | `Resolver`: leitura nova → `BlockedReset`; falha = `ok=false` | implementa `routing.QuotaResetResolver` |
 | `internal/routing/quota_unlock.go` | `QuotaUnlockCorrector`: depois de uma desativação por cota, agenda (sem esperar, semáforo de 16, `WithoutCancel` + timeout) a resolução e ajusta a data/motivo; auditoria `provider_key.quota_adjust` (`trigger: quota_api`) | consome `QuotaResetResolver`, `QuotaAdjuster`, `KeyTransitionAuditor` |
 | `internal/quota/poller.go` | `Poller`: tarefa periódica (primeira rodada imediata + ticker) que relê a cota de todas as chaves elegíveis, alimenta a view, desativa a chave ativa com janela esgotada (ajuste idempotente: motivo já `quota_exceeded` e data igual à renovação ±1 s → sem gravação nem evento) e tira a chave sem plano (`no_plan`, 2 leituras consecutivas em memória, `disabled_until` NULL — inclusive **convertendo** a auto-desativada por cota/espera com retorno agendado, idempotente, `WithPollerNoPlanDisable`); auditoria com `trigger: quota_poll` | consome `*Service`, `KeySource`, `ProviderSource`, `PollerDeps` (`TransitionToAutoDisabled`, `AdjustAutoDisabled`, `ApplyTestStatus`), `domain.LRUStore`, `KeyTransitionAuditor` |
@@ -187,10 +189,13 @@ rede entra no caminho do request. Não há migration: só leitura de colunas exi
    `muted` = sem leitura, nada a fazer). O bloco traz **uma linha compacta por janela** (rótulo
    · barra curta, até 12 rem · percentual arredondado a uma casa com `role="meter"` · selo
    "esgotada" · detalhe), com faixas de cor (normal < 70%, atenção ≥ 70%, crítica ≥ 95%,
-   "esgotada" ≥ 100%), o cartão mostra a data de retorno em destaque e o motivo em PT-BR
-   (`keyDisabledReasonLabel`), e a legenda "Estados" fica numa linha única quebrável
-   (`.c-key-legend`); "Atualizar cotas" relê todas (`?refresh=1`) e "Testar todas" faz a página
-   voltar com a cota nova (flag em `sessionStorage`).
+   "esgotada" ≥ 100%). O cartão mostra a data de retorno em destaque e o motivo em PT-BR
+   (`keyDisabledReasonLabel`), mas `partials/key_return.html` substitui a data pelo aviso "sem
+   plano de código ativo no provedor — sem reativação automática" enquanto o último outcome for
+   `no_plan`; a resposta de cota inclui essa mesma área com `hx-swap-oob="true"`
+   (`id="key-return-N"`), e uma leitura normal restaura a data ainda persistida. A legenda
+   "Estados" fica numa linha única quebrável (`.c-key-legend`); "Atualizar cotas" relê todas
+   (`?refresh=1`) e "Testar todas" faz a página voltar com a cota nova (flag em `sessionStorage`).
 2. **Poller → view.** A cada `AIPP_QUOTA_POLL_INTERVAL` o `Poller` lista as chaves da
    organização, pula `manual_disabled`, provedores inativos e sem leitor, e lê as demais com
    até `AIPP_QUOTA_POLL_CONCURRENCY` em paralelo (cada leitura também conta na métrica).
@@ -236,8 +241,8 @@ interruptor ligado e serviço; `buildRoutingEngine(cfg, logger, pool, quotaUnloc
 corretor e devolve `(engine, scheduler, lruStore, cancel)`; em seguida o `(#41)` liga
 `engine.SetQuotaView(quotaView, QuotaSelectSkipPct, QuotaSnapshotTTL)` e o `(#42)` monta o
 `quota.NewPoller` com o `lruStore` devolvido, iniciado com contexto próprio e cancelado no
-shutdown. O admin recebe `SetKeyQuotaService` e `SetQuotaUnlockCorrector`. Sem DB, nada disso
-é montado.
+shutdown. O admin recebe `SetKeyQuotaService`, `SetQuotaOutcomeView` (a mesma `MemoryQuotaView`)
+e `SetQuotaUnlockCorrector`. Sem DB, nada disso é montado.
 
 **Interruptores e métricas:**
 

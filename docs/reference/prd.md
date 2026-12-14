@@ -416,6 +416,10 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   e msg "…coding plan"; Kimi: corpo vazio `{}` (ou `usage`/`limits`/`usages`
   todos vazios). É a única classe de erro que desativa a chave; as demais
   (rede, provedor, formato, autenticação) não dizem nada sobre o plano.
+- **Cartão sem promessa de retorno (#64):** enquanto a última leitura da chave
+  for `no_plan`, o cartão substitui qualquer data persistida pelo aviso "⚠ sem
+  plano de código ativo no provedor — sem reativação automática", e a data volta
+  a aparecer quando a leitura fica normal, se ainda estiver gravada no banco.
 - **Desativação pelo poller:** na **segunda leitura consecutiva** `no_plan` de
   chave ativa, `ApplyTestStatus(ok=false, até nil)` grava `auto_disabled` +
   motivo `no_plan` (`domain.ReasonNoPlan`) + **`disabled_until` NULL** — sem
