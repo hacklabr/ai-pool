@@ -920,7 +920,7 @@ func (r *UsageLogRepo) QueryKeyUsageInWindow(
 }
 
 // UserTokenWindows é o total de tokens (prompt + completion) de um usuário em
-// três janelas móveis terminando agora: 24h, 7d e 30d (issue #59, RF-14).
+// três janelas móveis terminando agora: 24h, 7d e 30d (issue #59, RF-19).
 type UserTokenWindows struct {
 	Tokens24h int64
 	Tokens7d  int64
@@ -929,7 +929,7 @@ type UserTokenWindows struct {
 
 // QueryUserTokenWindows soma, por usuário, os tokens (prompt + completion) nas
 // janelas [now-24h, now), [now-7d, now) e [now-30d, now) em UMA query sobre
-// usage_logs — sem consulta por usuário (issue #59, RF-14).
+// usage_logs — sem consulta por usuário (issue #59, RF-19).
 //
 // Lê logs, não rollups: janelas móveis exatas (24h móvel ≠ bucket horário), a
 // retenção de 90d cobre os 30d e é a mesma fonte da página de chaves e do

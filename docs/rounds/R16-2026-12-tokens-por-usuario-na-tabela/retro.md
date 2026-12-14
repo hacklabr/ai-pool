@@ -9,7 +9,7 @@
 - **Novos requisitos descobertos na execução:** 0.
 - **Inviabilidades tardias:** 0.
 - **Contradições doc × código (`doc-bug`):** 0 — o PRD não descrevia a tabela;
-  ganhou o RF-14 no mesmo PR.
+  ganhou o RF-19 no mesmo PR.
 - **Overrides registrados:** 0.
 - **Desvios declarados durante a execução:** 1 (numeração da rodada); na
   reconciliação: 0.

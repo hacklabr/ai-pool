@@ -9,7 +9,7 @@ import (
 )
 
 // =============================================================================
-// Ordenação da tabela de usuários (issue #59, RF-14).
+// Ordenação da tabela de usuários (issue #59, RF-19).
 //
 // A ordem mora na URL (?sort=<coluna>&order=<asc|desc>): funciona sem
 // JavaScript e um link copiado abre a mesma ordem. Coluna fora da whitelist

@@ -330,6 +330,40 @@ func (r *KeyRepo) ApplyTestStatus(
 	return nil
 }
 
+// AdjustAutoDisabled ajusta motivo, data de desbloqueio e dica de uma chave
+// que JÁ está auto_desativada (RF-15: a data provisória vem do texto do erro
+// ou da espera progressiva e é corrigida quando a leitura da cota real traz a
+// renovação da janela esgotada). ErrNotFound se a chave não estiver nesse
+// estado — contadores, disabled_at e status não são tocados.
+func (r *KeyRepo) AdjustAutoDisabled(
+	ctx context.Context,
+	orgID domain.OrganizationID,
+	keyID domain.ID,
+	reason domain.KeyDisabledReason,
+	disabledUntil time.Time,
+	lastErrorHint *string,
+) error {
+	const q = `
+		UPDATE provider_keys
+		SET disabled_reason = $3,
+		    disabled_until = $4,
+		    last_error_hint = $5,
+		    updated_at = now()
+		WHERE organization_id = $1 AND id = $2 AND status = 'auto_disabled'`
+	tag, err := r.pool.Exec(ctx, q,
+		int64(orgID), int64(keyID),
+		string(reason), disabledUntil,
+		ptrToText(lastErrorHint),
+	)
+	if err != nil {
+		return fmt.Errorf("KeyRepo.AdjustAutoDisabled: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // ReactivateExpiredKeys faz UPDATE atômico + RETURNING das chaves
 // 'auto_disabled' cujo disabled_until <= now, marcando-as como 'enabled'.
 //

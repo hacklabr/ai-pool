@@ -81,11 +81,42 @@ type Config struct {
 	// (o CLI --sync-models continua disponível).
 	ModelSyncInterval time.Duration
 
+	// Escolha de chave pela folga (RF-16): sessão nova prefere a chave com mais
+	// folga na leitura fresca da cota real, com o LRU como desempate e plano B;
+	// a afinidade de sessão existente não muda. QuotaSelectSkipPct é o
+	// percentual usado a partir do qual a chave é tratada como cheia (50..100).
+	QuotaSelectEnabled bool    // AIPP_QUOTA_SELECT_ENABLED (default true)
+	QuotaSelectSkipPct float64 // AIPP_QUOTA_SELECT_SKIP_PCT (default 100)
+
 	// Subutilização de chaves (issue #20, RF-04): uma chave com plano é
 	// "subutilizada" quando o ciclo mensal está acabando E o uso ficou
 	// abaixo do threshold. Usados pela página de chaves do admin.
 	UnderutilizationThresholdPct    float64 // AIPP_UNDERUTILIZATION_THRESHOLD_PCT (default 30)
 	UnderutilizationDaysBeforeReset int     // AIPP_UNDERUTILIZATION_DAYS_BEFORE_RESET (default 2)
+
+	// Desativação antecipada pela cota real (RF-17): intervalo da leitura
+	// periódica das chaves (0 desliga a tarefa) e quantas leituras rodam em
+	// paralelo por rodada (>= 1 quando a tarefa está ligada).
+	QuotaPollInterval    time.Duration // AIPP_QUOTA_POLL_INTERVAL (default 5m; 0 desliga)
+	QuotaPollConcurrency int           // AIPP_QUOTA_POLL_CONCURRENCY (default 4)
+
+	// Chave sem plano de código ativo (#60): a leitura periódica tira do pool,
+	// SEM retorno agendado, a chave ativa cuja conta não tem plano de coding —
+	// na segunda leitura consecutiva. Desligado, o poller não desativa; as
+	// proteções de ativação (reativação manual, teste de chave e cadastro) e a
+	// devolução quando o plano volta continuam valendo.
+	QuotaNoPlanDisable bool // AIPP_QUOTA_NO_PLAN_DISABLE (default true)
+
+	// Leitura da cota real dos planos (RF-14): tempo máximo de cada leitura
+	// na API de uso do provedor e idade máxima de uma leitura reaproveitada
+	// do painel. Ambos devem ser > 0.
+	QuotaReadTimeout time.Duration // AIPP_QUOTA_READ_TIMEOUT (default 8s)
+	QuotaSnapshotTTL time.Duration // AIPP_QUOTA_SNAPSHOT_TTL (default 15m)
+
+	// Desbloqueio pela leitura (RF-15): depois de uma desativação por cota, a
+	// data de desbloqueio provisória é corrigida em segundo plano pela
+	// renovação real lida na API de uso. Desligado, vale só a data provisória.
+	QuotaUnlockEnabled bool // AIPP_QUOTA_UNLOCK_ENABLED (default true)
 
 	// Organização default (multi-tenant ready)
 	DefaultOrgID int64
@@ -142,8 +173,25 @@ func Load() (*Config, error) {
 		// Go duration ("6h", "30m"); "0" desativa o job periódico.
 		ModelSyncInterval: getduration("AIPP_MODEL_SYNC_INTERVAL", 6*time.Hour),
 
+		QuotaSelectEnabled: getbool("AIPP_QUOTA_SELECT_ENABLED", true),
+		QuotaSelectSkipPct: getenvFloat64("AIPP_QUOTA_SELECT_SKIP_PCT", 100),
+
 		UnderutilizationThresholdPct:    getenvFloat64("AIPP_UNDERUTILIZATION_THRESHOLD_PCT", 30),
 		UnderutilizationDaysBeforeReset: getenvInt("AIPP_UNDERUTILIZATION_DAYS_BEFORE_RESET", 2),
+
+		// Go duration ("5m"); "0" desliga a leitura periódica.
+		QuotaPollInterval:    getduration("AIPP_QUOTA_POLL_INTERVAL", 5*time.Minute),
+		QuotaPollConcurrency: getenvInt("AIPP_QUOTA_POLL_CONCURRENCY", 4),
+
+		// Interruptor da desativação automática por "sem plano de código" (#60).
+		QuotaNoPlanDisable: getbool("AIPP_QUOTA_NO_PLAN_DISABLE", true),
+
+		// Go duration ("8s", "15m").
+		QuotaReadTimeout: getduration("AIPP_QUOTA_READ_TIMEOUT", 8*time.Second),
+		QuotaSnapshotTTL: getduration("AIPP_QUOTA_SNAPSHOT_TTL", 15*time.Minute),
+
+		// Interruptor do desbloqueio pela leitura (RF-15).
+		QuotaUnlockEnabled: getbool("AIPP_QUOTA_UNLOCK_ENABLED", true),
 
 		DefaultOrgID: getenvInt64("DEFAULT_ORG_ID", 1),
 
@@ -186,6 +234,11 @@ func (c *Config) Validate() error {
 	if c.LogFormat != "json" && c.LogFormat != "text" {
 		return errors.New("config: LOG_FORMAT must be json|text")
 	}
+	// Escolha pela folga (RF-16): fora de 50..100 o corte não faz sentido —
+	// abaixo, chave ainda utilizável seria ignorada; acima, nunca filtra.
+	if c.QuotaSelectSkipPct < 50 || c.QuotaSelectSkipPct > 100 {
+		return errors.New("config: AIPP_QUOTA_SELECT_SKIP_PCT must be in [50,100]")
+	}
 	// Thresholds de subutilização (RF-04): pct em (0,100]; dias >= 0
 	// (0 = só marca na virada exata do ciclo).
 	if c.UnderutilizationThresholdPct <= 0 || c.UnderutilizationThresholdPct > 100 {
@@ -193,6 +246,20 @@ func (c *Config) Validate() error {
 	}
 	if c.UnderutilizationDaysBeforeReset < 0 {
 		return errors.New("config: AIPP_UNDERUTILIZATION_DAYS_BEFORE_RESET must be >= 0")
+	}
+	// Desativação antecipada (RF-17): com a tarefa ligada, sem paralelismo a
+	// rodada nunca anda. O intervalo não é validado — <= 0 simplesmente
+	// desliga a tarefa, e aí a concorrência é irrelevante.
+	if c.QuotaPollInterval > 0 && c.QuotaPollConcurrency < 1 {
+		return errors.New("config: AIPP_QUOTA_POLL_CONCURRENCY must be >= 1")
+	}
+	// Leitura da cota real (RF-14): timeout 0 cortaria a leitura antes de
+	// começar e TTL 0 invalidaria toda leitura — ambos precisam ser > 0.
+	if c.QuotaReadTimeout <= 0 {
+		return errors.New("config: AIPP_QUOTA_READ_TIMEOUT must be > 0")
+	}
+	if c.QuotaSnapshotTTL <= 0 {
+		return errors.New("config: AIPP_QUOTA_SNAPSHOT_TTL must be > 0")
 	}
 	return nil
 }

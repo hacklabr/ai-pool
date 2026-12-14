@@ -12,8 +12,11 @@ import (
 //
 // Os provedores usados pelo pool (Z.ai GLM Coding Plan e Kimi Code/Membership)
 // são assinaturas com cotas em janelas (5h / semanal / mensal) ancoradas na
-// data da assinatura, e NENHUM expõe API de cota/consumo. A camada do limite
-// é inferida da MENSAGEM DE ERRO upstream (códigos do Z.ai, textos do Kimi).
+// data da assinatura. A camada REAL de cada janela é lida da API de uso do
+// provedor (RF-14, internal/adapters/providerquota); quando essa leitura não
+// está disponível (provedor sem leitor, falha de rede, chave recusada), a
+// camada do limite continua inferida da MENSAGEM DE ERRO upstream (códigos do
+// Z.ai, textos do Kimi) — é esse o papel deste arquivo.
 //
 // Função PURA (sem I/O, sem estado) — testável com as amostras reais dos
 // provedores (ver limit_layer_test.go).

@@ -19,7 +19,7 @@
       <div class="c-data-table">
         <table>
           <thead>
-            {{/* Cabeçalhos ordenáveis (issue #59, RF-14): a ordem mora na URL —
+            {{/* Cabeçalhos ordenáveis (issue #59, RF-19): a ordem mora na URL —
                  links puros, sem JavaScript obrigatório; Ações não é ordenável. */}}
             <tr>
               {{range $col := $c.Columns}}
@@ -49,7 +49,7 @@
                 </td>
                 <td>{{if $u.LastLogin}}{{fmtTimeRel $u.LastLogin}}{{else}}—{{end}}</td>
                 <td class="u-text-sm u-text-muted">{{fmtTime $u.CreatedAt}}</td>
-                {{/* Tokens 24h/7d/30d (issue #59, RF-14): janelas móveis, prompt + completion */}}
+                {{/* Tokens 24h/7d/30d (issue #59, RF-19): janelas móveis, prompt + completion */}}
                 <td class="u-text-right">{{fmtNumber $u.Tokens24h}}</td>
                 <td class="u-text-right">{{fmtNumber $u.Tokens7d}}</td>
                 <td class="u-text-right">{{fmtNumber $u.Tokens30d}}</td>

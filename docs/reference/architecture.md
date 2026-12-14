@@ -1,6 +1,6 @@
 # Arquitetura — AI Provider Pool
 
-> Criado em: 2026-08-13 · Última revisão: 2026-08-13
+> Criado em: 2026-08-13 · Última revisão: 2026-12-14 (subsistema de cota real dos planos, §4)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo de referência: descreve **como o produto é hoje**. Decisões e seus
 > motivos vivem em `decisions/` (ADRs).
@@ -8,8 +8,9 @@
 **O que é:** proxy/load-balancer de LLMs compatível com a API OpenAI. Cadastra múltiplas chaves
 de provedores (Gemini, Mistral, DeepSeek, Z.ai, Kimi…) e distribui requisições entre elas com
 balanceamento LRU, failover transparente, afinidade de cache de contexto, auto-disable/reativação
-de chaves, governança (usuários, tokens `sk-aipp-...`, RBAC) e auditoria. Interface admin
-server-rendered (Go `html/template` + HTMX + Alpine.js + ECharts).
+de chaves, leitura da cota real do plano por chave (painel, desbloqueio, escolha de chave e
+desativação antecipada — §4), governança (usuários, tokens `sk-aipp-...`, RBAC) e auditoria.
+Interface admin server-rendered (Go `html/template` + HTMX + Alpine.js + ECharts).
 
 **Stack:** Go 1.26 (`net/http` puro no hot path; Beego apenas como placeholder residual),
 PostgreSQL 16 (pgx/v5 + pgxpool), golang-migrate, Prometheus client, Argon2id. Deploy:
@@ -31,9 +32,10 @@ C4Container
     System_Boundary(aipp, "AI Provider Pool (1 binário, 1 réplica)") {
         Container(proxy, "Proxy Core", "net/http puro, http.Flusher", "/v1/* e /api/* — auth Bearer, rate-limit, failover, streaming SSE")
         Container(admin, "Admin App", "net/http ServeMux + html/template", "/web/*, /api/web/* — sessão + CSRF, CRUD, dashboard")
-        Container(routing, "Routing Engine", "internal/routing", "LRU + afinidade + failover chain + auto-disable + scheduler")
+        Container(routing, "Routing Engine", "internal/routing", "LRU + afinidade + failover chain + auto-disable + scheduler + desbloqueio pela cota")
         Container(usage, "Usage Pipeline", "internal/usage", "collector async (batch) + rollup job")
-        Container(stores, "Stores in-memory", "internal/adapters/store", "LRU, afinidade, sessões, rate-limit (Opção A, sem Redis)")
+        Container(quota, "Quota Subsystem", "internal/quota + adapters/providerquota", "leitura da cota real por chave: serviço, poller, corretor de desbloqueio, leitores HTTP por host")
+        Container(stores, "Stores in-memory", "internal/adapters/store", "LRU, afinidade, sessões, rate-limit, view de cota (Opção A, sem Redis)")
         Container(crypto, "Crypto envelope", "internal/adapters/crypto", "AES-256-GCM + KEK externa")
     }
 
@@ -45,10 +47,15 @@ C4Container
     Rel(adminUser, admin, "HTTPS + cookie de sessão")
     Rel(proxy, routing, "ResolveKeyWithAffinity / OnKeySucceeded / OnKeyFailed")
     Rel(proxy, usage, "Record(UsageEvent) não-bloqueante")
-    Rel(routing, stores, "LRU/afinidade (memória)")
+    Rel(routing, stores, "LRU/afinidade + QuotaView na escolha de sessão nova (memória, sem I/O)")
+    Rel(routing, quota, "QuotaResetResolver (desbloqueio, em segundo plano)")
     Rel(routing, pg, "repos + CAS de status", "pgx")
     Rel(usage, pg, "InsertBatch / UpsertRollups")
     Rel(admin, pg, "CRUD repos")
+    Rel(admin, quota, "KeyQuotaService (trecho 'cota no provedor') + QuotaUnlockScheduler (429 do teste)")
+    Rel(quota, stores, "QuotaView (última leitura por chave)")
+    Rel(quota, pg, "chaves/provedores + transições + audit")
+    Rel(quota, providers, "API de uso (URL fixa por host)", "HTTPS")
     Rel(proxy, providers, "repasse transparente (SSE)", "HTTPS")
     Rel(admin, providers, "teste de chaves", "HTTPS")
     Rel(crypto, eso, "KEK via arquivo /etc/aipp/kek")
@@ -70,20 +77,22 @@ Pontos estruturais:
 
 | Módulo (path) | Responsabilidade | Dependências-chave |
 |---|---|---|
-| `cmd/aipp` | Entrypoint: config, composição de adapters, subcomandos CLI (`--migrate-only`, `--bootstrap-admin-username`), graceful shutdown, background jobs | todos os `internal/*` |
+| `cmd/aipp` | Entrypoint: config, composição de adapters, subcomandos CLI (`--migrate-only`, `--bootstrap-admin-username`), graceful shutdown, background jobs (scheduler de reativação, rollup, model sync, poller de cota) | todos os `internal/*` |
 | `internal/config` | Config 12-factor via env vars; validação dev/prod (prod exige `DATABASE_URL`, `KEK_PATH`, pepper, `SSRF_ALLOW_HTTP=false`) | stdlib |
-| `internal/domain` | Entidades (User, APIToken, Provider, ProviderKey, Model), portas (stores, validators, engine, crypto), erros sentinelas, SSRF guard, Argon2id, tokens `sk-aipp-`, convites, sessões | stdlib + argon2id |
-| `internal/routing` | RoutingEngine (LRU+afinidade), FailoverChain (stateful, backoff exponencial com full jitter via crypto/rand), AutoDisableManager (threshold 5 erros/2min, backoff crescente), ParserRegistry (extrai data de liberação de cota), ReactivationScheduler (tick 30s) | domain, observability |
+| `internal/domain` | Entidades (User, APIToken, Provider, ProviderKey, Model), portas (stores, validators, engine, crypto), erros sentinelas, SSRF guard, Argon2id, tokens `sk-aipp-`, convites, sessões; cota real por chave (`quota.go`: fotografia `QuotaSnapshot`, janelas normalizadas, classificação de falhas `QuotaError` — inclui `no_plan` —, portas `QuotaReader`/`QuotaView`), motivos de desativação (`ReasonNoPlan`, sem data) | stdlib + argon2id |
+| `internal/routing` | RoutingEngine (afinidade → escolha por folga na cota → LRU), FailoverChain (stateful, backoff exponencial com full jitter via crypto/rand), AutoDisableManager (threshold 5 erros/2min, backoff crescente), ParserRegistry (extrai data de liberação de cota), QuotaUnlockCorrector (corrige a data de desbloqueio pela leitura, fora do request), ReactivationScheduler (tick 30s) | domain, observability |
 | `internal/usage` | Collector assíncrono (canal 10k, batch 100, flush 1s, dead-letter), parser de `usage` do provedor (non-stream + SSE), RollupJob (agrega última hora a cada 1min) | domain, postgres |
+| `internal/quota` | Leitura da cota real: `Service` (carrega chave → provedor → há leitor? → decifra → lê com timeout → carimba a fotografia → view → métrica), `Resolver` (adapter para `routing.QuotaResetResolver`), `Poller` (rodada periódica: desativa chave ativa com janela esgotada, corrige data de chave auto-desativada) | domain, routing (portas e constantes de auditoria), observability |
 | `internal/observability` | Métricas Prometheus (`aipp_*`), helpers únicos com sanitizers de label | prometheus/client_golang |
 | `internal/adapters/httpserver/proxy` | Proxy Core: auth middleware (DB hit), parse parcial do body, forwarder (bytes originais, allowlist de headers, strip de prefixo `/v1`/`/api`), streaming SSE com 3 timeouts, erros formato OpenAI, registro de uso | domain, config, observability |
 | `internal/adapters/httpserver/failover` | ChainWrapper: integra routing.FailoverChain ao proxy.Server sem import cíclico; computa conversationKey (X-Session-Id/X-Conversation-ID ou hash SHA-256 do prefixo) | proxy, routing |
-| `internal/adapters/httpserver/admin` | UI + API admin: sessões (cookie httpOnly + CSRF double-submit), RBAC (role admin/user), CRUD completo, convites, teste de chaves, dashboard/auditoria JSON, templates | postgres, domain |
-| `internal/adapters/postgres` | Pool pgx, migrations (golang-migrate + embed.FS), 10 repositórios (`*_repo.go`), TokenValidator (HMAC+pepper, constant-time), KeyResolver, adapters de portas do routing (`routing_adapters.go`) | pgx/v5, golang-migrate |
-| `internal/adapters/store` | Implementações in-memory: LRU (com dirty-tracking + flush debounce 60s), afinidade (TTL 30min, LRU eviction), sessões (12h), rate-limit (x/time/rate), IdentityDecryptor (dev) | domain, x/time |
+| `internal/adapters/httpserver/admin` | UI + API admin: sessões (cookie httpOnly + CSRF double-submit), RBAC (role admin/user), CRUD completo, convites, teste de chaves (429 dispara a correção da data pela leitura; 200 só ativa com plano, #60), guardas `no_plan` (force-enable 409, cadastro nasce desativado), dashboard/auditoria JSON, bloco "cota no provedor" por chave (faixas, medidores, motivo do provedor), helper de template `keyDisabledReasonLabel`, templates | postgres, domain |
+| `internal/adapters/postgres` | Pool pgx, migrations (golang-migrate + embed.FS), 10 repositórios (`*_repo.go`), TokenValidator (HMAC+pepper, constant-time), KeyResolver, adapters de portas do routing (`routing_adapters.go`), `KeyRepo.AdjustAutoDisabled`, `KeyRepo.ApplyTestStatus` (única escrita `auto_disabled` sem data, usada pelo `no_plan`) | pgx/v5, golang-migrate |
+| `internal/adapters/store` | Implementações in-memory: LRU (com dirty-tracking + flush debounce 60s), afinidade (TTL 30min, LRU eviction), sessões (12h), rate-limit (x/time/rate), `MemoryQuotaView` (última leitura de cota por chave), IdentityDecryptor (dev) | domain, x/time |
+| `internal/adapters/providerquota` | Leitores HTTP da API de uso por host (`Registry` implementa `domain.QuotaReader`; tabela fixa `api.z.ai` → Z.ai, `api.kimi.com` → Kimi; `parse.go` decodificação defensiva: percentual, epoch/RFC3339, duração → janela normalizada; resposta real híbrida da Kimi; payload vazio e "no coding plan" classificados como `no_plan`) | domain, routing (`SanitizeUpstreamMessage`) |
 | `internal/adapters/crypto` | Envelope encryption AES-256-GCM: map KEK por `encryption_key_id` (rotação), formato `nonce‖ciphertext‖tag`, `LoadKEKFromFile` (32 bytes raw) | stdlib crypto |
 | `internal/adapters/security` | `SanitizingHandler` (slog): redação por nome de atributo + regexes de secrets (tokens sk-aipp, Bearer, AWS/Google keys, Authorization) | stdlib slog |
-| `migrations/` | Fonte de verdade do schema (4 pares up/down), embed.FS | golang-migrate |
+| `migrations/` | Fonte de verdade do schema (8 pares up/down), embed.FS | golang-migrate |
 | `web/` | Templates (8+ telas) + CSS ITCSS/BEM via embed.FS; JS libs via CDN com SRI | html/template |
 | `deploy/helm/ai-pool` | Chart completo: app Deployment, PostgreSQL StatefulSet nativo, migration Job hook, ESO, Ingress (annotations SSE), NetworkPolicy | Helm v3 |
 
@@ -113,7 +122,7 @@ sequenceDiagram
     loop até sucesso ou esgotamento
         FC->>E: ResolveKeyWithAffinity(model, convKey, exclude=triedKeys)
         E->>DB: reativação lazy de chaves expiradas +<br/>provider por model + chaves usable
-        E->>E: afinidade? → senão LRU (PickLeastUsed) → decrypt AES-GCM
+        E->>E: afinidade? → senão folga da cota em memória (RF-16) → LRU (PickLeastUsed) → decrypt AES-GCM
         FC->>U: request (auth trocada, body ORIGINAL, UA override)
         alt 2xx
             U-->>C: resposta (copy ou streaming SSE; commit)
@@ -124,11 +133,12 @@ sequenceDiagram
         else 401/403/429/5xx/rede (retryable)
             FC->>E: OnKeyFailed → AutoDisableManager.RecordError
             Note over E,DB: ≥5 erros/2min → CAS status=auto_disabled<br/>disabled_until = data parseada do erro<br/>ou backoff crescente (1m→24h)
+            Note over E: após o CAS vencer: leitura da cota em segundo plano (§4)<br/>troca a data provisória pela renovação real (RF-15)
             FC->>FC: triedKeys += key; backoff full-jitter; próxima chave
         end
     end
     UC-->>DB: batch insert usage_logs (async; falha → dead-letter)
-    Note over DB: RollupJob (1min) agrega usage_logs → usage_rollups<br/>ReactivationScheduler (30s) reativa chaves cujo disabled_until passou
+    Note over DB: RollupJob (1min) agrega usage_logs → usage_rollups<br/>ReactivationScheduler (30s) reativa chaves cujo disabled_until passou<br/>Quota Poller (AIPP_QUOTA_POLL_INTERVAL, 5m) relê a cota de cada chave,<br/>alimenta a view e desativa a chave com janela esgotada (§4)
 ```
 
 Invariantes importantes:
@@ -138,13 +148,120 @@ Invariantes importantes:
   erro posterior é terminal (`ErrFailoverAborted`).
 - **Erros do provedor não-2xx são repassados no formato original**; só erros do proxy usam o
   envelope OpenAI (`internal/adapters/httpserver/proxy/errors.go`).
-- Resposta traz header `X-Context-Cache: HIT|MISS` (afinidade vs LRU).
+- Resposta traz header `X-Context-Cache: HIT|MISS` (afinidade vs LRU/folga).
 - O flusher persiste `last_used_at` das chaves "dirty" no DB a cada 60s (debounce), e o boot
   faz seed do LRU a partir do DB — o ranking LRU sobrevive a restarts (main.go:699-728).
+- A escolha por folga não adiciona I/O ao hot path: é uma consulta a mapa em memória
+  (`MemoryQuotaView`); a leitura no provedor acontece só fora do request (§4).
 
-## 4. Persistência
+## 4. Subsistema de cota real dos planos (RF-14 a RF-18, ADR-0019)
 
-Tabelas (migrations `202606252100` + 3 incrementais):
+Os planos Z.ai GLM Coding Plan e Kimi Code expõem uma **API de uso** autenticada pela própria
+chave do plano. O pool lê essa API e guarda a **última leitura de cada chave em memória**
+(`domain.QuotaView`); toda decisão de roteamento consulta só essa memória — nenhuma chamada de
+rede entra no caminho do request. Não há migration: só leitura de colunas existentes e um
+`UPDATE` novo (`KeyRepo.AdjustAutoDisabled`).
+
+**Componentes** (cada um atrás de uma porta mínima; tudo nil-safe e com interruptor):
+
+| Componente | Papel | Porta que satisfaz / consome |
+|---|---|---|
+| `internal/domain/quota.go` | Contrato puro: `QuotaSnapshot`/`QuotaWindow` (janelas `5h`/`weekly`/`monthly`/`other`, % usado, renovação, unidade), helpers (`IsFresh`, `MaxUsedPct`, `HeadroomPct`, `BlockedReset` = renovação mais tardia entre as janelas esgotadas), `QuotaError`/`QuotaErrorKind`, portas `QuotaReader` e `QuotaView` | — |
+| `internal/adapters/store/quota_view.go` | `MemoryQuotaView`: `map[ID]QuotaSnapshot` sob `RWMutex`; `Put` só substitui por leitura mais recente | implementa `domain.QuotaView` |
+| `internal/adapters/providerquota` | `Registry` (`domain.QuotaReader`): tabela FIXA host → URL de uso + interpretador (`zai.go`, `kimi.go`, helpers em `parse.go`); GET com `Authorization: Bearer`, corpo limitado, timeout por contexto, classificação das falhas; remove a chave de qualquer mensagem de erro | implementa `domain.QuotaReader` |
+| `internal/quota/service.go` | `Service`: chave → provedor → `Supports`? (senão `not_supported`, sem decifrar nem rede) → `Decrypt` (zeroiza) → `ReadQuota` com timeout → carimba `KeyID/ProviderID/ReadAt` → `view.Put` → `aipp_quota_reads_total`; `GetKeyQuota` reaproveita a leitura por `SnapshotTTL`; `force` ignora a view | consome `KeySource`, `ProviderSource`, `domain.KeyDecryptor`, `domain.QuotaReader`, `domain.QuotaView` |
+| `internal/quota/resolver.go` | `Resolver`: leitura nova → `BlockedReset`; falha = `ok=false` | implementa `routing.QuotaResetResolver` |
+| `internal/routing/quota_unlock.go` | `QuotaUnlockCorrector`: depois de uma desativação por cota, agenda (sem esperar, semáforo de 16, `WithoutCancel` + timeout) a resolução e ajusta a data/motivo; auditoria `provider_key.quota_adjust` (`trigger: quota_api`) | consome `QuotaResetResolver`, `QuotaAdjuster`, `KeyTransitionAuditor` |
+| `internal/quota/poller.go` | `Poller`: tarefa periódica (primeira rodada imediata + ticker) que relê a cota de todas as chaves elegíveis, alimenta a view, desativa a chave ativa com janela esgotada (ajuste idempotente: motivo já `quota_exceeded` e data igual à renovação ±1 s → sem gravação nem evento) e tira a chave sem plano (`no_plan`, 2 leituras consecutivas em memória, `disabled_until` NULL — inclusive **convertendo** a auto-desativada por cota/espera com retorno agendado, idempotente, `WithPollerNoPlanDisable`); auditoria com `trigger: quota_poll` | consome `*Service`, `KeySource`, `ProviderSource`, `PollerDeps` (`TransitionToAutoDisabled`, `AdjustAutoDisabled`, `ApplyTestStatus`), `domain.LRUStore`, `KeyTransitionAuditor` |
+
+**Fluxos:**
+
+1. **Painel → serviço.** Cada cartão de `/web/admin/keys` pede `GET /web/admin/keys/{id}/quota`
+   (`hx-trigger="load"`; `?refresh=1` força leitura nova). O handler (`admin/key_quota.go`,
+   porta `KeyQuotaService`) chama `GetKeyQuota`, que devolve a leitura da view se mais nova que
+   `SnapshotTTL` — senão lê de novo no provedor — e renderiza `partials/key_quota.html` como
+   fragmento. Erros viram texto claro dentro do fragmento, nunca 0%; só no erro do provedor o
+   texto carrega o motivo informado por ele (mensagem já sanitizada e sem a chave, truncada em
+   80 runas — ex.: "erro do provedor: Service Unavailable"), o `no_plan` tem texto próprio
+   ("sem plano de código ativo no provedor") e cada erro tem tom (`warning` = pede ação;
+   `muted` = sem leitura, nada a fazer). O bloco traz **uma linha compacta por janela** (rótulo
+   · barra curta, até 12 rem · percentual arredondado a uma casa com `role="meter"` · selo
+   "esgotada" · detalhe), com faixas de cor (normal < 70%, atenção ≥ 70%, crítica ≥ 95%,
+   "esgotada" ≥ 100%), o cartão mostra a data de retorno em destaque e o motivo em PT-BR
+   (`keyDisabledReasonLabel`), e a legenda "Estados" fica numa linha única quebrável
+   (`.c-key-legend`); "Atualizar cotas" relê todas (`?refresh=1`) e "Testar todas" faz a página
+   voltar com a cota nova (flag em `sessionStorage`).
+2. **Poller → view.** A cada `AIPP_QUOTA_POLL_INTERVAL` o `Poller` lista as chaves da
+   organização, pula `manual_disabled`, provedores inativos e sem leitor, e lê as demais com
+   até `AIPP_QUOTA_POLL_CONCURRENCY` em paralelo (cada leitura também conta na métrica).
+3. **Escolha → view (sem I/O).** Em sessão nova, o `RoutingEngine` (`SetQuotaView`) classifica
+   as candidatas pela leitura fresca: cheias (≥ `AIPP_QUOTA_SELECT_SKIP_PCT`) ficam fora; entre
+   as abertas ganha a de maior folga, com o LRU como desempate e plano B. Afinidade não é
+   afetada. Se todas constarem cheias, o filtro é ignorado.
+4. **Desativação → leitura em segundo plano.** `AutoDisableManager.RecordError` (e o 429 do
+   teste de chaves, via `admin.QuotaUnlockScheduler`) chama `Schedule` depois que o CAS vence;
+   a data provisória fica valendo até o corretor trocá-la pela renovação real. Nada disso
+   atrasa ou altera a resposta ao cliente.
+
+**Conta sem plano de código (RF-18, #60):** a leitura classificada `no_plan`
+(`domain.QuotaErrNoPlan` — Z.ai: envelope 200 `code:500` com msg "…coding plan"; Kimi: corpo
+vazio `{}`) é a única que desativa uma chave. Na **segunda leitura consecutiva** de chave ativa
+(contador em memória, zerado por qualquer outro resultado e perdido no restart), o `Poller`
+grava `auto_disabled` + `no_plan` + `disabled_until` NULL via `ApplyTestStatus(ok=false, até
+nil)` — nem o agendador nem a reativação lazy a devolvem. Como `ApplyTestStatus` não tem CAS,
+a chave é **recarregada antes de gravar** e só segue se ainda estiver ativa (encurta, sem
+eliminar, a janela de corrida com um disable manual — limitação documentada em `disableNoPlan`).
+O interruptor `AIPP_QUOTA_NO_PLAN_DISABLE` chega por `WithPollerNoPlanDisable` e desliga só a
+desativação automática. A **mesma contagem** converte a chave já `auto_disabled` por
+`quota_exceeded` ou `parse_failed_retry` com retorno agendado: na segunda leitura `no_plan`
+consecutiva ela vira `no_plan` com `disabled_until` NULL — o agendador olha só a data e a
+devolveria ao pool sem plano (visto ao vivo nas chaves Z.ai 4, 5 e 15); a conversão é
+idempotente (quem já está `no_plan` não é tocada) e a auditoria leva motivo e data anteriores.
+As **guardas de ativação** ficam no admin (`providers.go` e
+`key_tester.go`), todas com leitura forçada (`force=true`) e só barrando o `no_plan` positivo:
+force-enable recusado com 409 + envelope `no_plan`; teste de chave cujo 200 ativaria mantém
+`auto_disabled` + `no_plan` (auditoria `provider_key.test_disable`, `trigger: quota_read`);
+cadastro registra a chave já desativada (auditoria `provider_key.auto_disable`,
+`trigger: key_create`). O plano voltando, o `Poller` ajusta a data para agora e o agendador a
+devolve; com a janela esgotada, vira `quota_exceeded` com a renovação real. A migration
+`202612141400_add_key_disabled_reason_no_plan.{up,down}.sql` amplia o CHECK de
+`provider_keys.disabled_reason` para aceitar `no_plan` (down reclassifica como `auth_failed`).
+
+**Wiring (`cmd/aipp/main.go`):** bloco `// === Cota real dos planos (épico #38) ===` cria
+`MemoryQuotaView`, `providerquota.NewRegistry(upstreamClient, WithLogger(logger),
+WithTimeout(cfg.QuotaReadTimeout))` e `quota.NewService` (repositórios
+próprios sobre o pool + `buildDecryptor`); `// === Desbloqueio pela leitura (RF-15, #40) ===`
+cria o `QuotaUnlockCorrector` (`quota.NewResolver` + `KeyRepo` + auditoria) só com DB,
+interruptor ligado e serviço; `buildRoutingEngine(cfg, logger, pool, quotaUnlock)` recebe o
+corretor e devolve `(engine, scheduler, lruStore, cancel)`; em seguida o `(#41)` liga
+`engine.SetQuotaView(quotaView, QuotaSelectSkipPct, QuotaSnapshotTTL)` e o `(#42)` monta o
+`quota.NewPoller` com o `lruStore` devolvido, iniciado com contexto próprio e cancelado no
+shutdown. O admin recebe `SetKeyQuotaService` e `SetQuotaUnlockCorrector`. Sem DB, nada disso
+é montado.
+
+**Interruptores e métricas:**
+
+| Variável | Default | Efeito |
+|---|---|---|
+| `AIPP_QUOTA_READ_TIMEOUT` | `8s` | tempo máximo de cada leitura — chega ao `Service`, ao `Registry` (`WithTimeout`) e à resolução do corretor |
+| `AIPP_QUOTA_SNAPSHOT_TTL` | `15m` | idade máxima de uma leitura reaproveitada (painel e escolha de chave) |
+| `AIPP_QUOTA_UNLOCK_ENABLED` | `true` | corretor da data de desbloqueio (RF-15) |
+| `AIPP_QUOTA_SELECT_ENABLED` | `true` | escolha por folga em sessão nova (RF-16) |
+| `AIPP_QUOTA_SELECT_SKIP_PCT` | `100` | % usado a partir do qual a chave é "cheia" (50..100) |
+| `AIPP_QUOTA_POLL_INTERVAL` | `5m` | intervalo do poller; `0` desliga |
+| `AIPP_QUOTA_POLL_CONCURRENCY` | `4` | leituras em paralelo por rodada (≥ 1 com o poller ligado) |
+| `AIPP_QUOTA_NO_PLAN_DISABLE` | `true` | desativação automática da chave sem plano (2 leituras `no_plan` consecutivas); as guardas de ativação continuam |
+
+Métricas: `aipp_quota_reads_total{source,result}` (fonte `zai|kimi|unknown`; resultado `ok`
+ou a classe do erro — `not_supported`, `auth_failed`, `provider_error`, `malformed_response`,
+`network_error`, `no_plan` — uma por tentativa, de qualquer origem) e `aipp_quota_poll_disables_total`
+(uma por desativação antecipada por janela esgotada, ao lado de `aipp_keys_disabled_total{reason="auto"}`;
+a desativação por `no_plan` conta só nesta última). Logs só
+com `key_id`, host, tipo de erro e duração — nunca a chave, a URL ou o corpo.
+
+## 5. Persistência
+
+Tabelas (migrations `202606252100` + 7 incrementais):
 
 | Tabela | Papel | Notas |
 |---|---|---|
@@ -152,7 +269,7 @@ Tabelas (migrations `202606252100` + 3 incrementais):
 | `users` | usuários admin/user | Argon2id; soft-disable (`status`+`disabled_at`); sem DELETE físico |
 | `api_tokens` | tokens `sk-aipp-[key_id8]-[secret48]` | só `key_id` + `token_hmac` (HMAC-SHA256+pepper); partial unique index por `key_id` entre ativos |
 | `providers` | provedores LLM | `base_url` validada por SSRF guard; `api_spec` pavimenta parsers |
-| `provider_keys` | chaves de provedores (ativo mais sensível) | `encrypted_value` AES-256-GCM; máquina de estados `enabled/auto_disabled/manual_disabled`; `disabled_until`, contadores de erro, `version` (lock otimista) |
+| `provider_keys` | chaves de provedores (ativo mais sensível) | `encrypted_value` AES-256-GCM; máquina de estados `enabled/auto_disabled/manual_disabled`; `disabled_until` (NULL quando não há retorno agendado: manual, `auth_failed`, `no_plan`), contadores de erro, `version` (lock otimista); CHECK `disabled_reason` inclui `no_plan` (migration 202612141400) |
 | `models` | modelos por provedor | `context_window`, `output_limit`, `modalities`, `model_aliases`/`model_pricing` JSONB |
 | `rate_limits` | **configuração** de rate limit | contagem fica em memória (x/time/rate), nunca no DB por request |
 | `usage_logs` | log por requisição | **PARTITION BY RANGE (created_at)**, mensal |
@@ -172,7 +289,7 @@ Sem partição futura, inserts do mês seguinte caem na DEFAULT (não falham, ma
 agora (upsert idempotente, então a hora corrente é atualizada incrementalmente para o
 dashboard/"meu uso" ver dados recentes).
 
-## 5. Cross-cutting
+## 6. Cross-cutting
 
 - **Criptografia envelope (KEK):** `provider_keys.encrypted_value` = `nonce(12)‖ciphertext‖tag`
   AES-256-GCM. KEK de 32 bytes raw carregada de arquivo (`KEK_PATH`, montado readOnly via
@@ -193,14 +310,15 @@ dashboard/"meu uso" ver dados recentes).
   (redação por nome de atributo e por regex — `sk-aipp-*`, Bearer, Authorization etc.).
   Métricas Prometheus sempre instrumentadas (`aipp_proxy_requests_total`,
   `aipp_proxy_request_duration_seconds`, `aipp_failover_attempts_total`, `aipp_tokens_total`,
-  `aipp_keys_disabled_total`, `aipp_key_reactivations_total`); endpoint `/metrics` **gateado**
+  `aipp_keys_disabled_total`, `aipp_key_reactivations_total`, `aipp_quota_reads_total`,
+  `aipp_quota_poll_disables_total`); endpoint `/metrics` **gateado**
   por `ENABLE_METRICS` (default false). Helpers públicos com sanitizers de label
   (`unknown` para vazio) evitam explosão de cardinalidade.
 - **SSRF guard:** `domain.ValidateProviderURL` no cadastro de providers — scheme http(s),
   blocklist de loopback/RFC1918/link-local (inclui 169.254.169.254)/multicast; resolve DNS e
   rejeita se **qualquer** IP for bloqueado. Em prod `http://` é proibido (config.Validate).
 
-## 6. Deploy
+## 7. Deploy
 
 - **Dockerfile multi-stage:** builder `golang:1.26.6-alpine` (cache de `go mod download`,
   `CGO_ENABLED=0`, `-trimpath -ldflags "-s -w"`) → runtime `gcr.io/distroless/base-debian12:nonroot`
@@ -221,14 +339,14 @@ dashboard/"meu uso" ver dados recentes).
   e concurrency-safe). Falha no Job marca o release como FAILED. Em `DEV_MODE=true` as
   migrations rodam no startup do app (dev apenas). Bootstrap admin via CLI
   `aipp --bootstrap-admin-username=...` (idempotente, senha ≥12 chars, env preferida a flag).
-- **CronJob de partições: NÃO EXISTE** — dívida operacional crítica (ver §7).
+- **CronJob de partições: NÃO EXISTE** — dívida operacional crítica (ver §8).
 - **CI (`.github/workflows/ci.yml`):** gates lint-test (vet, gofmt, test -race), security
   (gosec, govulncheck), docker (build + trivy HIGH/CRITICAL), helm (lint + template em 2
   cenários) → release para GHCR (`ghcr.io/hacklabr/ai-pool`) via OIDC (push main = tag
   sha-curto; tag `v*` = semver + latest) → deploy-dev (main) / deploy-prod (tags) via
   `helm upgrade --install`.
 
-## 7. Pontos de atenção / dívidas técnicas
+## 8. Pontos de atenção / dívidas técnicas
 
 1. **Gestão de partições ausente (crítico).** Sem CronJob/job de pré-criação nem retenção:
    `internal/adapters/postgres/usage_repo.go:687-695` (stubs `EnsureFuturePartitions`,
@@ -264,8 +382,11 @@ dashboard/"meu uso" ver dados recentes).
     futura teria que atualizar ambas.
 11. **Perda silenciosa aceita em dead-letter.** Se o InsertDeadLetter também falha, o erro é
     descartado (`_ = dlErr`, usage/collector.go:179-183).
-12. **Estado volátil por design (single-réplica).** LRU, afinidade, sessões e rate-limits se
-    perdem em restart (LRU mitigado por seed/flusher; sessões exigem re-login; contadores do
-    auto-disable zeram). ROADMAP prevê Redis (Opção B) para ≥2 réplicas.
+12. **Estado volátil por design (single-réplica).** LRU, afinidade, sessões, rate-limits, a
+    view de cota e a contagem de leituras `no_plan` do poller se perdem em restart (LRU mitigado
+    por seed/flusher; sessões exigem re-login; contadores do auto-disable zeram; a view de cota
+    nasce vazia e é populada na primeira rodada do poller, imediata após o boot — até lá o painel
+    lê sob demanda e a escolha de chave cai no LRU; a chave sem plano precisa de mais duas
+    rodadas para sair do pool). ROADMAP prevê Redis (Opção B) para ≥2 réplicas.
 13. **Comentários mistos em chinês** em `cmd/aipp/main.go:337` e
     `internal/routing/auto_disable.go:36` — resíduo de geração, fora do padrão PT-BR.

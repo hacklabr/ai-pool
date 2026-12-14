@@ -7,13 +7,13 @@
 minimal
 
 ## Requirements introduced
-- RF-14 — A tabela de usuários do painel admin exibe, por usuário, os tokens
+- RF-19 — A tabela de usuários do painel admin exibe, por usuário, os tokens
   utilizados nas últimas 24h, nos últimos 7 dias e nos últimos 30 dias (janelas
   móveis terminando agora; tokens = prompt + completion), e permite ordenar por
   qualquer coluna da tabela (ordem padrão: Usuário A→Z; ordem visível na URL).
 
 ## Requirements changed
-- (nenhuma) — RF-05 (Painel admin) permanece como está; RF-14 é adição.
+- (nenhuma) — RF-05 (Painel admin) permanece como está; RF-19 é adição.
 
 ## Requirements discontinued
 - (nenhum)

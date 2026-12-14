@@ -9,7 +9,7 @@ import (
 )
 
 // =============================================================================
-// Testes da ordenação da tabela de usuários (issue #59, RF-14).
+// Testes da ordenação da tabela de usuários (issue #59, RF-19).
 //
 // Cobre: parse de ?sort=&order= (padrão, inválidos, case, whitelist), o
 // comparador por coluna (NULL de last_login por último nas duas direções,

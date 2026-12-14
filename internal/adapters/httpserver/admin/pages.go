@@ -222,7 +222,7 @@ type usersContent struct {
 // handlePageAdminUsers renderiza a gestão de usuários (CRUD admin).
 //
 // Lista todos os usuários da org (sem password_hash) com os tokens 24h/7d/30d
-// de cada um (issue #59, RF-14), ordenados pela URL (?sort=&order=; padrão
+// de cada um (issue #59, RF-19), ordenados pela URL (?sort=&order=; padrão
 // Usuário A→Z). Inline edit via HTMX: PATCH /api/web/admin/users/{id}/status
 // para habilitar/desabilitar. Criação via modal HTMX: POST /api/web/admin/users.
 func (a *App) handlePageAdminUsers(w http.ResponseWriter, r *http.Request) {
@@ -255,7 +255,7 @@ func (a *App) handlePageAdminUsers(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Tokens 24h/7d/30d por usuário em UMA query agregada (issue #59, RF-14).
+	// Tokens 24h/7d/30d por usuário em UMA query agregada (issue #59, RF-19).
 	// Tolerante: repo ausente ou erro de DB → zeros, sem 500 (padrão das
 	// outras páginas). Usuário fora do mapa fica em zero.
 	if a.usageRepo != nil && len(content.Users) > 0 {

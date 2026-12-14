@@ -110,7 +110,7 @@ func TestUsageLogRepo_QueryKeyUsageInWindow(t *testing.T) {
 }
 
 // TestUsageLogRepo_QueryUserTokenWindows valida as três janelas móveis de
-// tokens por usuário em UMA query (issue #59, RF-14): 24h ⊂ 7d ⊂ 30d com
+// tokens por usuário em UMA query (issue #59, RF-19): 24h ⊂ 7d ⊂ 30d com
 // valores distintos por janela, limite exclusivo em now, COALESCE por linha
 // (prompt NULL), isolamento por org e ausência do mapa para quem não tem uso
 // nas janelas. Requer AIPP_TEST_DB.

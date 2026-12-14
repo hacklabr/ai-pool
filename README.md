@@ -145,6 +145,54 @@ medição observada, e o dashboard admin mostra **uso do plano por ciclo,
 calibração empírica do denominador e subutilização** — na prática, quanto de
 cota contratada está sobrando.
 
+A **cota real** também vem do provedor: para os planos Z.ai GLM Coding Plan e
+Kimi Code, o pool consulta a API de uso com a própria chave de cada plano e
+mostra, no cartão de cada chave da tela de chaves, o bloco "cota no provedor" —
+as janelas que o provedor informar (nos planos do pool, 5h e semanal) com o %
+usado em destaque e barra de medição com faixas de cor (atenção a partir de
+70%, crítica a partir de 95%, "esgotada" a partir de 100%), quando renova, o
+nome do plano e o horário da leitura, carregado sob demanda. O botão
+"Atualizar cotas" relê a cota de todas as chaves sem testar conexões, e
+"Testar todas" faz a página voltar já com a cota nova. Falhas aparecem como
+texto (provedor sem leitura, autenticação recusada, sem plano de código ativo
+no provedor, erro do provedor — com o motivo informado por ele —, resposta
+não reconhecida, rede), nunca como 0%. A última leitura de cada chave fica em
+memória e é reaproveitada por até `AIPP_QUOTA_SNAPSHOT_TTL` (15m por padrão);
+cada consulta tem no máximo `AIPP_QUOTA_READ_TIMEOUT` (8s por padrão). A
+estimativa local do ciclo continua como plano B para provedores sem leitura.
+
+A mesma leitura alimenta três comportamentos do pool, sempre com o
+comportamento anterior como plano B:
+
+- **Desbloqueio.** Depois de uma desativação por cota (auto-disable ou teste
+  de chaves com 429), a data de desbloqueio gravada é provisória (texto do
+  erro ou espera progressiva) e é corrigida em segundo plano pela renovação
+  real da janela esgotada, lida na mesma API. A leitura vence o texto do
+  erro, que vence a espera; várias janelas esgotadas → vale a renovação mais
+  tardia; data no passado ou acima de 35 dias é ignorada, e falha na leitura
+  mantém a data provisória. `AIPP_QUOTA_UNLOCK_ENABLED` (`true` por padrão)
+  desliga o comportamento.
+- **Escolha de chave.** Sessão **nova** vai para a chave de mais folga, com o
+  LRU como desempate e plano B; sessão em andamento continua na mesma chave.
+  Liga-se por `AIPP_QUOTA_SELECT_ENABLED` (ligada por padrão) e o corte de
+  "chave cheia" ajusta-se com `AIPP_QUOTA_SELECT_SKIP_PCT` (100 por padrão;
+  50..100).
+- **Desativação antecipada.** Uma tarefa periódica
+  (`AIPP_QUOTA_POLL_INTERVAL`, 5m por padrão; `0` desliga) relê a cota de
+  cada chave de provedor com leitor, com até `AIPP_QUOTA_POLL_CONCURRENCY`
+  leituras em paralelo (4 por padrão), e tira do pool, antes do primeiro
+  erro, a chave ativa cuja janela estourou — a data de desbloqueio é a
+  renovação real informada pelo provedor. Chave já desativada por cota tem a
+  data corrigida quando a janela renova; leitura recusada ou falha nunca muda
+  o estado de uma chave.
+
+E a mesma tarefa tira do pool, **sem data de retorno agendado**, a chave cuja
+conta não tem plano de código ativo no provedor (duas leituras consecutivas de
+`no_plan`) e a devolve quando o plano volta. `AIPP_QUOTA_NO_PLAN_DISABLE`
+(`true` por padrão) desliga essa desativação automática; reativação manual
+(recusada), teste de chave (não reativa) e cadastro (a chave nasce desativada)
+continuam barrando a ativação de uma chave que o provedor diz não ter plano.
+
 ---
 
 ## Como instalar
