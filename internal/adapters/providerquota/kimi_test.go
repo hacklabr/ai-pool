@@ -251,7 +251,7 @@ func TestParseKimi_PayloadVazio(t *testing.T) {
 		`{"usage":{"resetTime":null},"limits":[]}`,
 	} {
 		snap, err := parseKimi(http.StatusOK, []byte(body))
-		assertQuotaError(t, snap, err, domain.QuotaErrProvider, "kimi", http.StatusOK, "empty usage payload")
+		assertQuotaError(t, snap, err, domain.QuotaErrProvider, "kimi", http.StatusOK, "resposta vazia do provedor (conta sem plano de código?)")
 	}
 }
 
@@ -272,7 +272,7 @@ func TestParseKimi_ErroNoCorpo200(t *testing.T) {
 		{"cota do provedor", `{"error":{"message":"Insufficient quota","type":"insufficient_quota"}}`, domain.QuotaErrProvider, "Insufficient quota"},
 		{"token como unidade não é credencial", `{"error":{"message":"token limit exceeded","type":"rate_limit"}}`, domain.QuotaErrProvider, "token limit exceeded"},
 		{"sem message: o objeto é a mensagem", `{"error":{"type":"server_error","code":500}}`, domain.QuotaErrProvider, `{"code":500,"type":"server_error"}`},
-		{"erro não é texto nem objeto", `{"error":42}`, domain.QuotaErrProvider, "usage api error"},
+		{"erro não é texto nem objeto", `{"error":42}`, domain.QuotaErrProvider, "erro da API de uso do provedor"},
 		{"erro nulo não é erro", `{"error":null,"usage":{"limit":"1","used":"1"}}`, "", ""},
 	}
 	for _, c := range cases {
@@ -311,7 +311,7 @@ func TestParseKimi_RespostasReais(t *testing.T) {
 
 	// Chave sem plano de código: `{}` → provider_error com a mensagem nossa.
 	snap, err = parseKimi(http.StatusOK, []byte(`{}`))
-	assertQuotaError(t, snap, err, domain.QuotaErrProvider, "kimi", http.StatusOK, "empty usage payload")
+	assertQuotaError(t, snap, err, domain.QuotaErrProvider, "kimi", http.StatusOK, "resposta vazia do provedor (conta sem plano de código?)")
 }
 
 func TestParseKimi_Malformed(t *testing.T) {
@@ -335,7 +335,7 @@ func TestParseKimi_Malformed(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			snap, err := parseKimi(http.StatusOK, []byte(c.body))
-			assertQuotaError(t, snap, err, domain.QuotaErrMalformed, "kimi", http.StatusOK, "no readable quota window in usage response")
+			assertQuotaError(t, snap, err, domain.QuotaErrMalformed, "kimi", http.StatusOK, "resposta da API de uso sem janela de cota legível")
 		})
 	}
 }

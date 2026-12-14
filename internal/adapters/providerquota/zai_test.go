@@ -260,16 +260,19 @@ func TestParseZai_FalhaNoEnvelope(t *testing.T) {
 		{"code 1004", `{"code":1004,"msg":"invalid","success":false}`, domain.QuotaErrAuthFailed, "invalid"},
 		{"code como texto", `{"code":"1002","msg":"expired","success":false}`, domain.QuotaErrAuthFailed, "expired"},
 		{"code 401 no corpo: token expirado (referência Zhipu)", `{"code":401,"msg":"令牌已过期或验证不正确","success":false}`, domain.QuotaErrAuthFailed, "令牌已过期或验证不正确"},
+		{"sem plano de código (resposta real, code 500)", zaiRealNoPlanFixture, domain.QuotaErrProvider, "conta sem plano de código no provedor"},
+		{"sem plano de código: msg em inglês, sem diferenciar maiúsculas", `{"code":500,"msg":"No Coding Plan found for this account","success":false}`, domain.QuotaErrProvider, "conta sem plano de código no provedor"},
+		{"coding sem plan não é o caso sem plano", `{"code":500,"msg":"coding quota exceeded","success":false}`, domain.QuotaErrProvider, "coding quota exceeded"},
 		{"code 403 no corpo", `{"code":403,"msg":"forbidden","success":false}`, domain.QuotaErrAuthFailed, "forbidden"},
 		{"código desconhecido", `{"code":500,"msg":"internal error","success":false}`, domain.QuotaErrProvider, "internal error"},
 		{"code 200 com success:false", `{"code":200,"msg":"odd","success":false}`, domain.QuotaErrProvider, "odd"},
-		{"código desconhecido sem msg", `{"code":500,"success":false}`, domain.QuotaErrProvider, "usage api error 500"},
-		{"1001 sem msg", `{"code":1001,"success":false}`, domain.QuotaErrAuthFailed, "usage api error 1001"},
-		{"sem code nem msg", `{"success":false}`, domain.QuotaErrProvider, "usage api error"},
+		{"código desconhecido sem msg", `{"code":500,"success":false}`, domain.QuotaErrProvider, "erro da API de uso do provedor (código 500)"},
+		{"1001 sem msg", `{"code":1001,"success":false}`, domain.QuotaErrAuthFailed, "erro da API de uso do provedor (código 1001)"},
+		{"sem code nem msg", `{"success":false}`, domain.QuotaErrProvider, "erro da API de uso do provedor"},
 		{"code ≠ 200 sem success (regra da referência)", `{"code":500,"msg":"db down","data":null}`, domain.QuotaErrProvider, "db down"},
 		{"code 1001 sem success", `{"code":1001,"msg":"no header"}`, domain.QuotaErrAuthFailed, "no header"},
-		{"msg não é texto", `{"code":500,"msg":42,"success":false}`, domain.QuotaErrProvider, "usage api error 500"},
-		{"msg vazia", `{"code":500,"msg":"   ","success":false}`, domain.QuotaErrProvider, "usage api error 500"},
+		{"msg não é texto", `{"code":500,"msg":42,"success":false}`, domain.QuotaErrProvider, "erro da API de uso do provedor (código 500)"},
+		{"msg vazia", `{"code":500,"msg":"   ","success":false}`, domain.QuotaErrProvider, "erro da API de uso do provedor (código 500)"},
 		{"msg com quebras de linha", "{\"code\":500,\"msg\":\"linha 1\\n\\tlinha 2\",\"success\":false}", domain.QuotaErrProvider, "linha 1 linha 2"},
 		{"msg longa é truncada", `{"code":500,"msg":"` + strings.Repeat("x", 300) + `","success":false}`, domain.QuotaErrProvider, strings.Repeat("x", 200) + "..."},
 	}
@@ -282,7 +285,7 @@ func TestParseZai_FalhaNoEnvelope(t *testing.T) {
 	// A falha no envelope vem antes da leitura das janelas: um corpo com
 	// success:false e limits válidos é erro, não fotografia.
 	_, err := parseZai(http.StatusOK, []byte(`{"code":1001,"success":false,"data":{"limits":[{"type":"TIME_LIMIT"}]}}`))
-	assertQuotaError(t, nil, err, domain.QuotaErrAuthFailed, "zai", http.StatusOK, "usage api error 1001")
+	assertQuotaError(t, nil, err, domain.QuotaErrAuthFailed, "zai", http.StatusOK, "erro da API de uso do provedor (código 1001)")
 }
 
 func TestParseZai_EnvelopeSemFalha(t *testing.T) {
@@ -317,7 +320,8 @@ const zaiRealWorkingFixture = `{"code":200,"msg":"Operation successful","data":{
 // zaiRealNoPlanFixture é a resposta real das chaves sem plano de código (ids
 // 4, 5 e 15 do ambiente de integração): HTTP 200 com code 500 e
 // "当前用户不存在coding plan" (o usuário não tem coding plan). A chave é
-// válida — não é auth_failed —, mas não há cota para ler.
+// válida — não é auth_failed —, mas não há cota para ler; a msg vira texto
+// nosso em PT-BR (zaiMsgNoCodingPlan).
 const zaiRealNoPlanFixture = `{"code":500,"msg":"当前用户不存在coding plan","success":false}`
 
 // TestParseZai_RespostasReais: as duas formas reais do endpoint (estrutura
@@ -340,7 +344,7 @@ func TestParseZai_RespostasReais(t *testing.T) {
 	// Sem plano de código: provider_error com a mensagem do provedor
 	// preservada para o painel — a chave autentica, a conta não tem plano.
 	snap, err = parseZai(http.StatusOK, []byte(zaiRealNoPlanFixture))
-	assertQuotaError(t, snap, err, domain.QuotaErrProvider, "zai", http.StatusOK, "当前用户不存在coding plan")
+	assertQuotaError(t, snap, err, domain.QuotaErrProvider, "zai", http.StatusOK, "conta sem plano de código no provedor")
 }
 
 func TestParseZai_Malformed(t *testing.T) {
@@ -372,7 +376,7 @@ func TestParseZai_Malformed(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			snap, err := parseZai(http.StatusOK, []byte(c.body))
-			assertQuotaError(t, snap, err, domain.QuotaErrMalformed, "zai", http.StatusOK, "no readable quota window in usage response")
+			assertQuotaError(t, snap, err, domain.QuotaErrMalformed, "zai", http.StatusOK, "resposta da API de uso sem janela de cota legível")
 		})
 	}
 }

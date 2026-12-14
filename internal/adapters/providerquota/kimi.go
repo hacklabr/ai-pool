@@ -55,9 +55,10 @@ const (
 	kimiDaySeconds    = 24 * 3600
 	kimiWeeklyLabel   = "semanal"
 
-	// kimiMsgEmptyPayload é a mensagem do erro de payload vazio (o provedor
-	// não mandou mensagem nenhuma — o texto é nosso).
-	kimiMsgEmptyPayload = "empty usage payload"
+	// kimiMsgEmptyPayload é a mensagem do erro de payload vazio: o provedor
+	// não mandou mensagem nenhuma, o texto é nosso — e vai para o painel, por
+	// isso em PT-BR.
+	kimiMsgEmptyPayload = "resposta vazia do provedor (conta sem plano de código?)"
 )
 
 // reKimiAuthError casa o vocabulário de credencial no erro entregue no corpo
@@ -159,7 +160,7 @@ func kimiErrorMessage(raw any) string {
 			return routing.SanitizeUpstreamMessage(b)
 		}
 	}
-	return "usage api error"
+	return "erro da API de uso do provedor"
 }
 
 // kimiIsAuthError reporta se o campo error fala de credencial/permissão —
