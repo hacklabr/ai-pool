@@ -1,4 +1,4 @@
-# Scope of round R15 — Tokens 24h/7d/30d na tabela de usuários, com ordenação
+# Scope of round R16 — Tokens 24h/7d/30d na tabela de usuários, com ordenação
 
 > Epic: #59 · Variant: Minimal · 2026-12-14 · Origem: texto livre (@rafaelchavesfreitas,
 > sessão Maestra em modo direto).
@@ -42,3 +42,4 @@ Espelhados na issue #59 (lista "Acceptance criteria" da camada de execução).
 - **Ordenação no servidor via URL** (`?sort=&order=`), sem JavaScript obrigatório —
   coerente com o painel server-rendered; links puros e estado compartilhável.
 - **Sem consulta por usuário (N+1)**: uma única consulta agregada por carga de página.
+- **Rodada renumerada R15→R16** (2026-12-14): a main recebeu a rodada R15 de #44 (PR #57) durante a execução desta; pela regra do fluxo (colisão de rodadas paralelas → incrementa a mais recente e re-anuncia), esta vira R16. As mensagens dos 3 primeiros commits citam R15; histórico preservado para manter estáveis os hashes já citados no veredito da issue #59.
