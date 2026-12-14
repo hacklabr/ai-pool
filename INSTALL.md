@@ -140,9 +140,11 @@ seus clientes (OpenAI-compatible) para `https://ia.hacklab.com.br`.
 
 O pool lê a cota real dos planos (Z.ai GLM Coding Plan, Kimi Code) na API de
 uso do provedor, com a própria chave de cada plano, e mostra a linha "cota no
-provedor" no cartão de cada chave. O chart usa os defaults; para ajustar, passe
-por `extraEnv` (tempos são Go durations — timeout e TTL > 0; o corte da
-escolha vai de 50..100):
+provedor" no cartão de cada chave. Uma tarefa periódica relê a cota de todas
+as chaves e desativa, antes do primeiro erro, a que estourou a janela. O chart
+usa os defaults; para ajustar, passe por `extraEnv` (tempos são Go durations
+— timeout e TTL > 0; o corte da escolha vai de 50..100;
+`AIPP_QUOTA_POLL_INTERVAL=0` desliga a tarefa periódica):
 
 | Variável | Default | Efeito |
 |---|---|---|
@@ -151,6 +153,8 @@ escolha vai de 50..100):
 | `AIPP_QUOTA_UNLOCK_ENABLED` | `true` | corrige em segundo plano a data de desbloqueio de uma chave desativada por cota (auto-disable e teste de chaves) pela renovação real lida no provedor |
 | `AIPP_QUOTA_SELECT_ENABLED` | `true` | sessão nova escolhe a chave com mais folga na leitura da cota; `false` = só LRU |
 | `AIPP_QUOTA_SELECT_SKIP_PCT` | `100` | percentual usado a partir do qual a chave fica fora da escolha de sessão nova (50..100) |
+| `AIPP_QUOTA_POLL_INTERVAL` | `5m` | intervalo da leitura periódica que desativa a chave com a janela estourada (`0` desliga) |
+| `AIPP_QUOTA_POLL_CONCURRENCY` | `4` | leituras em paralelo por rodada da tarefa periódica (>= 1 com a tarefa ligada) |
 
 `AIPP_QUOTA_SNAPSHOT_TTL` deve ser maior que o intervalo da leitura periódica (`AIPP_QUOTA_POLL_INTERVAL`), senão a leitura envelhece entre rodadas e a escolha de chave volta ao critério de menos usada recentemente.
 
