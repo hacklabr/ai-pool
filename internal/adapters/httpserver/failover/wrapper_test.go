@@ -125,9 +125,34 @@ func chunkedSSEHandler(w http.ResponseWriter, _ *http.Request) {
 	f.Flush()
 }
 
+// countingUsageCollector guarda os UsageEvent entregues ao Server, para
+// contar quantas linhas de uso UMA requisição produz.
+type countingUsageCollector struct {
+	mu     sync.Mutex
+	events []domain.UsageEvent
+}
+
+func (c *countingUsageCollector) Record(ev domain.UsageEvent) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.events = append(c.events, ev)
+	return true
+}
+
+func (c *countingUsageCollector) Start(context.Context) {}
+
+func (c *countingUsageCollector) Close() error { return nil }
+
+func (c *countingUsageCollector) snapshot() []domain.UsageEvent {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]domain.UsageEvent{}, c.events...)
+}
+
 // newProxyWithChain monta Server + ChainWrapper + FailoverChain reais com um
-// engine de duas chaves apontando para o upstream dado.
-func newProxyWithChain(t *testing.T, upstreamURL string) (*proxy.Server, *seqRoutingEngine, *config.Config) {
+// engine de duas chaves apontando para o upstream dado. O coletor de uso
+// devolvido recebe tudo que o wrapper registrar.
+func newProxyWithChain(t *testing.T, upstreamURL string) (*proxy.Server, *seqRoutingEngine, *config.Config, *countingUsageCollector) {
 	t.Helper()
 	cfg := &config.Config{
 		DevMode:                       true,
@@ -139,6 +164,8 @@ func newProxyWithChain(t *testing.T, upstreamURL string) (*proxy.Server, *seqRou
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	server := proxy.NewServer(cfg, logger, acceptAllValidator{}, unusedKeyResolver{}, http.DefaultClient)
+	usage := &countingUsageCollector{}
+	server.SetUsageCollector(usage)
 
 	newKey := func(id int64) *domain.KeyResolution {
 		return &domain.KeyResolution{
@@ -150,7 +177,7 @@ func newProxyWithChain(t *testing.T, upstreamURL string) (*proxy.Server, *seqRou
 	engine := &seqRoutingEngine{queue: []*domain.KeyResolution{newKey(1), newKey(2)}}
 	backoff := routing.BackoffConfig{Base: time.Millisecond, Cap: 5 * time.Millisecond}
 	server.SetFailoverChain(NewChainWrapper(engine, server, http.DefaultClient, backoff, logger))
-	return server, engine, cfg
+	return server, engine, cfg, usage
 }
 
 func streamRequest(ctx context.Context) *http.Request {
@@ -165,7 +192,10 @@ func streamRequest(ctx context.Context) *http.Request {
 // 2xx e trava sem enviar byte algum; o chain penaliza essa chave, tenta a
 // chave 2 e o cliente recebe a resposta dela — imediatamente após o
 // first-byte timeout, não após o overall timeout (que seria o efeito de um
-// drain do corpo pendurado) e não um 502.
+// drain do corpo pendurado) e não um 502. A requisição produz EXATAMENTE um
+// registro de uso (o da tentativa boa): a tentativa que falhou antes do
+// commit não entrega nada ao cliente e não pode gravar uma linha com
+// status_code=0.
 func TestChainWrapper_FailoverOnFirstByteTimeout(t *testing.T) {
 	var hits atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -177,7 +207,7 @@ func TestChainWrapper_FailoverOnFirstByteTimeout(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	server, engine, cfg := newProxyWithChain(t, upstream.URL)
+	server, engine, cfg, usage := newProxyWithChain(t, upstream.URL)
 	rec := httptest.NewRecorder()
 
 	start := time.Now()
@@ -206,12 +236,26 @@ func TestChainWrapper_FailoverOnFirstByteTimeout(t *testing.T) {
 	if succeeded != 2 {
 		t.Errorf("OnKeySucceeded = %v, want 2", succeeded)
 	}
+
+	// Uso: só a tentativa que respondeu ao cliente vira linha — nunca a
+	// tentativa pré-commit falha (status_code=0) nem as duas.
+	events := usage.snapshot()
+	if len(events) != 1 {
+		t.Fatalf("registros de uso = %d, want 1 (só a tentativa entregue); got %+v", len(events), events)
+	}
+	if sc := events[0].StatusCode; sc == nil || *sc != http.StatusOK {
+		t.Errorf("status_code do registro = %v, want 200", sc)
+	}
+	if events[0].KeyID != 2 {
+		t.Errorf("key_id do registro = %v, want 2 (chave que respondeu)", events[0].KeyID)
+	}
 }
 
 // TestChainWrapper_ClientCancelBeforeFirstChunkDoesNotPenalizeKey (#43,
 // RF-03): a chave responde 2xx e trava; o cliente desconecta antes do
 // primeiro chunk. O chain devolve context.Canceled SEM penalizar a chave e
-// SEM tentar a próxima; o proxy não escreve 502.
+// SEM tentar a próxima; o proxy não escreve 502; e nada foi entregue, então
+// nenhum uso é registrado.
 func TestChainWrapper_ClientCancelBeforeFirstChunkDoesNotPenalizeKey(t *testing.T) {
 	upstreamHit := make(chan struct{}, 1)
 	var hits atomic.Int32
@@ -225,7 +269,7 @@ func TestChainWrapper_ClientCancelBeforeFirstChunkDoesNotPenalizeKey(t *testing.
 	}))
 	defer upstream.Close()
 
-	server, engine, _ := newProxyWithChain(t, upstream.URL)
+	server, engine, _, usage := newProxyWithChain(t, upstream.URL)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -264,5 +308,8 @@ func TestChainWrapper_ClientCancelBeforeFirstChunkDoesNotPenalizeKey(t *testing.
 	}
 	if succeeded != 0 {
 		t.Errorf("OnKeySucceeded = %v, want 0", succeeded)
+	}
+	if events := usage.snapshot(); len(events) != 0 {
+		t.Errorf("registros de uso = %d, want 0 (nada foi entregue ao cliente); got %+v", len(events), events)
 	}
 }

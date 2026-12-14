@@ -118,8 +118,24 @@ func (w *ChainWrapper) ExecuteProxyRequest(
 			// usando os timeouts configurados no Server. resp.Body é fechado
 			// pelo chain após HandleResponse.
 			r := w.server.HandleUpstreamResponseExported(respWriter, hctx, hr, spec.IsStream)
-			// Registra o uso da resposta FINAL (o chain chama HandleResponse
-			// no máximo uma vez — só na tentativa que responde ao cliente).
+
+			// Tentativa que falhou ANTES de qualquer byte ao cliente (ex.:
+			// first-byte timeout): o chain vai tentar outra chave. Nada foi
+			// entregue, então não há uso a registrar — gravar aqui produziria
+			// uma linha com status_code=0 antes da linha da tentativa boa,
+			// sujando dashboard e calibração de cota (#43). Falha pós-commit
+			// (committed=true) segue registrando: o cliente recebeu parte da
+			// resposta.
+			if !r.Committed && r.Err != nil {
+				return r.Committed, r.Err
+			}
+
+			// Registra o uso da resposta ENTREGUE ao cliente. O chain chama
+			// HandleResponse uma vez por tentativa que chega a 2xx (ou erro
+			// de cliente repassado); a regra é: só registra quando algo foi
+			// escrito ao cliente (committed) — a tentativa pré-commit falha
+			// já retornou acima. Logo, uma requisição produz exatamente um
+			// registro, independentemente de quantas chaves foram tentadas.
 			var providerSlug string
 			var providerID, keyID int64
 			if resolution != nil {

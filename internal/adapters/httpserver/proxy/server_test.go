@@ -453,47 +453,71 @@ func (s *stubFailoverChain) ExecuteProxyRequest(
 }
 
 // TestProxy_FailoverChainResultTranslation (#43): como o proxy traduz o
-// resultado do chain quando nada foi escrito ao cliente.
+// resultado do chain.
 //
-// Cancelamento (context.Canceled) significa que o cliente já foi embora: a
-// conexão está fechada — não escreve 502, não registra métrica fantasma e
-// loga em Debug. Qualquer outro erro (DeadlineExceeded, esgotamento) é falha
-// real para um cliente ainda conectado: Warn + 502, como antes.
+// Cancelamento (context.Canceled) significa que o cliente já foi embora —
+// antes de qualquer byte ou no meio da resposta: a conexão está fechada — não
+// escreve 502, não registra métrica fantasma e loga em Debug. Qualquer outro
+// erro (DeadlineExceeded, esgotamento) é falha real para um cliente ainda
+// conectado: Warn, e 502 quando nada foi escrito (como antes).
 func TestProxy_FailoverChainResultTranslation(t *testing.T) {
 	tests := []struct {
-		name string
-		err  error
-		// want502: proxy deve escrever 502 ao cliente.
-		want502 bool
+		name      string
+		committed bool
+		err       error
+		// wantWrite: proxy deve escrever uma resposta (502) ao cliente.
+		wantWrite bool
 		// wantLog / notWantLog: trechos esperados/proibidos no log.
 		wantLog    string
 		notWantLog string
 	}{
 		{
 			name:       "cliente cancelou antes do commit",
+			committed:  false,
 			err:        context.Canceled,
-			want502:    false,
+			wantWrite:  false,
 			wantLog:    "client cancelled before commit",
 			notWantLog: "failover chain completed with error",
 		},
 		{
-			name:    "overall estourou antes do commit",
-			err:     context.DeadlineExceeded,
-			want502: true,
-			wantLog: "failover chain completed with error",
+			name:       "cliente cancelou no meio da resposta",
+			committed:  true,
+			err:        context.Canceled,
+			wantWrite:  false,
+			wantLog:    "client cancelled during response",
+			notWantLog: "failover chain completed with error",
 		},
 		{
-			name:    "todas as chaves falharam",
-			err:     errors.New("all keys exhausted in failover chain"),
-			want502: true,
-			wantLog: "failover chain completed with error",
+			name:       "overall estourou antes do commit",
+			committed:  false,
+			err:        context.DeadlineExceeded,
+			wantWrite:  true,
+			wantLog:    "failover chain completed with error",
+			notWantLog: "client cancelled",
+		},
+		{
+			name:      "overall estourou no meio da resposta",
+			committed: true,
+			err:       context.DeadlineExceeded,
+			// Já committed: nada a escrever, mas continua sendo Warn.
+			wantWrite:  false,
+			wantLog:    "failover chain completed with error",
+			notWantLog: "client cancelled",
+		},
+		{
+			name:       "todas as chaves falharam",
+			committed:  false,
+			err:        errors.New("all keys exhausted in failover chain"),
+			wantWrite:  true,
+			wantLog:    "failover chain completed with error",
+			notWantLog: "client cancelled",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, _ := newTestServer(t, "http://unused.example")
-			stub := &stubFailoverChain{err: tc.err}
+			stub := &stubFailoverChain{committed: tc.committed, err: tc.err}
 			srv.SetFailoverChain(stub)
 
 			// Logger em nível Debug capturado em buffer para validar o log.
@@ -510,7 +534,7 @@ func TestProxy_FailoverChainResultTranslation(t *testing.T) {
 			if stub.calls != 1 {
 				t.Fatalf("chain chamado %d vezes, want 1", stub.calls)
 			}
-			if tc.want502 {
+			if tc.wantWrite {
 				if rec.Code != http.StatusBadGateway {
 					t.Errorf("status = %d, want 502", rec.Code)
 				}
@@ -518,13 +542,13 @@ func TestProxy_FailoverChainResultTranslation(t *testing.T) {
 				// httptest.NewRecorder inicia com Code 200 e nunca chama
 				// WriteHeader se o proxy não escreve nada.
 				if rec.Code == http.StatusBadGateway {
-					t.Errorf("proxy escreveu 502 para um cliente que já desconectou")
+					t.Errorf("proxy escreveu 502 sem resposta a dar; body = %q", rec.Body.String())
 				}
 				if rec.Body.Len() != 0 {
 					t.Errorf("corpo não está vazio: %q", rec.Body.String())
 				}
 				if rec.Header().Get("Content-Type") != "" {
-					t.Errorf("headers escritos para cliente desconectado: %v", rec.Header())
+					t.Errorf("headers escritos sem resposta a dar: %v", rec.Header())
 				}
 			}
 			if tc.wantLog != "" && !strings.Contains(logs.String(), tc.wantLog) {
