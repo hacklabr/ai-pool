@@ -194,7 +194,7 @@ func (r *Registry) ReadQuota(ctx context.Context, providerBaseURL, apiKey string
 	if host == "" || !ok {
 		return nil, &domain.QuotaError{
 			Kind: domain.QuotaErrNotSupported,
-			Msg:  "no usage reader registered for provider host",
+			Msg:  "sem leitor de cota para o host do provedor",
 		}
 	}
 
@@ -204,7 +204,7 @@ func (r *Registry) ReadQuota(ctx context.Context, providerBaseURL, apiKey string
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, entry.usageURL, nil)
 	if err != nil {
 		// URL da tabela é constante de wiring: só falha por erro de programação.
-		return nil, &domain.QuotaError{Kind: domain.QuotaErrMalformed, Msg: "invalid usage url"}
+		return nil, &domain.QuotaError{Kind: domain.QuotaErrMalformed, Msg: "URL de uso inválida"}
 	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Accept", "application/json")
@@ -216,7 +216,7 @@ func (r *Registry) ReadQuota(ctx context.Context, providerBaseURL, apiKey string
 		// respondeu. O erro de transporte não é propagado — pode trazer a URL.
 		r.logger.Debug("quota usage request failed",
 			"host", host, "duration_ms", time.Since(start).Milliseconds())
-		return nil, &domain.QuotaError{Kind: domain.QuotaErrNetwork, Msg: "usage request failed"}
+		return nil, &domain.QuotaError{Kind: domain.QuotaErrNetwork, Msg: "falha ao consultar a API de uso do provedor"}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	r.logger.Debug("quota usage response",
@@ -230,13 +230,13 @@ func (r *Registry) ReadQuota(ctx context.Context, providerBaseURL, apiKey string
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, &domain.QuotaError{
-			Kind: domain.QuotaErrNetwork, Status: status, Msg: "failed to read usage response",
+			Kind: domain.QuotaErrNetwork, Status: status, Msg: "falha ao ler a resposta da API de uso",
 		}
 	}
 	if int64(len(body)) > limit {
 		if status == http.StatusOK {
 			return nil, &domain.QuotaError{
-				Kind: domain.QuotaErrMalformed, Status: status, Msg: "usage response too large",
+				Kind: domain.QuotaErrMalformed, Status: status, Msg: "resposta da API de uso acima do limite de tamanho",
 			}
 		}
 		body = body[:limit] // em erro, a mensagem sanitizada basta
@@ -259,7 +259,7 @@ func (r *Registry) ReadQuota(ctx context.Context, providerBaseURL, apiKey string
 			// Erro fora do contrato: o texto original pode trazer a chave —
 			// não é propagado nem logado.
 			return nil, &domain.QuotaError{
-				Kind: domain.QuotaErrMalformed, Status: status, Msg: "usage reader returned unexpected error",
+				Kind: domain.QuotaErrMalformed, Status: status, Msg: "leitor de uso devolveu erro fora do contrato",
 			}
 		}
 		if qe.Status == 0 {
@@ -271,7 +271,7 @@ func (r *Registry) ReadQuota(ctx context.Context, providerBaseURL, apiKey string
 		return nil, rerr
 	}
 	if snap == nil {
-		return nil, &domain.QuotaError{Kind: domain.QuotaErrMalformed, Status: status, Msg: "usage reader returned no snapshot"}
+		return nil, &domain.QuotaError{Kind: domain.QuotaErrMalformed, Status: status, Msg: "leitor de uso não devolveu fotografia"}
 	}
 	return snap, nil
 }

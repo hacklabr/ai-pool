@@ -97,7 +97,8 @@ func (a *App) renderKeyQuota(w http.ResponseWriter, vm keyQuotaView) {
 }
 
 // keyQuotaErrorText traduz o erro da leitura em texto claro para o admin.
-// Um texto por classe; erros de infra local ficam genéricos.
+// Um texto por classe; erros de infra local ficam genéricos. Só o erro do
+// provedor mostra a mensagem dele (ver providerErrorText).
 func keyQuotaErrorText(err error) string {
 	if errors.Is(err, postgres.ErrNotFound) {
 		return "chave não encontrada"
@@ -112,7 +113,7 @@ func keyQuotaErrorText(err error) string {
 	case domain.QuotaErrAuthFailed:
 		return "autenticação recusada pelo provedor"
 	case domain.QuotaErrProvider:
-		return "provedor indisponível"
+		return providerErrorText(err)
 	case domain.QuotaErrMalformed:
 		return "resposta do provedor não reconhecida"
 	case domain.QuotaErrNetwork:
@@ -120,6 +121,27 @@ func keyQuotaErrorText(err error) string {
 	default:
 		return "não foi possível ler a cota"
 	}
+}
+
+// providerErrorMsgMax é o tamanho máximo, em runas, da mensagem do provedor
+// exibida no cartão.
+const providerErrorMsgMax = 80
+
+// providerErrorText mostra o motivo que o próprio provedor informou no erro
+// (plano expirado, sem pacote, payload vazio…) — o admin precisa ler "sem
+// plano de código" em vez de "indisponível". A mensagem já vem sanitizada,
+// curta e sem a chave (leitor + Registry); aqui só é truncada em runas
+// (provedores respondem em chinês). Sem mensagem, o texto genérico.
+func providerErrorText(err error) string {
+	var qe *domain.QuotaError
+	if !errors.As(err, &qe) || qe.Msg == "" {
+		return "provedor indisponível"
+	}
+	msg := []rune(qe.Msg)
+	if len(msg) > providerErrorMsgMax {
+		return "erro do provedor: " + string(msg[:providerErrorMsgMax]) + "…"
+	}
+	return "erro do provedor: " + qe.Msg
 }
 
 // newKeyQuotaView monta o view-model a partir da fotografia da cota.
