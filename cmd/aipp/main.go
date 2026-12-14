@@ -191,6 +191,11 @@ func main() {
 		routingEngine = engine
 		scheduler = engScheduler
 		schedCancel = engCancel
+		// (#41) Sessão nova escolhe a chave com mais folga na leitura da cota
+		// real (RF-16); sessão existente continua na chave da afinidade.
+		if cfg.QuotaSelectEnabled && quotaView != nil {
+			engine.SetQuotaView(quotaView, cfg.QuotaSelectSkipPct, cfg.QuotaSnapshotTTL)
+		}
 	}
 
 	// === Adapters admin/UI ===

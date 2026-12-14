@@ -81,6 +81,13 @@ type Config struct {
 	// (o CLI --sync-models continua disponível).
 	ModelSyncInterval time.Duration
 
+	// Escolha de chave pela folga (RF-16): sessão nova prefere a chave com mais
+	// folga na leitura fresca da cota real, com o LRU como desempate e plano B;
+	// a afinidade de sessão existente não muda. QuotaSelectSkipPct é o
+	// percentual usado a partir do qual a chave é tratada como cheia (50..100).
+	QuotaSelectEnabled bool    // AIPP_QUOTA_SELECT_ENABLED (default true)
+	QuotaSelectSkipPct float64 // AIPP_QUOTA_SELECT_SKIP_PCT (default 100)
+
 	// Subutilização de chaves (issue #20, RF-04): uma chave com plano é
 	// "subutilizada" quando o ciclo mensal está acabando E o uso ficou
 	// abaixo do threshold. Usados pela página de chaves do admin.
@@ -153,6 +160,9 @@ func Load() (*Config, error) {
 		// Go duration ("6h", "30m"); "0" desativa o job periódico.
 		ModelSyncInterval: getduration("AIPP_MODEL_SYNC_INTERVAL", 6*time.Hour),
 
+		QuotaSelectEnabled: getbool("AIPP_QUOTA_SELECT_ENABLED", true),
+		QuotaSelectSkipPct: getenvFloat64("AIPP_QUOTA_SELECT_SKIP_PCT", 100),
+
 		UnderutilizationThresholdPct:    getenvFloat64("AIPP_UNDERUTILIZATION_THRESHOLD_PCT", 30),
 		UnderutilizationDaysBeforeReset: getenvInt("AIPP_UNDERUTILIZATION_DAYS_BEFORE_RESET", 2),
 
@@ -203,6 +213,11 @@ func (c *Config) Validate() error {
 	}
 	if c.LogFormat != "json" && c.LogFormat != "text" {
 		return errors.New("config: LOG_FORMAT must be json|text")
+	}
+	// Escolha pela folga (RF-16): fora de 50..100 o corte não faz sentido —
+	// abaixo, chave ainda utilizável seria ignorada; acima, nunca filtra.
+	if c.QuotaSelectSkipPct < 50 || c.QuotaSelectSkipPct > 100 {
+		return errors.New("config: AIPP_QUOTA_SELECT_SKIP_PCT must be in [50,100]")
 	}
 	// Thresholds de subutilização (RF-04): pct em (0,100]; dias >= 0
 	// (0 = só marca na virada exata do ciclo).
