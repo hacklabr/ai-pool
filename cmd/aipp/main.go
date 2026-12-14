@@ -399,6 +399,10 @@ func main() {
 			domain.OrganizationID(cfg.DefaultOrgID),
 			quota.PollerConfig{Interval: cfg.QuotaPollInterval, Concurrency: cfg.QuotaPollConcurrency},
 			logger,
+			// (#60) Interruptor da desativação automática por "sem plano de
+			// código" — desligado, o poller só lê e devolve; as guardas de
+			// ativação no admin continuam valendo.
+			quota.WithPollerNoPlanDisable(cfg.QuotaNoPlanDisable),
 		)
 	}
 	if quotaPoller != nil {

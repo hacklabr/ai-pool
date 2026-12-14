@@ -46,18 +46,29 @@ var (
 	_ routing.KeyTransitionAuditor = (*fakeAuditor)(nil)
 )
 
-// pollKeySource lista chaves na ordem dada e pode falhar na listagem.
+// pollKeySource lista chaves na ordem dada e pode falhar na listagem. getErr
+// e getStatus simulam, no GetByID, um banco que mudou depois da listagem
+// (disable manual durante a rodada) ou que falhou na recarga — definidos
+// antes da rodada, sem escrita concorrente.
 type pollKeySource struct {
-	keys    []domain.ProviderKey
-	listErr error
-	mu      sync.Mutex
-	lists   int
+	keys      []domain.ProviderKey
+	listErr   error
+	mu        sync.Mutex
+	lists     int
+	getErr    error
+	getStatus map[domain.ID]domain.KeyStatus
 }
 
 func (s *pollKeySource) GetByID(_ context.Context, _ domain.OrganizationID, id domain.ID) (*domain.ProviderKey, error) {
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
 	for i := range s.keys {
 		if s.keys[i].ID == id {
 			k := s.keys[i]
+			if st, ok := s.getStatus[id]; ok {
+				k.Status = st
+			}
 			return &k, nil
 		}
 	}
@@ -230,13 +241,25 @@ type adjustCall struct {
 	hint   *string
 }
 
+// applyCall é uma ApplyTestStatus pedida ao repositório (desativação sem
+// retorno agendado do #60): until nil = disabled_until NULL.
+type applyCall struct {
+	keyID  domain.ID
+	ok     bool
+	reason domain.KeyDisabledReason
+	until  *time.Time
+	hint   *string
+}
+
 // fakePollerDeps registra as transições pedidas ao repositório.
 type fakePollerDeps struct {
 	mu        sync.Mutex
 	disables  []disableCall
 	adjusts   []adjustCall
+	applies   []applyCall
 	transErr  error
 	adjustErr error
+	applyErr  error
 }
 
 func (d *fakePollerDeps) TransitionToAutoDisabled(_ context.Context, _ domain.OrganizationID, keyID domain.ID, reason domain.KeyDisabledReason, until time.Time, errorCount, consecutive int, hint *string) error {
@@ -259,10 +282,26 @@ func (d *fakePollerDeps) AdjustAutoDisabled(_ context.Context, _ domain.Organiza
 	return nil
 }
 
+func (d *fakePollerDeps) ApplyTestStatus(_ context.Context, _ domain.OrganizationID, keyID domain.ID, ok bool, reason domain.KeyDisabledReason, until *time.Time, hint *string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.applyErr != nil {
+		return d.applyErr
+	}
+	d.applies = append(d.applies, applyCall{keyID, ok, reason, until, hint})
+	return nil
+}
+
 func (d *fakePollerDeps) snapshot() ([]disableCall, []adjustCall) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return append([]disableCall(nil), d.disables...), append([]adjustCall(nil), d.adjusts...)
+}
+
+func (d *fakePollerDeps) appliesSnapshot() []applyCall {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]applyCall(nil), d.applies...)
 }
 
 // fakeLRU registra as notificações de saída do pool.
@@ -461,8 +500,8 @@ func (e *pollEnv) run() PollReport {
 // nenhuma métrica de desativação.
 func (e *pollEnv) requireNoStateChange() {
 	e.t.Helper()
-	if d, a := e.deps.snapshot(); len(d) != 0 || len(a) != 0 {
-		e.t.Errorf("estado mudou: disables=%+v adjusts=%+v", d, a)
+	if d, a := e.deps.snapshot(); len(d) != 0 || len(a) != 0 || len(e.deps.appliesSnapshot()) != 0 {
+		e.t.Errorf("estado mudou: disables=%+v adjusts=%+v applies=%+v", d, a, e.deps.appliesSnapshot())
 	}
 	if ev := e.auditor.Events(); len(ev) != 0 {
 		e.t.Errorf("auditoria emitida sem mudança de estado: %+v", ev)
@@ -1128,6 +1167,431 @@ func TestPoller_OutrosMotivos_NuncaAjustam(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Conta sem plano de código (#60): leitura no_plan
+// -----------------------------------------------------------------------------
+
+// noPlanErr é o erro positivo "conta sem plano de código" devolvido pelo leitor.
+func noPlanErr(source string) error {
+	return &domain.QuotaError{Kind: domain.QuotaErrNoPlan, Source: source, Status: 200, Msg: "conta sem plano de código no provedor " + fakeSecret}
+}
+
+// setNoPlanDisabled reflete, na fonte de chaves, o que o banco teria depois da
+// desativação por no_plan: auto_disabled, motivo no_plan, sem data.
+func setNoPlanDisabled(e *pollEnv, id domain.ID) {
+	reason := domain.ReasonNoPlan
+	for i := range e.keys.keys {
+		if e.keys.keys[i].ID == id {
+			e.keys.keys[i].Status = domain.KeyStatusAutoDisabled
+			e.keys.keys[i].DisabledReason = &reason
+			e.keys.keys[i].DisabledUntil = nil
+		}
+	}
+}
+
+// TestPoller_NoPlan_UmaLeitura_NaoMudaEstado: a primeira leitura no_plan só
+// conta — nenhuma gravação, auditoria, LRU ou métrica; o relatório a conta
+// como falha de leitura (não há fotografia) e o log não expõe a msg do leitor.
+func TestPoller_NoPlan_UmaLeitura_NaoMudaEstado(t *testing.T) {
+	e := newPollEnv(t, []domain.ProviderKey{pollKey(51, pollProvZai, domain.KeyStatusEnabled, "", nil, 0, 0)})
+	e.reader.errs[51] = noPlanErr("zai")
+
+	if rep := e.run(); rep != (PollReport{Read: 1, Failed: 1}) {
+		t.Errorf("relatório = %+v, want {Read:1 Failed:1}", rep)
+	}
+	e.requireNoStateChange()
+	if _, ok := e.view.Get(51); ok {
+		t.Error("leitura no_plan não deveria chegar à view")
+	}
+	logs := e.logs.String()
+	if strings.Contains(logs, fakeSecret) {
+		t.Fatalf("SEGREDO VAZOU NO LOG:\n%s", logs)
+	}
+	for _, want := range []string{`"key_id":51`, `"kind":"no_plan"`, `"consecutive":1`} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("log deveria conter %s; logs:\n%s", want, logs)
+		}
+	}
+}
+
+// TestPoller_NoPlan_DuasConsecutivas_DesativaSemRetorno: na segunda leitura
+// consecutiva a chave ativa sai do pool com ApplyTestStatus(ok=false, até
+// nil) — motivo no_plan, disabled_until NULL, dica própria —; conta em
+// aipp_keys_disabled_total{auto} (não em aipp_quota_poll_disables_total);
+// auditoria provider_key.auto_disable com trigger=quota_poll, reason=no_plan,
+// source e read_at; LRU notificado. Daí em diante, ler no_plan de novo não
+// grava nada: a chave foi desativada exatamente uma vez.
+func TestPoller_NoPlan_DuasConsecutivas_DesativaSemRetorno(t *testing.T) {
+	e := newPollEnv(t, []domain.ProviderKey{pollKey(52, pollProvZai, domain.KeyStatusEnabled, "", nil, 3, 2)})
+	e.reader.errs[52] = noPlanErr("zai")
+
+	if rep := e.run(); rep != (PollReport{Read: 1, Failed: 1}) {
+		t.Fatalf("rodada 1: relatório = %+v, want {Read:1 Failed:1}", rep)
+	}
+	e.requireNoStateChange()
+
+	if rep := e.run(); rep != (PollReport{Read: 1, Disabled: 1}) {
+		t.Fatalf("rodada 2: relatório = %+v, want {Read:1 Disabled:1}", rep)
+	}
+	d, a := e.deps.snapshot()
+	if len(d) != 0 || len(a) != 0 {
+		t.Errorf("desativação por no_plan não passa por Transition/Adjust: disables=%+v adjusts=%+v", d, a)
+	}
+	ap := e.deps.appliesSnapshot()
+	if len(ap) != 1 {
+		t.Fatalf("ApplyTestStatus: %d chamadas, want 1", len(ap))
+	}
+	got := ap[0]
+	if got.keyID != 52 || got.ok || got.reason != domain.ReasonNoPlan || got.until != nil {
+		t.Errorf("ApplyTestStatus = %+v, want chave 52 ok=false no_plan até NULL", got)
+	}
+	if got.hint == nil || *got.hint != "sem plano de código ativo no provedor" {
+		t.Errorf("hint = %v, want o texto de sem plano", got.hint)
+	}
+	if disabled, poll := e.count.counts(); len(disabled) != 1 || disabled[0] != "auto" || poll != 0 {
+		t.Errorf("métricas: keyDisabled=%v quotaPollDisable=%d, want [auto] e 0", disabled, poll)
+	}
+	if lru := e.lru.Disabled(); len(lru) != 1 || lru[0] != 52 {
+		t.Errorf("LRU notificado = %v, want [52]", lru)
+	}
+
+	ev := e.auditor.Events()
+	if len(ev) != 1 || ev[0].action != routing.AuditActionAutoDisable || ev[0].keyID != 52 || ev[0].orgID != testOrg {
+		t.Fatalf("auditoria = %+v, want 1 %s da chave 52", ev, routing.AuditActionAutoDisable)
+	}
+	for k, want := range map[string]any{
+		"reason":      "no_plan",
+		"trigger":     "quota_poll",
+		"source":      "zai",
+		"read_at":     pollNow.Format(time.RFC3339),
+		"consecutive": 2,
+	} {
+		if ev[0].meta[k] != want {
+			t.Errorf("meta[%q] = %v, want %v", k, ev[0].meta[k], want)
+		}
+	}
+	if _, hasUntil := ev[0].meta["disabled_until"]; hasUntil {
+		t.Error("evento de no_plan não deveria carregar disabled_until (não há data)")
+	}
+
+	// O que o banco devolve na rodada seguinte: auto_disabled + no_plan, sem
+	// data. Ler no_plan de novo não grava nada — desativada uma vez só.
+	setNoPlanDisabled(e, 52)
+	if rep := e.run(); rep != (PollReport{Read: 1, Failed: 1}) {
+		t.Errorf("rodada 3: relatório = %+v, want {Read:1 Failed:1}", rep)
+	}
+	if ap := e.deps.appliesSnapshot(); len(ap) != 1 {
+		t.Errorf("ApplyTestStatus acumuladas = %d, want exatamente 1", len(ap))
+	}
+	if ev := e.auditor.Events(); len(ev) != 1 {
+		t.Errorf("eventos de auditoria acumulados = %d, want exatamente 1", len(ev))
+	}
+	if lru := e.lru.Disabled(); len(lru) != 1 {
+		t.Errorf("LRU acumulado = %v, want exatamente 1 notificação", lru)
+	}
+	if strings.Contains(e.logs.String(), fakeSecret) {
+		t.Fatalf("SEGREDO VAZOU NO LOG:\n%s", e.logs.String())
+	}
+}
+
+// TestPoller_NoPlan_LeituraNormalNoMeio_ZeraAContagem: no_plan, leitura
+// normal, no_plan → nada; só a segunda no_plan SEGUIDA desativa.
+func TestPoller_NoPlan_LeituraNormalNoMeio_ZeraAContagem(t *testing.T) {
+	e := newPollEnv(t, []domain.ProviderKey{pollKey(53, pollProvZai, domain.KeyStatusEnabled, "", nil, 0, 0)})
+	e.reader.errs[53] = noPlanErr("kimi")
+
+	if rep := e.run(); rep != (PollReport{Read: 1, Failed: 1}) {
+		t.Fatalf("rodada 1: relatório = %+v", rep)
+	}
+	delete(e.reader.errs, 53)
+	e.reader.snaps[53] = pollSnap(pollWindow(domain.QuotaWindow5h, 10, pollNow.Add(time.Hour)))
+	if rep := e.run(); rep != (PollReport{Read: 1}) {
+		t.Fatalf("rodada 2 (normal): relatório = %+v, want {Read:1}", rep)
+	}
+	e.reader.errs[53] = noPlanErr("kimi")
+	if rep := e.run(); rep != (PollReport{Read: 1, Failed: 1}) {
+		t.Errorf("rodada 3: relatório = %+v, want {Read:1 Failed:1} (contagem recomeçou)", rep)
+	}
+	e.requireNoStateChange()
+	if rep := e.run(); rep != (PollReport{Read: 1, Disabled: 1}) {
+		t.Errorf("rodada 4: relatório = %+v, want {Read:1 Disabled:1}", rep)
+	}
+}
+
+// TestPoller_NoPlan_OutroErroNoMeio_ZeraAContagem: um erro de outra classe
+// entre duas no_plan também encerra a sequência.
+func TestPoller_NoPlan_OutroErroNoMeio_ZeraAContagem(t *testing.T) {
+	e := newPollEnv(t, []domain.ProviderKey{pollKey(54, pollProvZai, domain.KeyStatusEnabled, "", nil, 0, 0)})
+	e.reader.errs[54] = noPlanErr("zai")
+	e.run()
+	e.reader.errs[54] = &domain.QuotaError{Kind: domain.QuotaErrNetwork, Msg: "falha ao consultar a API de uso do provedor"}
+	if rep := e.run(); rep != (PollReport{Read: 1, Failed: 1}) {
+		t.Fatalf("rodada 2 (rede): relatório = %+v", rep)
+	}
+	e.reader.errs[54] = noPlanErr("zai")
+	if rep := e.run(); rep != (PollReport{Read: 1, Failed: 1}) {
+		t.Errorf("rodada 3: relatório = %+v, want {Read:1 Failed:1} (contagem recomeçou)", rep)
+	}
+	e.requireNoStateChange()
+}
+
+// TestPoller_NoPlan_Desativada_LeituraNormal_VoltaAgora: a chave
+// auto-desativada por no_plan (sem data) cuja leitura volta ao normal tem a
+// data ajustada para agora com o motivo no_plan — o agendador existente a
+// devolve; auditoria quota_adjust com renewed=true e previous_reason=no_plan,
+// sem previous_disabled_until; sem LRU e sem métrica de desativação. Com a
+// data já vencida (ajuste ainda não consumido pelo agendador), nada se
+// reescreve.
+func TestPoller_NoPlan_Desativada_LeituraNormal_VoltaAgora(t *testing.T) {
+	reason := domain.ReasonNoPlan
+	e := newPollEnv(t, []domain.ProviderKey{pollKey(55, pollProvZai, domain.KeyStatusAutoDisabled, reason, nil, 4, 4)})
+	e.reader.snaps[55] = pollSnap(pollWindow(domain.QuotaWindow5h, 10, pollNow.Add(time.Hour)))
+
+	if rep := e.run(); rep != (PollReport{Read: 1, Adjusted: 1}) {
+		t.Fatalf("rodada 1: relatório = %+v, want {Read:1 Adjusted:1}", rep)
+	}
+	d, a := e.deps.snapshot()
+	if len(d) != 0 || len(a) != 1 || len(e.deps.appliesSnapshot()) != 0 {
+		t.Fatalf("deps: disables=%+v adjusts=%+v applies=%+v, want só 1 ajuste", d, a, e.deps.appliesSnapshot())
+	}
+	if a[0].keyID != 55 || a[0].reason != domain.ReasonNoPlan || !a[0].until.Equal(pollNow) {
+		t.Errorf("ajuste = %+v, want chave 55 no_plan até %v (agora)", a[0], pollNow)
+	}
+	if a[0].hint == nil || *a[0].hint != pollNow.Format(time.RFC3339) {
+		t.Errorf("hint = %v, want %s", a[0].hint, pollNow.Format(time.RFC3339))
+	}
+	if disabled, poll := e.count.counts(); poll != 0 || len(disabled) != 0 {
+		t.Errorf("devolução não deveria contar como desativação: keyDisabled=%v quotaPollDisable=%d", disabled, poll)
+	}
+	if lru := e.lru.Disabled(); len(lru) != 0 {
+		t.Errorf("devolução não deveria tocar o LRU: %v", lru)
+	}
+	ev := e.auditor.Events()
+	if len(ev) != 1 || ev[0].action != routing.AuditActionQuotaAdjust || ev[0].keyID != 55 {
+		t.Fatalf("auditoria = %+v, want 1 %s da chave 55", ev, routing.AuditActionQuotaAdjust)
+	}
+	for k, want := range map[string]any{
+		"trigger":         "quota_poll",
+		"reason":          "no_plan",
+		"renewed":         true,
+		"disabled_until":  pollNow.Format(time.RFC3339),
+		"previous_reason": "no_plan",
+		"source":          "zai",
+		"read_at":         pollNow.Format(time.RFC3339),
+	} {
+		if ev[0].meta[k] != want {
+			t.Errorf("meta[%q] = %v, want %v", k, ev[0].meta[k], want)
+		}
+	}
+	if _, has := ev[0].meta["previous_disabled_until"]; has {
+		t.Error("sem data anterior, não deveria haver previous_disabled_until")
+	}
+
+	// Rodada seguinte com o que o banco tem depois do ajuste: data já vencida,
+	// ainda não consumida pelo agendador — nada se reescreve.
+	e.keys.keys[0].DisabledUntil = timePtr(pollNow)
+	if rep := e.run(); rep != (PollReport{Read: 1}) {
+		t.Errorf("rodada 2: relatório = %+v, want {Read:1} (Adjusted == 0)", rep)
+	}
+	if _, a := e.deps.snapshot(); len(a) != 1 {
+		t.Errorf("ajustes acumulados = %d, want exatamente 1", len(a))
+	}
+	if ev := e.auditor.Events(); len(ev) != 1 {
+		t.Errorf("eventos de auditoria acumulados = %d, want exatamente 1", len(ev))
+	}
+}
+
+// TestPoller_NoPlan_Desativada_LeituraNoPlan_NadaMuda: a chave já fora do
+// pool por no_plan continua lida (alimentando a decisão de devolução), mas
+// ler no_plan de novo não grava nada.
+func TestPoller_NoPlan_Desativada_LeituraNoPlan_NadaMuda(t *testing.T) {
+	reason := domain.ReasonNoPlan
+	e := newPollEnv(t, []domain.ProviderKey{pollKey(56, pollProvZai, domain.KeyStatusAutoDisabled, reason, nil, 0, 0)})
+	e.reader.errs[56] = noPlanErr("kimi")
+	for i := 0; i < 3; i++ {
+		if rep := e.run(); rep != (PollReport{Read: 1, Failed: 1}) {
+			t.Errorf("rodada %d: relatório = %+v, want {Read:1 Failed:1}", i+1, rep)
+		}
+	}
+	e.requireNoStateChange()
+}
+
+// TestPoller_NoPlan_Desativada_JanelaEsgotada_ViraQuotaExceeded: o plano
+// voltou, mas a leitura chega com a janela esgotada — a chave NÃO volta agora:
+// vira quota_exceeded com a renovação real (mesmo tratamento da espera
+// progressiva após falha de parse) e o agendador a devolve na data. A rodada
+// seguinte, com motivo e data já corrigidos, é no-op.
+func TestPoller_NoPlan_Desativada_JanelaEsgotada_ViraQuotaExceeded(t *testing.T) {
+	reset := pollNow.Add(3 * time.Hour)
+	reason := domain.ReasonNoPlan
+	e := newPollEnv(t, []domain.ProviderKey{pollKey(65, pollProvZai, domain.KeyStatusAutoDisabled, reason, nil, 0, 0)})
+	e.reader.snaps[65] = pollSnap(pollWindow(domain.QuotaWindow5h, 100, reset))
+
+	if rep := e.run(); rep != (PollReport{Read: 1, Adjusted: 1}) {
+		t.Fatalf("rodada 1: relatório = %+v, want {Read:1 Adjusted:1}", rep)
+	}
+	d, a := e.deps.snapshot()
+	if len(d) != 0 || len(a) != 1 || len(e.deps.appliesSnapshot()) != 0 {
+		t.Fatalf("deps: disables=%+v adjusts=%+v applies=%+v, want só 1 ajuste", d, a, e.deps.appliesSnapshot())
+	}
+	if a[0].reason != domain.ReasonQuotaExceeded || !a[0].until.Equal(reset) {
+		t.Errorf("ajuste = %+v, want quota_exceeded até %v", a[0], reset)
+	}
+	if disabled, poll := e.count.counts(); poll != 0 || len(disabled) != 0 {
+		t.Errorf("ajuste não deveria contar como desativação: keyDisabled=%v quotaPollDisable=%d", disabled, poll)
+	}
+	ev := e.auditor.Events()
+	if len(ev) != 1 || ev[0].action != routing.AuditActionQuotaAdjust {
+		t.Fatalf("auditoria = %+v, want 1 %s", ev, routing.AuditActionQuotaAdjust)
+	}
+	for k, want := range map[string]any{
+		"reason":          "quota_exceeded",
+		"renewed":         false,
+		"previous_reason": "no_plan",
+		"disabled_until":  reset.Format(time.RFC3339),
+	} {
+		if ev[0].meta[k] != want {
+			t.Errorf("meta[%q] = %v, want %v", k, ev[0].meta[k], want)
+		}
+	}
+
+	// Rodada seguinte: o banco já tem quota_exceeded + a renovação real.
+	qr := domain.ReasonQuotaExceeded
+	e.keys.keys[0].DisabledReason = &qr
+	e.keys.keys[0].DisabledUntil = timePtr(reset)
+	if rep := e.run(); rep != (PollReport{Read: 1}) {
+		t.Errorf("rodada 2: relatório = %+v, want {Read:1} (no-op)", rep)
+	}
+	if _, a := e.deps.snapshot(); len(a) != 1 {
+		t.Errorf("ajustes acumulados = %d, want exatamente 1", len(a))
+	}
+}
+
+// TestPoller_NoPlan_OutrosMotivosNaoViramNoPlan: chave auto-desativada por
+// outro motivo (auth_failed, quota_exceeded) que lê no_plan mantém o motivo —
+// a regra só tira do pool a chave ATIVA.
+func TestPoller_NoPlan_OutrosMotivosNaoViramNoPlan(t *testing.T) {
+	until := pollNow.Add(time.Hour)
+	for name, key := range map[string]domain.ProviderKey{
+		"auth_failed":    pollKey(57, pollProvZai, domain.KeyStatusAutoDisabled, domain.ReasonAuthFailed, nil, 0, 0),
+		"quota_exceeded": pollKey(58, pollProvZai, domain.KeyStatusAutoDisabled, domain.ReasonQuotaExceeded, &until, 0, 0),
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newPollEnv(t, []domain.ProviderKey{key})
+			e.reader.errs[key.ID] = noPlanErr("zai")
+			for i := 0; i < 3; i++ {
+				if rep := e.run(); rep != (PollReport{Read: 1, Failed: 1}) {
+					t.Errorf("rodada %d: relatório = %+v, want {Read:1 Failed:1}", i+1, rep)
+				}
+			}
+			e.requireNoStateChange()
+		})
+	}
+}
+
+// TestPoller_NoPlan_ManualDisabled_NaoELida: chave manual_disabled nem é lida,
+// mesmo que o leitor dissesse no_plan — nunca é tocada.
+func TestPoller_NoPlan_ManualDisabled_NaoELida(t *testing.T) {
+	e := newPollEnv(t, []domain.ProviderKey{pollKey(59, pollProvZai, domain.KeyStatusManualDisabled, domain.ReasonManual, nil, 0, 0)})
+	e.reader.errs[59] = noPlanErr("zai")
+	if rep := e.run(); rep != (PollReport{Skipped: 1}) {
+		t.Errorf("relatório = %+v, want {Skipped:1}", rep)
+	}
+	if e.reader.Calls() != 0 || e.dec.Calls() != 0 {
+		t.Errorf("read/decrypt calls = %d/%d, want 0/0", e.reader.Calls(), e.dec.Calls())
+	}
+	e.requireNoStateChange()
+}
+
+// TestPoller_NoPlan_InterruptorDesligado: com WithPollerNoPlanDisable(false) a
+// chave ativa nunca sai do pool por no_plan, em nenhuma rodada; a devolução
+// quando o plano volta (e as proteções de ativação, fora do poller) continua.
+func TestPoller_NoPlan_InterruptorDesligado(t *testing.T) {
+	e := newPollEnv(t, []domain.ProviderKey{pollKey(60, pollProvZai, domain.KeyStatusEnabled, "", nil, 0, 0)})
+	e.reader.errs[60] = noPlanErr("zai")
+	e.poller = e.newPoller(PollerConfig{}, e.lru, e.auditor, WithPollerNoPlanDisable(false))
+
+	for i := 0; i < 4; i++ {
+		if rep := e.run(); rep != (PollReport{Read: 1, Failed: 1}) {
+			t.Errorf("rodada %d: relatório = %+v, want {Read:1 Failed:1}", i+1, rep)
+		}
+	}
+	e.requireNoStateChange()
+
+	// Devolução com o interruptor desligado: chave no_plan (desativada pelo
+	// teste de chaves, por exemplo) cujo plano voltou sai pelo agendador.
+	reason := domain.ReasonNoPlan
+	e2 := newPollEnv(t, []domain.ProviderKey{pollKey(61, pollProvZai, domain.KeyStatusAutoDisabled, reason, nil, 0, 0)})
+	e2.poller = e2.newPoller(PollerConfig{}, e2.lru, e2.auditor, WithPollerNoPlanDisable(false))
+	e2.reader.snaps[61] = pollSnap(pollWindow(domain.QuotaWindow5h, 10, pollNow.Add(time.Hour)))
+	if rep := e2.run(); rep != (PollReport{Read: 1, Adjusted: 1}) {
+		t.Errorf("devolução: relatório = %+v, want {Read:1 Adjusted:1}", rep)
+	}
+	if _, a := e2.deps.snapshot(); len(a) != 1 || a[0].reason != domain.ReasonNoPlan {
+		t.Errorf("ajustes = %+v, want 1 ajuste no_plan", a)
+	}
+}
+
+// TestPoller_NoPlan_StatusMudouNaRodada_NaoSobrescreve: ApplyTestStatus não
+// tem CAS — se a chave deixou de estar ativa entre a listagem e a gravação
+// (disable manual durante a rodada), o poller não escreve por cima.
+func TestPoller_NoPlan_StatusMudouNaRodada_NaoSobrescreve(t *testing.T) {
+	e := newPollEnv(t, []domain.ProviderKey{pollKey(62, pollProvZai, domain.KeyStatusEnabled, "", nil, 0, 0)})
+	e.reader.errs[62] = noPlanErr("zai")
+	if rep := e.run(); rep != (PollReport{Read: 1, Failed: 1}) {
+		t.Fatalf("rodada 1: relatório = %+v", rep)
+	}
+	e.keys.getStatus = map[domain.ID]domain.KeyStatus{62: domain.KeyStatusManualDisabled}
+	if rep := e.run(); rep != (PollReport{Read: 1, Failed: 1}) {
+		t.Errorf("rodada 2: relatório = %+v, want {Read:1 Failed:1}", rep)
+	}
+	e.requireNoStateChange()
+	if !strings.Contains(e.logs.String(), "status changed during the round") {
+		t.Errorf("esperava o rastro da decisão; logs:\n%s", e.logs.String())
+	}
+}
+
+// TestPoller_NoPlan_RecargaFalha_NaoDesativa: sem conseguir recarregar a
+// chave não se grava às cegas; a contagem segue e a rodada seguinte desativa.
+func TestPoller_NoPlan_RecargaFalha_NaoDesativa(t *testing.T) {
+	e := newPollEnv(t, []domain.ProviderKey{pollKey(63, pollProvZai, domain.KeyStatusEnabled, "", nil, 0, 0)})
+	e.reader.errs[63] = noPlanErr("zai")
+	e.run()
+	e.keys.getErr = errors.New("db down")
+	if rep := e.run(); rep != (PollReport{Read: 1, Failed: 1}) {
+		t.Errorf("rodada 2: relatório = %+v, want {Read:1 Failed:1}", rep)
+	}
+	e.requireNoStateChange()
+	e.keys.getErr = nil
+	if rep := e.run(); rep != (PollReport{Read: 1, Disabled: 1}) {
+		t.Errorf("rodada 3: relatório = %+v, want {Read:1 Disabled:1}", rep)
+	}
+	if ap := e.deps.appliesSnapshot(); len(ap) != 1 {
+		t.Errorf("ApplyTestStatus acumuladas = %d, want 1", len(ap))
+	}
+}
+
+// TestPoller_NoPlan_ErroDeGravacao_SemEfeitos: ApplyTestStatus falhando conta
+// como falha e não emite auditoria, LRU nem métrica — a chave pode ainda estar
+// ativa; a rodada seguinte tenta de novo.
+func TestPoller_NoPlan_ErroDeGravacao_SemEfeitos(t *testing.T) {
+	e := newPollEnv(t, []domain.ProviderKey{pollKey(64, pollProvZai, domain.KeyStatusEnabled, "", nil, 0, 0)})
+	e.reader.errs[64] = noPlanErr("zai")
+	e.run()
+	e.deps.applyErr = errors.New("update failed")
+	if rep := e.run(); rep != (PollReport{Read: 1, Failed: 1}) {
+		t.Errorf("rodada 2: relatório = %+v, want {Read:1 Failed:1}", rep)
+	}
+	e.requireNoStateChange()
+	e.deps.applyErr = nil
+	if rep := e.run(); rep != (PollReport{Read: 1, Disabled: 1}) {
+		t.Errorf("rodada 3: relatório = %+v, want {Read:1 Disabled:1}", rep)
+	}
+	if lru := e.lru.Disabled(); len(lru) != 1 || lru[0] != 64 {
+		t.Errorf("LRU = %v, want [64]", lru)
 	}
 }
 

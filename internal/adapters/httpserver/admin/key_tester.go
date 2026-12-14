@@ -32,6 +32,9 @@ import (
 // Mapeamento de resposta do provedor → ação:
 //
 //	200 (chat OK)        → enabled (reativa, zera contadores)
+//	                      EXCETO quando a leitura NOVA da cota diz que a conta
+//	                      não tem plano de código (no_plan, #60) → NÃO ativa:
+//	                      auto_disabled + no_plan, sem data de retorno
 //	401 (auth)           → auto_disabled + auth_failed (sem disabled_until)
 //	403 (auth)           → auto_disabled + auth_failed (sem disabled_until)
 //	                      EXCETO quando o corpo indica limite concorrente
@@ -336,6 +339,22 @@ func (kt *keyTesterImpl) testKey(ctx context.Context, orgID domain.OrganizationI
 	}
 
 	newStatus, reason, disabledUntil, persist := decideTestAction(resp.StatusCode, resp.Header, respBody)
+	// Guarda do plano (#60): a sonda de chat continua como está, mas um
+	// resultado que ATIVARIA a chave (200) exige plano de código ativo. A cota
+	// é lida SÓ nesse caso, com force=true; qualquer outro resultado da
+	// leitura — rede, provedor, formato, sem leitor, sem serviço — deixa o
+	// teste se comportar como hoje. Vale para o teste individual e para o
+	// test-all, que passam por aqui.
+	var quotaErr error
+	if persist && newStatus == string(domain.KeyStatusEnabled) {
+		quotaErr = freshQuotaError(ctx, app.keyQuotaService, orgID, k.ID)
+	}
+	action := applyNoPlanGuard(newStatus, reason, disabledUntil, persist, quotaErr)
+	newStatus, reason, disabledUntil, persist = action.newStatus, action.reason, action.until, action.persist
+	noPlan := action.blocked
+	if noPlan {
+		hint = action.hint // a dica é a falta de plano, não o corpo do chat
+	}
 	switch {
 	case !persist:
 		// Erro de infra (5xx) ou 4xx não mapeado → não mexe no status.
@@ -357,30 +376,40 @@ func (kt *keyTesterImpl) testKey(ctx context.Context, orgID domain.OrganizationI
 		}
 		// Auditoria da transição (issue #19, RF-03). Best-effort.
 		kt.auditTestTransition(ctx, orgID, k.ID, actorUserID, "provider_key.test_enable",
-			resp.StatusCode, "", "", latency)
+			resp.StatusCode, "", "", latency, nil)
 		result.OK = true
 		result.NewStatus = string(domain.KeyStatusEnabled)
 		result.Message = fmt.Sprintf("OK · %dms", latency.Milliseconds())
 		result.ErrorHint = ""
 	case newStatus == string(domain.KeyStatusAutoDisabled):
-		// 401/403/429 → desativa.
+		// 401/403/429 → desativa; 200 + no_plan (#60) → mantém desativada.
 		if err := app.keyRepo.ApplyTestStatus(ctx, orgID, k.ID, false, reason, disabledUntil, &hint); err != nil {
 			result.OK = false
 			result.Message = "Falha do provedor mas erro ao atualizar status: " + err.Error()
 			return &result, nil
 		}
-		// Auditoria da transição com a camada do limite + mensagem upstream
-		// sanitizada (issue #19, RF-03). Best-effort.
-		layer, _ := routing.ClassifyLimitLayer(providerSlug, resp.StatusCode, string(respBody))
-		kt.auditTestTransition(ctx, orgID, k.ID, actorUserID, "provider_key.test_disable",
-			resp.StatusCode, layer, hint, latency)
-		// Desbloqueio pela leitura (RF-15): no 429 a data recém-gravada é
-		// provisória (Retry-After ou fallback de 1h); a leitura da cota real
-		// pode corrigi-la em segundo plano — mesmo corretor do auto-disable.
-		kt.scheduleQuotaUnlock(ctx, orgID, k.ID, reason, disabledUntil, layer)
+		if noPlan {
+			// A sonda respondeu 200, mas a conta não tem plano de código: a
+			// chave NÃO é ativada — fica auto_disabled + no_plan, sem data.
+			kt.auditTestTransition(ctx, orgID, k.ID, actorUserID, "provider_key.test_disable",
+				resp.StatusCode, "", hint, latency,
+				map[string]any{"reason": string(domain.ReasonNoPlan), "trigger": triggerQuotaRead})
+			result.Message = action.message
+			result.ErrorHint = ""
+		} else {
+			// Auditoria da transição com a camada do limite + mensagem upstream
+			// sanitizada (issue #19, RF-03). Best-effort.
+			layer, _ := routing.ClassifyLimitLayer(providerSlug, resp.StatusCode, string(respBody))
+			kt.auditTestTransition(ctx, orgID, k.ID, actorUserID, "provider_key.test_disable",
+				resp.StatusCode, layer, hint, latency, nil)
+			// Desbloqueio pela leitura (RF-15): no 429 a data recém-gravada é
+			// provisória (Retry-After ou fallback de 1h); a leitura da cota real
+			// pode corrigi-la em segundo plano — mesmo corretor do auto-disable.
+			kt.scheduleQuotaUnlock(ctx, orgID, k.ID, reason, disabledUntil, layer)
+			result.Message = formatDisabledMessage(resp.StatusCode, reason, disabledUntil, latency)
+		}
 		result.OK = false
 		result.NewStatus = string(domain.KeyStatusAutoDisabled)
-		result.Message = formatDisabledMessage(resp.StatusCode, reason, disabledUntil, latency)
 	}
 
 	// Log estruturado: apenas key_id, provider, status. NUNCA decrypted/auth.
@@ -398,6 +427,8 @@ func (kt *keyTesterImpl) testKey(ctx context.Context, orgID domain.OrganizationI
 // audit_log (issue #19, RF-03). Best-effort: falhas são silenciosas — a
 // auditoria não pode derrubar o teste já persistido. errorMessage DEVE vir
 // sanitizado (sanitizeHint/SanitizeUpstreamMessage) — nunca contém a chave.
+// extra, quando não-nil, acrescenta campos ao metadata (ex.: reason/trigger
+// da guarda do plano, #60); nil mantém o payload de sempre.
 func (kt *keyTesterImpl) auditTestTransition(
 	ctx context.Context,
 	orgID domain.OrganizationID,
@@ -408,6 +439,7 @@ func (kt *keyTesterImpl) auditTestTransition(
 	limitLayer string,
 	errorMessage string,
 	latency time.Duration,
+	extra map[string]any,
 ) {
 	app := kt.app
 	if app.auditRepo == nil {
@@ -417,6 +449,9 @@ func (kt *keyTesterImpl) auditTestTransition(
 	meta := map[string]any{
 		"status_code": statusCode,
 		"latency_ms":  latency.Milliseconds(),
+	}
+	for k, v := range extra {
+		meta[k] = v
 	}
 	if limitLayer != "" {
 		meta["limit_layer"] = limitLayer

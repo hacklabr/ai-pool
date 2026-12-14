@@ -155,6 +155,7 @@ usa os defaults; para ajustar, passe por `extraEnv` (tempos são Go durations
 | `AIPP_QUOTA_SELECT_SKIP_PCT` | `100` | percentual usado a partir do qual a chave fica fora da escolha de sessão nova (50..100) |
 | `AIPP_QUOTA_POLL_INTERVAL` | `5m` | intervalo da leitura periódica que desativa a chave com a janela estourada (`0` desliga) |
 | `AIPP_QUOTA_POLL_CONCURRENCY` | `4` | leituras em paralelo por rodada da tarefa periódica (>= 1 com a tarefa ligada) |
+| `AIPP_QUOTA_NO_PLAN_DISABLE` | `true` | tira do pool, sem retorno agendado, a chave cuja conta não tem plano de código ativo (2 leituras consecutivas); `false` só desliga a desativação automática — reativar, testar ou cadastrar continua bloqueado quando o provedor diz `no_plan` |
 
 `AIPP_QUOTA_SNAPSHOT_TTL` deve ser maior que o intervalo da leitura periódica (`AIPP_QUOTA_POLL_INTERVAL`), senão a leitura envelhece entre rodadas e a escolha de chave volta ao critério de menos usada recentemente.
 

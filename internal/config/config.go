@@ -100,6 +100,13 @@ type Config struct {
 	QuotaPollInterval    time.Duration // AIPP_QUOTA_POLL_INTERVAL (default 5m; 0 desliga)
 	QuotaPollConcurrency int           // AIPP_QUOTA_POLL_CONCURRENCY (default 4)
 
+	// Chave sem plano de código ativo (#60): a leitura periódica tira do pool,
+	// SEM retorno agendado, a chave ativa cuja conta não tem plano de coding —
+	// na segunda leitura consecutiva. Desligado, o poller não desativa; as
+	// proteções de ativação (reativação manual, teste de chave e cadastro) e a
+	// devolução quando o plano volta continuam valendo.
+	QuotaNoPlanDisable bool // AIPP_QUOTA_NO_PLAN_DISABLE (default true)
+
 	// Leitura da cota real dos planos (RF-14): tempo máximo de cada leitura
 	// na API de uso do provedor e idade máxima de uma leitura reaproveitada
 	// do painel. Ambos devem ser > 0.
@@ -175,6 +182,9 @@ func Load() (*Config, error) {
 		// Go duration ("5m"); "0" desliga a leitura periódica.
 		QuotaPollInterval:    getduration("AIPP_QUOTA_POLL_INTERVAL", 5*time.Minute),
 		QuotaPollConcurrency: getenvInt("AIPP_QUOTA_POLL_CONCURRENCY", 4),
+
+		// Interruptor da desativação automática por "sem plano de código" (#60).
+		QuotaNoPlanDisable: getbool("AIPP_QUOTA_NO_PLAN_DISABLE", true),
 
 		// Go duration ("8s", "15m").
 		QuotaReadTimeout: getduration("AIPP_QUOTA_READ_TIMEOUT", 8*time.Second),

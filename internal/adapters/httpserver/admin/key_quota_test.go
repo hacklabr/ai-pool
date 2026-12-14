@@ -312,6 +312,7 @@ func TestKeyQuotaRoute_Erros(t *testing.T) {
 		{"provedor com mensagem de 80 runas inteiras", &domain.QuotaError{Kind: domain.QuotaErrProvider, Msg: strings.Repeat("y", 80)}, "erro do provedor: " + strings.Repeat("y", 80) + "<", "warning"},
 		{"resposta não reconhecida", &domain.QuotaError{Kind: domain.QuotaErrMalformed}, "resposta do provedor não reconhecida", ""},
 		{"rede", &domain.QuotaError{Kind: domain.QuotaErrNetwork}, "falha de rede", ""},
+		{"sem plano de código ativo (#60)", &domain.QuotaError{Kind: domain.QuotaErrNoPlan, Source: "zai", Status: 200, Msg: "conta sem plano de código no provedor"}, "sem plano de código ativo no provedor", ""},
 		{"chave inexistente", fmt.Errorf("quota: load key: %w", postgres.ErrNotFound), "chave não encontrada", ""},
 		{"erro de infra", errors.New("quota: decrypt key: kek antiga"), "não foi possível ler a cota", ""},
 	}
@@ -622,7 +623,7 @@ func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 		`<span class="c-key-row__return-in">↻ volta `,
 		`<time class="c-key-row__return-at" datetime="` + until.UTC().Format("2006-01-02T15:04:05Z") + `">`,
 		`>` + until.Local().Format("02/01/2006 15:04") + `</time>`,
-		`motivo: quota_exceeded · 3 erros`,
+		`motivo: cota do plano esgotada · 3 erros`,
 		`c-key-row__foot`,
 		`c-key-row__actions`,
 	} {
@@ -652,7 +653,5 @@ func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 		t.Errorf("cartão 8 deveria manter só o aviso sem data: %s", row8)
 	}
 }
-
-func ptrT(v time.Time) *time.Time { return &v }
 
 func ptrS(s string) *string { return &s }

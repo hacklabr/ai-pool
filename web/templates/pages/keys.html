@@ -98,7 +98,7 @@
           {{/* Rodapé: motivo (quando houver) à esquerda, ações à direita. */}}
           <div class="c-key-row__foot">
             {{if $k.DisabledReason}}
-              <div class="c-key-row__meta u-text-muted">motivo: {{$k.DisabledReason}}{{if gt $k.ErrorCount 0}} · {{$k.ErrorCount}} erros{{end}}</div>
+              <div class="c-key-row__meta u-text-muted">motivo: {{keyDisabledReasonLabel $k.DisabledReason}}{{if gt $k.ErrorCount 0}} · {{$k.ErrorCount}} erros{{end}}</div>{{/* (#60 B) */}}
             {{end}}
             <div class="c-key-row__actions">
               <button class="c-button c-button--ghost c-button--sm"
