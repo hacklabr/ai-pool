@@ -370,6 +370,31 @@ func main() {
 	}
 
 	// --- #42 leitura periódica ---
+	// Tarefa periódica (RF-17): relê a cota de cada chave de provedor com
+	// leitor, mantém a view fresca (painel + escolha de chave) e tira do pool,
+	// antes do primeiro erro, a chave cuja janela estourou. O repositório de
+	// chaves serve como fonte (ListAll) e como destino das transições.
+	// AIPP_QUOTA_POLL_INTERVAL=0 desliga a tarefa.
+	var quotaPoller *quota.Poller
+	if pool != nil && quotaService != nil && cfg.QuotaPollInterval > 0 {
+		keyRepo := postgres.NewKeyRepo(pool)
+		quotaPoller = quota.NewPoller(
+			quotaService,
+			keyRepo,
+			postgres.NewProviderRepo(pool),
+			keyRepo,
+			nil, // (#42) lru: notificação direta fica para o ajuste pós-integração; o motor descarta o candidato vencido na próxima escolha
+			postgres.NewKeyTransitionAuditorAdapter(postgres.NewAuditRepo(pool)),
+			domain.OrganizationID(cfg.DefaultOrgID),
+			quota.PollerConfig{Interval: cfg.QuotaPollInterval, Concurrency: cfg.QuotaPollConcurrency},
+			logger,
+		)
+	}
+	if quotaPoller != nil {
+		quotaCtx, quotaCancel := context.WithCancel(context.Background())
+		go quotaPoller.Start(quotaCtx)
+		defer quotaCancel()
+	}
 
 	// Admin handler: real se DB conectado, stub 503 caso contrário.
 	var adminHandler http.Handler
