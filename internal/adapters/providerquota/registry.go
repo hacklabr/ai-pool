@@ -17,7 +17,8 @@
 // decodificação de parse.go. Ambos já vêm na tabela default de NewRegistry.
 //
 // Segurança: a chave vai só no header Authorization; o logger injetado
-// recebe apenas host, status e duração — nunca a chave, a URL nem o corpo.
+// recebe apenas host, status e duração — nunca a chave, a URL nem o corpo;
+// e a chave é removida da mensagem de erro caso o provedor a ecoe.
 // Este pacote nunca usa slog.Default().
 package providerquota
 
@@ -184,6 +185,9 @@ func (r *Registry) Supports(providerBaseURL string) bool {
 //   - corpo 200 acima de MaxBody    → malformed_response
 //   - status ≠ 200 sem erro do leitor → classificado pelo status (defesa)
 //   - leitor com erro fora do contrato → malformed_response
+//
+// Em toda falha, Msg sai sem a chave — mesmo que o provedor a ecoe no corpo
+// ou na mensagem de erro.
 func (r *Registry) ReadQuota(ctx context.Context, providerBaseURL, apiKey string) (*domain.QuotaSnapshot, error) {
 	host := hostKey(providerBaseURL)
 	entry, ok := r.hosts[host]
@@ -237,6 +241,11 @@ func (r *Registry) ReadQuota(ctx context.Context, providerBaseURL, apiKey string
 		}
 		body = body[:limit] // em erro, a mensagem sanitizada basta
 	}
+	if status != http.StatusOK {
+		// Corpo de erro só abastece a mensagem: a chave sai antes de qualquer
+		// truncamento, para não sobrar um pedaço dela se o provedor a ecoar.
+		body = []byte(redactKey(string(body), apiKey))
+	}
 
 	snap, rerr := entry.read(status, body)
 	if status != http.StatusOK && rerr == nil {
@@ -256,6 +265,9 @@ func (r *Registry) ReadQuota(ctx context.Context, providerBaseURL, apiKey string
 		if qe.Status == 0 {
 			qe.Status = status
 		}
+		// Um envelope de falha dentro de um 200 (formato da Z.ai) pode trazer
+		// a chave na msg do provedor: a mensagem devolvida nunca a contém.
+		qe.Msg = redactKey(qe.Msg, apiKey)
 		return nil, rerr
 	}
 	if snap == nil {
@@ -274,6 +286,16 @@ func statusError(status int, body []byte) *domain.QuotaError {
 		kind = domain.QuotaErrAuthFailed
 	}
 	return &domain.QuotaError{Kind: kind, Status: status, Msg: routing.SanitizeUpstreamMessage(body)}
+}
+
+// redactKey troca a chave por [redacted] no texto — defesa em profundidade
+// para o caso de o provedor ecoá-la no corpo ou na mensagem de erro: a
+// mensagem de erro nunca contém a chave (domain.QuotaError.Msg).
+func redactKey(text, apiKey string) string {
+	if text == "" || apiKey == "" {
+		return text
+	}
+	return strings.ReplaceAll(text, apiKey, "[redacted]")
 }
 
 // hostKey extrai a chave de tabela (host sem porta, minúsculas) do endereço-

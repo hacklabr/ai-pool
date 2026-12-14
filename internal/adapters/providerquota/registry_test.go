@@ -253,28 +253,35 @@ func TestRegistry_ReadQuota_LeitoresDaTabelaDefault(t *testing.T) {
 // leitores reais (status de erro, envelope success:false, corpo
 // irreconhecível) a chave não aparece nos logs — mesmo quando o provedor a
 // ecoa no corpo de erro. O logger é o cru de teste (sem SanitizingHandler):
-// a prova é de que o próprio pacote não emite o segredo.
+// a prova é de que o próprio pacote não emite o segredo. A chave ecoada
+// também some da mensagem do erro (QuotaError.Msg), inclusive quando o
+// truncamento da sanitização cortaria a chave no meio.
 func TestRegistry_LogSemSegredo_CaminhosDeErro(t *testing.T) {
 	cases := []struct {
-		name   string
-		host   string
-		path   string
-		h      http.HandlerFunc
-		kind   domain.QuotaErrorKind
-		status int
+		name     string
+		host     string
+		path     string
+		h        http.HandlerFunc
+		kind     domain.QuotaErrorKind
+		status   int
+		redacted bool // o corpo ecoa a chave na mensagem: deve vir [redacted]
 	}{
 		{"zai 401 com a chave no corpo", zaiHost, "/api/monitor/usage/quota/limit",
-			respond(401, `{"error":"invalid key `+testKey+`"}`), domain.QuotaErrAuthFailed, 401},
+			respond(401, `{"error":"invalid key `+testKey+`"}`), domain.QuotaErrAuthFailed, 401, true},
 		{"zai envelope de credencial com a chave na msg", zaiHost, "/api/monitor/usage/quota/limit",
-			respond(200, `{"code":1001,"msg":"token `+testKey+` expired","success":false}`), domain.QuotaErrAuthFailed, 200},
+			respond(200, `{"code":1001,"msg":"token `+testKey+` expired","success":false}`), domain.QuotaErrAuthFailed, 200, true},
 		{"zai corpo irreconhecível", zaiHost, "/api/monitor/usage/quota/limit",
-			respond(200, `<html>`+testKey+`</html>`), domain.QuotaErrMalformed, 200},
+			respond(200, `<html>`+testKey+`</html>`), domain.QuotaErrMalformed, 200, false},
 		{"kimi 401 (sonda)", kimiHost, "/coding/v1/usages",
-			respond(401, kimiProbeAuthFixture), domain.QuotaErrAuthFailed, 401},
+			respond(401, kimiProbeAuthFixture), domain.QuotaErrAuthFailed, 401, false},
 		{"kimi 500 com a chave no corpo", kimiHost, "/coding/v1/usages",
-			respond(500, `{"error":"`+testKey+`"}`), domain.QuotaErrProvider, 500},
+			respond(500, `{"error":"`+testKey+`"}`), domain.QuotaErrProvider, 500, true},
 		{"kimi corpo irreconhecível", kimiHost, "/coding/v1/usages",
-			respond(200, `{"usages":{"limit_5h":"`+testKey+`"}}`), domain.QuotaErrMalformed, 200},
+			respond(200, `{"usages":{"limit_5h":"`+testKey+`"}}`), domain.QuotaErrMalformed, 200, false},
+		{"kimi 500 com a chave cortada pelo truncamento da sanitização", kimiHost, "/coding/v1/usages",
+			// 190 caracteres antes da chave: sem a redação antes do truncamento
+			// (200 de saída), sobraria "sk-REGISTR" na mensagem.
+			respond(500, strings.Repeat("x", 190)+testKey+strings.Repeat("y", 50)), domain.QuotaErrProvider, 500, true},
 	}
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -294,6 +301,12 @@ func TestRegistry_LogSemSegredo_CaminhosDeErro(t *testing.T) {
 			}
 			if qe.Kind != c.kind || qe.Source == "" || qe.Status != c.status {
 				t.Errorf("erro = {%s %q %d}, want {%s <origem> %d}", qe.Kind, qe.Source, qe.Status, c.kind, c.status)
+			}
+			if strings.Contains(err.Error(), testKey[:8]) {
+				t.Errorf("SEGREDO (ou pedaço) NO ERRO: %v", err)
+			}
+			if got := strings.Contains(qe.Msg, "[redacted]"); got != c.redacted {
+				t.Errorf("Msg = %q, [redacted] presente = %v, want %v", qe.Msg, got, c.redacted)
 			}
 		})
 	}
