@@ -59,7 +59,8 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
 ### RF-03 — Auto-disable e reativação de chaves
 - **5 erros em janela de 2 min** → chave vai para `auto_disabled` (threshold/janela
   configuráveis), com motivo classificado (`quota_exceeded`, `rate_limited`,
-  `error_threshold`, `auth_failed`, `parse_failed_retry`).
+  `error_threshold`, `auth_failed`, `parse_failed_retry`; `no_plan` vem da
+  leitura da cota — RF-18).
 - **Parse da mensagem de erro do provedor** (registry de parsers por provedor)
   para extrair a data de liberação de cota → `disabled_until`. Essa data é
   **provisória** (auditoria `disabled_until_source: error_text`).
@@ -71,8 +72,11 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   progressiva ficam como data provisória e plano B. A chave também pode sair do
   pool **antes do primeiro erro**, pela leitura periódica da cota (RF-17).
 - **Reativação dupla:** scheduler a cada 30 s (`FOR UPDATE SKIP LOCKED`) +
-  reativação lazy no próximo request; LRU store notificado.
-- Admin pode **force-disable/force-enable** (`manual_disabled` ignora `disabled_until`).
+  reativação lazy no próximo request; LRU store notificado. **Exceção:** o motivo
+  `no_plan` (RF-18) fica com `disabled_until` NULL — nem o scheduler nem a
+  reativação lazy devolvem a chave enquanto a conta não tiver plano.
+- Admin pode **force-disable/force-enable** (`manual_disabled` ignora `disabled_until`);
+  o force-enable é recusado (409) quando a leitura da cota diz `no_plan` (RF-18).
 - **Teste de chave sob demanda** (`POST /keys/{id}/test` e `/keys/test-all`):
   chamada real `chat/completions` com `max_tokens=1` e sem `temperature`
   (provedor aplica o default); 200 reabilita, 401 marca `auth_failed`; 403
@@ -93,8 +97,9 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
 ### RF-05 — Painel admin (server-rendered)
 - Telas: login (multi-step com slots MFA/OAuth reservados), dashboard, usuários,
   detalhe de usuário, provedores, modelos, chaves (4 estados visuais +
-  force enable/disable + a linha **"cota no provedor"** por chave, carregada
-  sob demanda — RF-14), tokens, meus tokens, meu uso, auditoria.
+  force enable/disable + o bloco **"cota no provedor"** por chave, com barras de
+  medição, faixas de cor e motivo em PT-BR, carregado sob demanda — RF-14),
+  tokens, meus tokens, meu uso, auditoria.
 - RBAC `admin`/`user`: `/web/admin/*` e `/api/web/admin/*` exigem role admin;
   `/web/me/*` e `/web/dashboard` para qualquer role (user vê só o próprio uso).
 - Sessão cookie `aipp_sess` HttpOnly + SameSite=Lax + Secure (prod), TTL 12 h;
@@ -150,7 +155,8 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   aplicado na migration); tela admin com filtros e JSON paginado.
 - **Cobertura atual:** ações de convites e as transições de chave
   (`provider_key.auto_disable`, `.manual_disable`, `.manual_enable`,
-  `.reactivate`, `.test_disable`, `.quota_adjust`) gravam auditoria. CRUDs de
+  `.reactivate`, `.test_disable`, `.test_enable`, `.quota_adjust`) gravam
+  auditoria. CRUDs de
   usuários/provedores/chaves/modelos/tokens ainda não auditam (dívida conhecida).
 
 ### RF-10 — Saúde e operação
@@ -266,23 +272,36 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   também envelope com `code` 1001–1004, 401 ou 403; na Kimi também um objeto
   `error` de credencial/permissão dentro de um 200), `provider_error`,
   `malformed_response` (nenhuma janela legível, corpo inválido ou grande
-  demais), `network_error`. Payload vazio (`{}` com HTTP 200 na Kimi) e
-  "conta sem plano de código" (Z.ai: HTTP 200 com `code:500`) são **erro do
-  provedor** — a chave autentica, não há cota para ler —, não resposta
-  malformada. Formato desconhecido é erro explícito, nunca zero.
+  demais), `network_error` e `no_plan` — a conta não tem plano de código ativo
+  (payload vazio `{}` com HTTP 200 na Kimi; Z.ai: HTTP 200 com `code:500` e msg
+  "…coding plan"), a chave autentica, não há cota para ler: é a única classe que
+  desativa a chave (RF-18), não resposta malformada. Formato desconhecido é erro
+  explícito, nunca zero.
 - **Painel:** cada cartão da tela de chaves carrega, sob demanda (HTMX
-  `hx-trigger="load"`), a linha **"cota no provedor"** (`partials/key_quota.html`
-  — uma janela por item com % usado, "esgotada", valores e "renova …", plano,
-  "lido HH:MM" e botão atualizar): `GET /web/admin/keys/{id}/quota` (sessão +
-  papel admin, grupo de páginas); `?refresh=1` ignora a última leitura em
-  memória. Erros aparecem como texto claro dentro do fragmento ("sem leitura de
-  cota para este provedor", "autenticação recusada pelo provedor", "resposta
-  do provedor não reconhecida", "falha de rede"; no erro do provedor,
-  "erro do provedor: <motivo>" — a mensagem dele, já sanitizada e sem a
-  chave, truncada em 80 runas: "erro do provedor: conta sem plano de
-  código no provedor", "erro do provedor: resposta vazia do provedor (conta
-  sem plano de código?)"; sem mensagem, "provedor indisponível") — nunca como
-  0%. Sem DB, o fragmento diz "leitura de cota não configurada".
+  `hx-trigger="load"`), o bloco **"cota no provedor"** (`partials/key_quota.html`)
+  por `GET /web/admin/keys/{id}/quota` (sessão + papel admin, grupo de páginas);
+  `?refresh=1` ignora a última leitura em memória. O bloco traz cabeçalho
+  (plano, "lido HH:MM", botão ↻) e uma linha por janela com o percentual
+  arredondado a uma casa em destaque (`role="meter"`), barra de medição com
+  faixas de cor (normal < 70%; atenção ≥ 70%; crítica ≥ 95%; selo "esgotada" a
+  partir de 100%), valores usado/total e "renova …". Erros aparecem como texto
+  claro com tom visual (`warning` quando pede ação — autenticação recusada ou
+  erro do provedor; `muted` quando não há o que fazer — provedor sem leitura):
+  "sem leitura de cota para este provedor", "autenticação recusada pelo
+  provedor", "resposta do provedor não reconhecida", "falha de rede", "sem plano
+  de código ativo no provedor" (RF-18) e, no erro do provedor,
+  "erro do provedor: <motivo>" — a mensagem dele, já sanitizada e sem a chave,
+  truncada em 80 runas; sem mensagem, "provedor indisponível". Nunca 0%.
+  Sem DB, o fragmento diz "leitura de cota não configurada".
+- **Cartão de chave (RF-14/#60):** cabeçalho com o status e, para
+  `auto_disabled`, a data de retorno em destaque ("↻ volta …", "↻ reativação
+  pendente", ou "sem data de reativação agendada"); rodapé com o motivo em
+  PT-BR (`keyDisabledReasonLabel`: "cota do plano esgotada", "sem plano de
+  código ativo", "autenticação recusada", "desativada manualmente"…) e as
+  ações. O botão **"Atualizar cotas"** relê a cota de todas as chaves
+  (`?refresh=1`, sem testar conexões); **"Testar todas"** grava uma flag
+  (`sessionStorage`) que faz a página recarregar já com a cota nova de cada
+  chave.
 - **Última leitura em memória** (`store.MemoryQuotaView`, porta
   `domain.QuotaView`): `Put` só substitui por leitura mais recente; `Get` é
   O(1), sem I/O — pode ser consultada no caminho da escolha de chave. Perde-se
@@ -292,8 +311,10 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   `AIPP_QUOTA_READ_TIMEOUT` (8s; > 0 — o mesmo limite vale no serviço, no
   leitor HTTP e na resolução do corretor de desbloqueio).
 - **Métrica** `aipp_quota_reads_total{source,result}` (`source` em
-  `zai|kimi|unknown`; `result` = `ok` ou a classe do erro): uma por tentativa
-  — painel, leitura periódica (RF-17) e correção do desbloqueio (RF-15).
+  `zai|kimi|unknown`; `result` = `ok` ou a classe do erro — `not_supported`,
+  `auth_failed`, `provider_error`, `malformed_response`, `network_error`,
+  `no_plan`): uma por tentativa — painel, leitura periódica (RF-17) e correção
+  do desbloqueio (RF-15).
 - A **estimativa local** do uso do plano (rodadas R02–R04: ciclo do plano,
   calibração empírica, subutilização) continua existindo, inclusive para
   provedores sem leitura; a leitura real é o complemento, não a substitui.
@@ -374,6 +395,53 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   - Qualquer outra razão (`auth_failed`, `rate_limited`, `error_threshold`,
     manual), leitura recusada ou com erro → **nenhum estado muda** (no Kimi,
     uma chave comum é recusada no endpoint de uso e ainda assim conversa).
+  - Exceção de regra própria: a leitura `no_plan` (conta sem plano de código)
+    tira a chave ativa do pool **sem retorno agendado** na segunda leitura
+    consecutiva — e a devolve quando o plano volta (RF-18, interruptor
+    `AIPP_QUOTA_NO_PLAN_DISABLE`, ligado por padrão).
+
+### RF-18 — Chave sem plano de código ativo permanece inativa
+- **Regra do produto (#60):** a chave cuja conta não tem plano de código ativo
+  no provedor **permanece inativa**. O caso é uma classe própria de erro da
+  leitura, `no_plan` (`domain.QuotaErrNoPlan`): a chave autentica e o provedor
+  respondeu, mas não há plano de onde ler cota — Z.ai: HTTP 200 com `code:500`
+  e msg "…coding plan"; Kimi: corpo vazio `{}` (ou `usage`/`limits`/`usages`
+  todos vazios). É a única classe de erro que desativa a chave; as demais
+  (rede, provedor, formato, autenticação) não dizem nada sobre o plano.
+- **Desativação pelo poller:** na **segunda leitura consecutiva** `no_plan` de
+  chave ativa, `ApplyTestStatus(ok=false, até nil)` grava `auto_disabled` +
+  motivo `no_plan` (`domain.ReasonNoPlan`) + **`disabled_until` NULL** — sem
+  retorno agendado, então nem o agendador (30 s) nem a reativação lazy a
+  devolvem. A contagem de leituras fica **em memória** (perdida no restart);
+  qualquer outro resultado, ou a chave fora do pool, zera a sequência.
+  Interruptor `AIPP_QUOTA_NO_PLAN_DISABLE` (ligado; desliga só a desativação
+  automática — as guardas de ativação e a devolução continuam valendo). Auditoria
+  `provider_key.auto_disable` com `trigger: quota_poll`, `reason: no_plan` e
+  `consecutive`.
+- **Guardas de ativação** (sempre com leitura NOVA, `force=true`; só o
+  `no_plan` positivo bloqueia — rede, provedor, formato, sem leitor ou sem
+  serviço de cota deixam o comportamento de antes):
+  1. **Reativação manual** (`POST /api/web/admin/keys/{id}/force-enable`):
+     recusada com **409** + envelope `no_plan` ("A conta desta chave não tem
+     plano de código ativo no provedor; não é possível reativá-la.").
+  2. **Teste de chave** (individual e "Testar todas"): a sonda de chat
+     continua, mas um resultado que **ativaria** (200) exige plano; com
+     `no_plan`, a chave fica `auto_disabled` + `no_plan`, sem data, com a
+     mensagem "sem plano de código ativo no provedor — chave mantida
+     desativada" (auditoria `provider_key.test_disable`,
+     `trigger: quota_read`).
+  3. **Cadastro** (`POST /api/web/admin/keys`): a chave **é
+     registrada**, mas já nasce `auto_disabled` + `no_plan`, com
+     `disabled_until` NULL e a observação "Chave cadastrada, mas mantida
+     desativada: a conta não tem plano de código ativo no provedor."
+     (auditoria `provider_key.auto_disable`, `trigger: key_create`).
+- **Devolução:** o plano voltando, a leitura periódica com folga ajusta a data
+  para **agora** (motivo `no_plan` até lá) e o agendador a devolve; leitura com
+  a janela esgotada vira `quota_exceeded` com a renovação real.
+- **Migration** `202612141400_add_key_disabled_reason_no_plan.{up,down}.sql`:
+  amplia o CHECK de `provider_keys.disabled_reason` para aceitar `no_plan`
+  (o down reclassifica as linhas como `auth_failed` antes de restaurar o CHECK
+  anterior).
 
 ## 3. Requisitos não-funcionais
 

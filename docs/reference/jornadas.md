@@ -1,6 +1,6 @@
 # Jornadas dos usuários — AI Provider Pool (documento vivo)
 
-> Criado em: 2026-08-13 · Última revisão: 2026-12-14 (jornadas 1c, 2.2, 2.5 e 2.7 — cota real dos planos)
+> Criado em: 2026-08-13 · Última revisão: 2026-12-14 (jornadas 1c, 2.2, 2.5 e 2.7 — cota real dos planos, RF-14 a RF-18)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo: descreve as jornadas **como existem hoje** no produto.
 > Atores: **Consumidor da API** (role `user`), **Administrador** (role `admin`),
@@ -82,6 +82,12 @@ visibilidade de uso.
      `max_tokens=1` e atualiza status (200 reabilita; 401 → `auth_failed`;
      429 → `quota_exceeded` com reativação agendada — em provedor com leitor
      de cota, a data é corrigida em segundo plano pela renovação real, RF-15).
+     O 200 **não reativa** quando a leitura da cota diz que a conta não tem
+     plano de código ativo: a chave fica desativada, motivo `no_plan`, sem
+     data de retorno (RF-18). Cadastrar uma chave assim também é possível,
+     mas ela já nasce desativada; e "Forçar reativação" é recusada (409) com
+     a mensagem "A conta desta chave não tem plano de código ativo no
+     provedor; não é possível reativá-la."
 3. **Convidar usuário:** em Usuários → criar convite (só o username) → copiar o
    comando `curl | bash` exibido uma única vez → enviar ao usuário. Acompanha
    status pending/used; revoga convites não usados (expiram em 24 h).
@@ -89,18 +95,25 @@ visibilidade de uso.
    desabilitar/reabilitar (efeito imediato no próximo request; não pode
    desabilitar a si mesmo); listar/revogar tokens de qualquer usuário.
 5. **Acompanhar saúde do pool:** tela de Chaves mostra estados
-   `enabled / auto_disabled / manual_disabled`, motivo, contadores de erro e
-   `disabled_until`, e, por chave, a linha **"cota no provedor"** (as janelas
-   que o provedor informar — nos planos do pool, 5h e semanal —, % usado,
-   quando renova, plano e horário da leitura; carregada sob demanda, com botão
-   atualizar; em provedor sem leitura ou com falha aparece um texto — no erro
-   do provedor, com o motivo informado por ele, ex.: "conta sem plano de
-   código no provedor" —, nunca 0%; RF-14); pode forçar disable/enable. Chaves
-   se auto-desabilitam (5 erros/2
-   min) ou saem do pool antes do primeiro erro quando a leitura periódica vê a
-   janela estourada (RF-17); em provedores com leitor, a data de desbloqueio é
-   corrigida para a renovação real (RF-15) e reativam sozinhas na data certa
-   (scheduler 30 s + lazy).
+   `enabled / auto_disabled / manual_disabled`, motivo em PT-BR (ex.: "cota do
+   plano esgotada", "sem plano de código ativo"), contadores de erro e, para
+   `auto_disabled`, a data de retorno em destaque no cabeçalho ("↻ volta …",
+   "↻ reativação pendente", ou "sem data de reativação agendada"); pode forçar
+   disable/enable. O bloco **"cota no provedor"** de cada chave mostra as
+   janelas que o provedor informar — nos planos do pool, 5h e semanal — com o
+   % usado em destaque, barra de medição com faixas de cor (atenção a partir
+   de 70%, crítica a partir de 95%, "esgotada" a partir de 100%), quando
+   renova, plano e horário da leitura; carregado sob demanda, com botão ↻ por
+   chave e **"Atualizar cotas"** para todas (sem testar conexões). Em provedor
+   sem leitura ou com falha aparece um texto — no erro do provedor, com o
+   motivo informado por ele —, nunca 0% (RF-14). Chaves se auto-desabilitam
+   (5 erros/2 min) ou saem do pool antes do primeiro erro quando a leitura
+   periódica vê a janela estourada (RF-17); em provedores com leitor, a data
+   de desbloqueio é corrigida para a renovação real (RF-15) e reativam
+   sozinhas na data certa (scheduler 30 s + lazy). A chave cuja conta não tem
+   plano de código ativo **permanece inativa** (RF-18): sai do pool na segunda
+   leitura consecutiva, sem data de retorno, e só volta quando o plano volta —
+   nem "Forçar reativação", nem o teste, nem o cadastro a colocam de volta.
 6. **Uso e custos:** Dashboard com KPIs (requests, tokens, **cached_tokens** —
    economia de cache, erros) e gráficos por usuário/provedor/modelo em janela
    de tempo. (Custo em dólar: pavimentado, ainda não calculado — ROADMAP.)
@@ -111,8 +124,9 @@ visibilidade de uso.
    (90 dias); visões de longo prazo usam o Dashboard (rollups).
 7. **Auditoria:** tela append-only com filtros — cobre ações de convites e as
    transições de chave (`provider_key.auto_disable`, `.manual_disable`,
-   `.manual_enable`, `.reactivate`, `.test_disable`, `.quota_adjust`; a leitura
-   da cota real marca a origem com `trigger: quota_api | quota_poll`); CRUDs
+   `.manual_enable`, `.reactivate`, `.test_disable`, `.test_enable`,
+   `.quota_adjust`; a leitura da cota real marca a origem com
+   `trigger: quota_api | quota_poll | quota_read | key_create`); CRUDs
    ainda não auditam (cobertura parcial é dívida conhecida).
 
 ## Jornada 3 — Operador de plataforma (deploy e operação)
