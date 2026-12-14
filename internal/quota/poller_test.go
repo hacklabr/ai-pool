@@ -681,8 +681,8 @@ func TestPoller_AutoDesativadaPorQuota_JanelaRenovada_VoltaAgora(t *testing.T) {
 	}
 
 	ev := e.auditor.Events()
-	if len(ev) != 1 || ev[0].action != auditActionQuotaAdjust || ev[0].keyID != 12 {
-		t.Fatalf("auditoria = %+v, want 1 evento %s da chave 12", ev, auditActionQuotaAdjust)
+	if len(ev) != 1 || ev[0].action != routing.AuditActionQuotaAdjust || ev[0].keyID != 12 {
+		t.Fatalf("auditoria = %+v, want 1 evento %s da chave 12", ev, routing.AuditActionQuotaAdjust)
 	}
 	for k, want := range map[string]any{
 		"trigger":                 "quota_poll",
@@ -1085,7 +1085,7 @@ func TestPoller_RelatorioRodadaMista(t *testing.T) {
 	for _, ev := range e.auditor.Events() {
 		actions[ev.keyID] = ev.action
 	}
-	if len(actions) != 2 || actions[41] != routing.AuditActionAutoDisable || actions[43] != auditActionQuotaAdjust {
+	if len(actions) != 2 || actions[41] != routing.AuditActionAutoDisable || actions[43] != routing.AuditActionQuotaAdjust {
 		t.Errorf("auditoria = %v, want auto_disable(41) + quota_adjust(43)", actions)
 	}
 }

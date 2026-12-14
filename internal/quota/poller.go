@@ -51,12 +51,6 @@ const (
 	DefaultPollConcurrency = 4
 )
 
-// auditActionQuotaAdjust é a ação de auditoria do ajuste da data de desbloqueio.
-// O valor DEVE permanecer idêntico a routing.AuditActionQuotaAdjust, que a
-// issue #40 introduz em paralelo; a unificação das duas constantes acontece
-// na integração.
-const auditActionQuotaAdjust = "provider_key.quota_adjust"
-
 // auditTriggerQuotaPoll identifica, nos eventos de auditoria, a origem da
 // transição: a leitura periódica (e não o fluxo síncrono de erro).
 const auditTriggerQuotaPoll = "quota_poll"
@@ -485,7 +479,7 @@ func (p *Poller) adjust(ctx context.Context, key *domain.ProviderKey, host strin
 	if key.DisabledUntil != nil {
 		meta["previous_disabled_until"] = rfc3339(*key.DisabledUntil)
 	}
-	p.audit(context.WithoutCancel(ctx), key.ID, auditActionQuotaAdjust, meta)
+	p.audit(context.WithoutCancel(ctx), key.ID, routing.AuditActionQuotaAdjust, meta)
 	return outcomeAdjusted
 }
 
