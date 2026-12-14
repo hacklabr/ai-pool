@@ -13,8 +13,12 @@
 // (ReadFunc) recebe o status HTTP e o corpo (já limitado) e devolve a
 // fotografia — sem KeyID/ProviderID/ReadAt, que quem chama carimba.
 //
+// Interpretadores: zai.go (Z.ai) e kimi.go (Kimi), sobre os helpers de
+// decodificação de parse.go. Ambos já vêm na tabela default de NewRegistry.
+//
 // Segurança: a chave vai só no header Authorization; o logger injetado
-// recebe apenas host, status e duração — nunca a chave, a URL nem o corpo.
+// recebe apenas host, status e duração — nunca a chave, a URL nem o corpo;
+// e a chave é removida da mensagem de erro caso o provedor a ecoe.
 // Este pacote nunca usa slog.Default().
 package providerquota
 
@@ -44,6 +48,24 @@ const (
 	// mensagem sanitizada do erro, então 8 KiB bastam.
 	errorBodyMax = 8 * 1024
 )
+
+// Tabela default: host do endereço-base do provedor → leitor. As URLs são
+// constantes de wiring (nunca montadas a partir de entrada). Hosts sem
+// chave no pool ficam fora do escopo; WithHost registra ou substitui linhas.
+const (
+	// zaiHost é o host do endereço-base da Z.ai (api.z.ai).
+	zaiHost = "api.z.ai"
+	// kimiHost é o host do endereço-base da Kimi (api.kimi.com).
+	kimiHost = "api.kimi.com"
+)
+
+// defaultHosts devolve uma cópia da tabela default (cada Registry tem a sua).
+func defaultHosts() map[string]hostEntry {
+	return map[string]hostEntry{
+		normalizeHost(zaiHost):  {usageURL: zaiUsageURL, read: parseZai},
+		normalizeHost(kimiHost): {usageURL: kimiUsageURL, read: parseKimi},
+	}
+}
 
 // ReadFunc interpreta a resposta da API de uso de um host. Recebe o status
 // HTTP e o corpo (limitado) e devolve a fotografia (com Source preenchido) ou
@@ -91,10 +113,11 @@ func WithMaxBody(n int64) Option {
 	}
 }
 
-// WithHost registra um host na tabela: usageURL é a URL FIXA da API de uso
-// (nunca montada a partir de entrada) e read interpreta a resposta. Host é o
-// nome DNS do endereço-base do provedor (sem porta; minúsculas/maiúsculas
-// indiferentes). Host ou interpretador vazio não é registrado.
+// WithHost registra um host na tabela — ou substitui a linha default desse
+// host: usageURL é a URL FIXA da API de uso (nunca montada a partir de
+// entrada) e read interpreta a resposta. Host é o nome DNS do endereço-base
+// do provedor (sem porta; minúsculas/maiúsculas indiferentes). Host ou
+// interpretador vazio não é registrado.
 func WithHost(host, usageURL string, read ReadFunc) Option {
 	return func(r *Registry) {
 		key := normalizeHost(host)
@@ -120,17 +143,19 @@ type Registry struct {
 // Compile-time: o adapter satisfaz a porta do domínio.
 var _ domain.QuotaReader = (*Registry)(nil)
 
-// NewRegistry cria o registro. client deve ser o http.Client compartilhado do
+// NewRegistry cria o registro já com a tabela default (api.z.ai → zai,
+// api.kimi.com → kimi). client deve ser o http.Client compartilhado do
 // upstream (proxy.NewUpstreamClient, Timeout: 0 — o limite fica no contexto);
-// nil usa http.DefaultClient. A tabela começa vazia: os hosts entram por
-// WithHost (a tabela default é registrada no wiring).
+// nil usa http.DefaultClient. As opções rodam DEPOIS da tabela default:
+// WithHost registra outro host ou substitui a linha default de um host
+// (é assim que os testes apontam o host real para um httptest.Server).
 func NewRegistry(client *http.Client, opts ...Option) *Registry {
 	if client == nil {
 		client = http.DefaultClient
 	}
 	r := &Registry{
 		client:  client,
-		hosts:   make(map[string]hostEntry),
+		hosts:   defaultHosts(),
 		timeout: DefaultTimeout,
 		maxBody: DefaultMaxBody,
 		logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -160,6 +185,9 @@ func (r *Registry) Supports(providerBaseURL string) bool {
 //   - corpo 200 acima de MaxBody    → malformed_response
 //   - status ≠ 200 sem erro do leitor → classificado pelo status (defesa)
 //   - leitor com erro fora do contrato → malformed_response
+//
+// Em toda falha, Msg sai sem a chave — mesmo que o provedor a ecoe no corpo
+// ou na mensagem de erro.
 func (r *Registry) ReadQuota(ctx context.Context, providerBaseURL, apiKey string) (*domain.QuotaSnapshot, error) {
 	host := hostKey(providerBaseURL)
 	entry, ok := r.hosts[host]
@@ -213,6 +241,11 @@ func (r *Registry) ReadQuota(ctx context.Context, providerBaseURL, apiKey string
 		}
 		body = body[:limit] // em erro, a mensagem sanitizada basta
 	}
+	if status != http.StatusOK {
+		// Corpo de erro só abastece a mensagem: a chave sai antes de qualquer
+		// truncamento, para não sobrar um pedaço dela se o provedor a ecoar.
+		body = []byte(redactKey(string(body), apiKey))
+	}
 
 	snap, rerr := entry.read(status, body)
 	if status != http.StatusOK && rerr == nil {
@@ -232,6 +265,9 @@ func (r *Registry) ReadQuota(ctx context.Context, providerBaseURL, apiKey string
 		if qe.Status == 0 {
 			qe.Status = status
 		}
+		// Um envelope de falha dentro de um 200 (formato da Z.ai) pode trazer
+		// a chave na msg do provedor: a mensagem devolvida nunca a contém.
+		qe.Msg = redactKey(qe.Msg, apiKey)
 		return nil, rerr
 	}
 	if snap == nil {
@@ -250,6 +286,16 @@ func statusError(status int, body []byte) *domain.QuotaError {
 		kind = domain.QuotaErrAuthFailed
 	}
 	return &domain.QuotaError{Kind: kind, Status: status, Msg: routing.SanitizeUpstreamMessage(body)}
+}
+
+// redactKey troca a chave por [redacted] no texto — defesa em profundidade
+// para o caso de o provedor ecoá-la no corpo ou na mensagem de erro: a
+// mensagem de erro nunca contém a chave (domain.QuotaError.Msg).
+func redactKey(text, apiKey string) string {
+	if text == "" || apiKey == "" {
+		return text
+	}
+	return strings.ReplaceAll(text, apiKey, "[redacted]")
 }
 
 // hostKey extrai a chave de tabela (host sem porta, minúsculas) do endereço-
