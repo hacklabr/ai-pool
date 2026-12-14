@@ -29,18 +29,23 @@ import (
 //
 //	triedKeys = []
 //	loop:
+//	  if ctx acabou: return ctx.Err()  (não penaliza ninguém)
 //	  resolution = engine.ResolveKeyWithAffinity(ctx, ..., exclude=triedKeys)
 //	  if resolution == nil (ErrNoKeysAvailable):
 //	    return ErrAllKeysExhausted
 //	  resp, err = sendUpstream(resolution)
 //	  if err (network):
+//	    if ctx acabou: return ctx.Err()  (era o cliente saindo, não a chave)
 //	    classify = FailureRetryable
 //	  else:
 //	    classify = ClassifyStatusCode(resp.Status)
 //	  switch classify:
 //	  case FailureNone:
+//	    committed, herr = HandleResponse(resp)
+//	    if herr != nil && ctx acabou: return ctx.Err()
+//	    if herr != nil && !committed: OnKeyFailed(0, herr) + triedKeys + backoff + continue
+//	    if herr != nil &&  committed: OnKeyFailed(status); return ERR (terminal)
 //	    engine.OnKeySucceeded(...)
-//	    copy/stream resposta ao cliente (committed)
 //	    return SUCCESS
 //	  case FailureClient (400/404/413):
 //	    // NÃO há failover — resposta do provedor é repassada ao cliente.
@@ -48,20 +53,22 @@ import (
 //	    return SUCCESS_WITH_CLIENT_ERROR
 //	  case FailureRetryable (401/403/429/5xx):
 //	    // Failover!
-//	    if já committed (streaming started):
-//	      return ErrFailoverAborted
 //	    engine.OnKeyFailed(...)
 //	    triedKeys.append(resolution.Key.ID)
 //	    backoff.Wait(attempt)
 //	    continue
 //
-// IMPORTANTE — Streaming SSE (spec §3.2.1):
+// IMPORTANTE — Streaming SSE (spec §3.2.1) e cancelamento (#43):
 //   - "Committed" = cliente já recebeu pelo menos 1 chunk útil (status 2xx OU
 //     qualquer byte da resposta). Após commit, NÃO há failover transparente.
 //   - O chain faz UMA decisão crítica por iteração:
 //     (a) Pegou resposta. Status não-2xx? → classifica status → failover/client.
-//     (b) Status 2xx? → faz streaming; se streaming falha APÓS commit → terminal.
+//     (b) Status 2xx? → faz streaming; se streaming falha APÓS commit → terminal;
+//         ANTES do commit (cliente ainda esperando) → tenta a próxima chave.
 //   - Antes do commit: pode trocar de chave. Após commit: qualquer erro é final.
+//   - Contexto cancelado (cliente desconectou / overall estourou) NUNCA é
+//     erro da chave: não chama OnKeyFailed nem tenta outra chave — só
+//     devolve ctx.Err() (RF-03: o auto-disable conta só erros do provedor).
 //
 // Backoff (spec §3.2.3):
 //   - Exponencial com FULL JITTER (crypto/rand — spec exige).
@@ -199,13 +206,14 @@ type ExecuteOptions struct {
 	BuildRequest func(ctx context.Context, resolution *domain.KeyResolution) (*http.Request, error)
 
 	// HandleResponse é callback que processa a resposta do upstream.
-	// Deve fazer commit ao cliente (WriteHeader/Write) se necessário e
-	// fechar resp.Body. Retorna:
+	// Deve fazer commit ao cliente (WriteHeader/Write) se necessário. O
+	// chain fecha resp.Body depois da chamada. Retorna:
 	//   - committed: true se algo foi escrito ao cliente.
 	//   - err: erro durante o processamento (nil em sucesso).
-	// O callback recebe um context que herda do request principal; se o
-	// chain decide fazer failover (ainda não committed), o callback já
-	// retornou committed=false e o chain pode prosseguir.
+	// Pode ser chamado mais de uma vez (uma por tentativa que chegue a 2xx):
+	// com committed=false e err != nil, o chain penaliza a chave e tenta a
+	// próxima; com committed=true, o resultado é terminal. Cancelamento do
+	// contexto não é tratado aqui — o chain checa ctx.Err() antes de decidir.
 	HandleResponse func(ctx context.Context, resp *http.Response, resolution *domain.KeyResolution) (committed bool, err error)
 }
 
@@ -217,9 +225,15 @@ type ExecuteOptions struct {
 //
 // Pós-condições:
 //   - Em sucesso (FailureNone ou FailureClient): outcome.Resp.Body já fechado
-//     por HandleResponse. Cliente recebeu a resposta.
+//     pelo chain. Cliente recebeu a resposta.
 //   - Em esgotamento: retorna FailoverResult.Err = ErrAllKeysExhausted.
 //   - Em abort (committed then error): retorna FailoverResult.Err com Committed=true.
+//   - Contexto cancelado/expirado em qualquer ponto (antes, durante ou depois
+//     do envio): retorna FailoverResult.Err = ctx.Err() SEM wrap e NÃO chama
+//     OnKeyFailed — cancelamento do cliente não conta para o auto-disable
+//     (#43, RF-03). O proxy distingue via errors.Is(err, context.Canceled).
+//   - 2xx que falha antes do commit com o contexto vivo: OnKeyFailed +
+//     próxima chave (RF-01: só não há failover após o primeiro chunk útil).
 func (fc *FailoverChain) Execute(
 	ctx context.Context,
 	opts ExecuteOptions,
@@ -231,6 +245,15 @@ func (fc *FailoverChain) Execute(
 	)
 
 	for {
+		// Guarda de contexto (#43): o cliente já desconectou ou o overall já
+		// estourou. Não há o que tentar — resolver chave ou enviar ao upstream
+		// seria desperdício, e a falha resultante contaria como erro de uma
+		// chave saudável. Err SEM wrap (errors.Is(err, context.Canceled)
+		// funciona no proxy).
+		if err := ctx.Err(); err != nil {
+			return FailoverResult{TriedKeyIDs: triedKeys, Attempts: attempts, Err: err}
+		}
+
 		// Limite de tentativas (se configurado) — conta apenas tentativas que
 		// realmente enviaram ao upstream (não iterações que falharam em resolver).
 		if fc.backoff.MaxAttempts > 0 && attempts >= fc.backoff.MaxAttempts {
@@ -314,25 +337,60 @@ func (fc *FailoverChain) Execute(
 		case FailureNone:
 			// Sucesso (2xx). Processa resposta (commit ao cliente).
 			committed, herr := opts.HandleResponse(ctx, outcome.Resp, resolution)
-			if outcome.Resp != nil && outcome.Resp.Body != nil {
-				_, _ = io.Copy(io.Discard, outcome.Resp.Body)
-				outcome.Resp.Body.Close()
-			}
-			if herr != nil {
-				// Erro durante streaming do sucesso. Se committed, terminal.
-				_ = fc.engine.OnKeyFailed(ctx, opts.OrgID, resolution.Key.ID,
-					resolution.Provider.ID, attemptSlug(opts.ProviderSlug, resolution), statusCode, nil)
+			// HandleResponse consumiu o que precisava; o chain só fecha (o
+			// porquê de não drenar está em closeBody).
+			closeBody(outcome.Resp)
+
+			if herr == nil {
+				// Sucesso real — notifica engine.
+				_ = fc.engine.OnKeySucceeded(ctx, opts.OrgID, opts.UserID,
+					opts.ConversationKey, resolution.Key.ID, opts.MessageCount)
 				return FailoverResult{
 					LastOutcome: outcome, TriedKeyIDs: triedKeys, Attempts: attempts,
-					Committed: committed, Err: fmt.Errorf("handle success response: %w", herr),
+					Committed: committed,
 				}
 			}
-			// Sucesso real — notifica engine.
-			_ = fc.engine.OnKeySucceeded(ctx, opts.OrgID, opts.UserID,
-				opts.ConversationKey, resolution.Key.ID, opts.MessageCount)
+
+			// HandleResponse falhou. Antes de qualquer penalização: contexto
+			// acabou (cliente desconectou durante o stream ou o overall
+			// estourou) não é erro da chave — só propaga, sem OnKeyFailed e
+			// sem failover (#43).
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				triedKeys = append(triedKeys, resolution.Key.ID)
+				return FailoverResult{
+					LastOutcome: outcome, TriedKeyIDs: triedKeys, Attempts: attempts,
+					Committed: committed, Err: ctxErr,
+				}
+			}
+
+			if !committed {
+				// 2xx que falhou ANTES do primeiro byte ao cliente, com o
+				// cliente ainda esperando: o provedor aceitou o request e não
+				// entregou nada (ex.: first-byte timeout). É erro DELE —
+				// penaliza a chave e tenta a próxima (RF-01: só não há
+				// failover após o primeiro chunk útil).
+				//
+				// statusCode=0 de propósito: um "200" gravaria status_code:
+				// 200 numa transição auto_disabled (mentira no audit); com 0,
+				// ClassifyLimitLayer cai em "other" e a mensagem do erro do
+				// stream vai no errBody para o parser/sanitizador registrar a
+				// causa real.
+				var stop *FailoverResult
+				if triedKeys, stop = fc.penalizeAndBackoff(ctx, opts, resolution, outcome,
+					0, []byte(herr.Error()), triedKeys, attempts); stop != nil {
+					return *stop
+				}
+				continue
+			}
+
+			// Falha APÓS o commit com contexto vivo: o provedor quebrou no
+			// meio do stream. Terminal — o cliente já recebeu bytes, não há
+			// failover transparente — e a chave é penalizada.
+			_ = fc.engine.OnKeyFailed(ctx, opts.OrgID, resolution.Key.ID,
+				resolution.Provider.ID, attemptSlug(opts.ProviderSlug, resolution), statusCode, nil)
 			return FailoverResult{
 				LastOutcome: outcome, TriedKeyIDs: triedKeys, Attempts: attempts,
-				Committed: committed,
+				Committed: committed, Err: fmt.Errorf("handle success response: %w", herr),
 			}
 
 		case FailureClient:
@@ -356,30 +414,28 @@ func (fc *FailoverChain) Execute(
 
 		case FailureRetryable:
 			// 401/403/429/5xx/network — FAIL OVER.
-			// Captura body para AutoDisableManager.ErrorParser (best-effort).
-			var errBody []byte
-			if outcome.Resp != nil {
-				if outcome.Resp.Body != nil {
-					// Lê até 4KB para o parser (evita ler body gigante).
-					errBody, _ = io.ReadAll(io.LimitReader(outcome.Resp.Body, 4096))
-					outcome.Resp.Body.Close()
-				}
-			}
-			// Registra erro (pode disparar auto-disable).
-			_ = fc.engine.OnKeyFailed(ctx, opts.OrgID, resolution.Key.ID,
-				resolution.Provider.ID, attemptSlug(opts.ProviderSlug, resolution), statusCode, errBody)
-
-			triedKeys = append(triedKeys, resolution.Key.ID)
-
-			// Backoff antes da próxima tentativa (respeitando cancelamento).
-			delay := fc.backoff.Delay(attempts - 1)
-			select {
-			case <-ctx.Done():
+			//
+			// Cancelamento não é erro da chave (#43): um "erro de rede" aqui
+			// pode ser só o ctx do cliente morto (o http.Client devolve
+			// context.Canceled quando o cliente desconecta ou o overall
+			// estoura). Checa o contexto ANTES de penalizar.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				closeBody(outcome.Resp)
+				triedKeys = append(triedKeys, resolution.Key.ID)
 				return FailoverResult{
 					LastOutcome: outcome, TriedKeyIDs: triedKeys, Attempts: attempts,
-					Err: ctx.Err(),
+					Err: ctxErr,
 				}
-			case <-time.After(delay):
+			}
+
+			// Captura body para AutoDisableManager.ErrorParser (best-effort).
+			errBody := readErrorBody(outcome.Resp)
+
+			// Registra erro (pode disparar auto-disable) + backoff + próxima.
+			var stop *FailoverResult
+			if triedKeys, stop = fc.penalizeAndBackoff(ctx, opts, resolution, outcome,
+				statusCode, errBody, triedKeys, attempts); stop != nil {
+				return *stop
 			}
 			continue
 
@@ -402,4 +458,73 @@ func attemptSlug(fallback string, resolution *domain.KeyResolution) string {
 		return resolution.Provider.Slug
 	}
 	return fallback
+}
+
+// penalizeAndBackoff fecha o ciclo de um failover legítimo — falha do
+// provedor com o contexto vivo — e é o único lugar onde OnKeyFailed é seguido
+// de uma nova tentativa:
+//
+//  1. registra a falha na chave (alimenta o auto-disable);
+//  2. exclui a chave das próximas resoluções (triedKeys);
+//  3. espera o backoff, interrompível pelo cancelamento.
+//
+// Retorna next (triedKeys atualizado) e stop: nil quando o chain deve seguir
+// para a próxima tentativa, ou o resultado terminal se o contexto acabar
+// durante a espera. Err de contexto vai SEM wrap, para errors.Is(err,
+// context.Canceled) funcionar no proxy (#43).
+func (fc *FailoverChain) penalizeAndBackoff(
+	ctx context.Context,
+	opts ExecuteOptions,
+	resolution *domain.KeyResolution,
+	outcome UpstreamOutcome,
+	statusCode int,
+	errBody []byte,
+	triedKeys []domain.ID,
+	attempts int,
+) (next []domain.ID, stop *FailoverResult) {
+	// Registra erro (pode disparar auto-disable).
+	_ = fc.engine.OnKeyFailed(ctx, opts.OrgID, resolution.Key.ID,
+		resolution.Provider.ID, attemptSlug(opts.ProviderSlug, resolution), statusCode, errBody)
+
+	triedKeys = append(triedKeys, resolution.Key.ID)
+
+	// Backoff antes da próxima tentativa (respeitando cancelamento).
+	delay := fc.backoff.Delay(attempts - 1)
+	select {
+	case <-ctx.Done():
+		return triedKeys, &FailoverResult{
+			LastOutcome: outcome, TriedKeyIDs: triedKeys, Attempts: attempts,
+			Err: ctx.Err(),
+		}
+	case <-time.After(delay):
+	}
+	return triedKeys, nil
+}
+
+// readErrorBody lê até 4 KB do corpo de uma resposta de erro (material para
+// o AutoDisableManager.ErrorParser) e fecha o body. Best-effort: corpo
+// maior é truncado e erro de leitura é ignorado.
+func readErrorBody(resp *http.Response) []byte {
+	if resp == nil || resp.Body == nil {
+		return nil
+	}
+	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	return errBody
+}
+
+// closeBody fecha o corpo de uma resposta que HandleResponse já processou.
+//
+// Não drena o restante de propósito. Depois de um timeout (first-byte/idle)
+// ou de um erro de escrita ao cliente, a goroutine leitora do SSE pode estar
+// presa em Body.Read num provedor que parou de responder; um Read a partir do
+// chain esperaria atrás dela até o overall timeout — exatamente o cenário em
+// que o failover precisa ser imediato (#43). Close não bloqueia, libera essa
+// leitora e descarta a conexão (que não seria reutilizável de qualquer
+// forma). No sucesso o corpo já foi lido até o EOF, então fechar basta para o
+// transporte reutilizar a conexão.
+func closeBody(resp *http.Response) {
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 }

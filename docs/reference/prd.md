@@ -139,6 +139,11 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   (hour ≤ 48h, day acima) + breakdowns por user|key|model|provider.
   Índices: `idx_usage_logs_key_time` (202608141000),
   `idx_usage_logs_model_time` (202609281000).
+- **Exibição de tokens em milhões ("MTokens")**: KPIs, tabelas e eixos do
+  Dashboard, do Painel de Estatísticas, do detalhe do usuário e do "Meu uso"
+  mostram tokens em milhões (uma casa decimal abaixo de 10 M, inteiro acima,
+  arredondamento meio para cima), com o valor exato no `title`/tooltip.
+  Requisições, erros e latência continuam inteiros.
 
 ### RF-08 — Rate limiting
 - Token bucket in-memory; **60 req/min por token** (burst 10; configurável);

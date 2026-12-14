@@ -6,7 +6,6 @@ import (
 	"math"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/hacklabr/ai-pool/internal/adapters/postgres"
@@ -278,31 +277,4 @@ func formatQuotaAmount(v float64) string {
 		return groupThousands(int64(v))
 	}
 	return strconv.FormatFloat(v, 'f', 1, 64)
-}
-
-// groupThousands agrupa dígitos de um inteiro com "." (1.200.000).
-func groupThousands(n int64) string {
-	s := strconv.FormatInt(n, 10)
-	neg := strings.HasPrefix(s, "-")
-	if neg {
-		s = s[1:]
-	}
-	var b strings.Builder
-	pre := len(s) % 3
-	if pre > 0 {
-		b.WriteString(s[:pre])
-		if len(s) > pre {
-			b.WriteString(".")
-		}
-	}
-	for i := pre; i < len(s); i += 3 {
-		b.WriteString(s[i : i+3])
-		if i+3 < len(s) {
-			b.WriteString(".")
-		}
-	}
-	if neg {
-		return "-" + b.String()
-	}
-	return b.String()
 }

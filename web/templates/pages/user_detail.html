@@ -13,7 +13,8 @@
     <a href="/web/admin/users" class="c-button c-button--ghost">← Voltar</a>
   </div>
 
-  {{/* === Resumo de consumo (7 dias) === */}}
+  {{/* === Resumo de consumo (7 dias). Tokens em MILHÕES (MTokens) —
+       legibilidade; valor exato no title. === */}}
   <h2 class="u-mt-2">Consumo — últimos 7 dias</h2>
   <div class="o-grid o-grid--stats">
     <div class="c-stat-card">
@@ -21,16 +22,16 @@
       <span class="c-stat-card__value">{{fmtNumber $c.Totals.RequestCount}}</span>
     </div>
     <div class="c-stat-card">
-      <span class="c-stat-card__label">Tokens consumidos</span>
-      <span class="c-stat-card__value">{{fmtNumber $c.Totals.TotalTokens}}</span>
+      <span class="c-stat-card__label">MTokens consumidos</span>
+      <span class="c-stat-card__value" title="{{fmtNumber $c.Totals.TotalTokens}} tokens">{{fmtMTokens $c.Totals.TotalTokens}}</span>
     </div>
     <div class="c-stat-card">
-      <span class="c-stat-card__label">Tokens não cacheados</span>
-      <span class="c-stat-card__value">{{fmtNumber $c.Totals.NonCachedTokens}}</span>
+      <span class="c-stat-card__label">MTokens não cacheados</span>
+      <span class="c-stat-card__value" title="{{fmtNumber $c.Totals.NonCachedTokens}} tokens">{{fmtMTokens $c.Totals.NonCachedTokens}}</span>
     </div>
     <div class="c-stat-card c-stat-card--featured">
-      <span class="c-stat-card__label">Tokens economizados</span>
-      <span class="c-stat-card__value">{{fmtNumber $c.Totals.CachedTokens}}</span>
+      <span class="c-stat-card__label">MTokens economizados</span>
+      <span class="c-stat-card__value" title="{{fmtNumber $c.Totals.CachedTokens}} tokens">{{fmtMTokens $c.Totals.CachedTokens}}</span>
       <span class="c-stat-card__hint">via cache de contexto</span>
     </div>
     <div class="c-stat-card {{if gt $c.Totals.ErrorCount 0}}c-stat-card--danger{{end}}">
@@ -54,8 +55,8 @@
           <table>
             <thead>
               <tr>
-                <th>Chave</th><th>Requisições</th><th>Tokens consumidos</th>
-                <th>Não cacheados</th><th>Em cache</th><th>Erros</th>
+                <th>Chave</th><th>Requisições</th><th>Tokens consumidos (M)</th>
+                <th>Não cacheados (M)</th><th>Em cache (M)</th><th>Erros</th>
               </tr>
             </thead>
             <tbody>
@@ -63,9 +64,9 @@
                 <tr>
                   <td>{{$k.Label}} <span class="u-text-subtle">#{{$k.KeyID}}</span></td>
                   <td>{{fmtNumber $k.RequestCount}}</td>
-                  <td>{{fmtNumber $k.TotalTokens}}</td>
-                  <td>{{fmtNumber $k.NonCachedTokens}}</td>
-                  <td>{{fmtNumber $k.CachedTokens}}</td>
+                  <td title="{{fmtNumber $k.TotalTokens}} tokens">{{fmtMTokens $k.TotalTokens}}</td>
+                  <td title="{{fmtNumber $k.NonCachedTokens}} tokens">{{fmtMTokens $k.NonCachedTokens}}</td>
+                  <td title="{{fmtNumber $k.CachedTokens}} tokens">{{fmtMTokens $k.CachedTokens}}</td>
                   <td>{{fmtNumber $k.ErrorCount}}</td>
                 </tr>
               {{end}}
@@ -95,7 +96,14 @@
   </div>
 </div>
 
-<script id="user-hourly-data" type="application/json">[{{range $i, $h := $c.Hourly}}{{if $i}},{{end}}{{$h.BucketHour.Unix}}000,{{$h.RequestCount}},{{$h.TotalTokens}},{{$h.CachedTokens}}{{end}}]</script>
+{{/* Dados do gráfico horário: uma linha [ms, requisições, tokens, cacheados]
+     por bucket — é o shape que o JS abaixo lê (r[0], r[1], r[2]).
+     Timestamp em MILLISEGUNDOS direto (UnixMilli): NÃO concatenar o Unix em
+     segundos com um literal "000" — o auto-escaping de html/template em
+     contexto JS insere espaços ao redor de números (" 1797242400 000"), o que
+     produz JSON inválido e aborta o script inteiro (issue #44). Espaços ao
+     redor de um único número são whitespace JSON válido. */}}
+<script id="user-hourly-data" type="application/json">[{{range $i, $h := $c.Hourly}}{{if $i}},{{end}}[{{$h.BucketHour.UnixMilli}},{{$h.RequestCount}},{{$h.TotalTokens}},{{$h.CachedTokens}}]{{end}}]</script>
 <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"
         integrity="sha384-Mx5lkUEQPM1pOJCwFtUICyX45KNojXbkWdYhkKUKsbv391mavbfoAmONbzkgYPzR"
         crossorigin="anonymous"></script>
@@ -107,17 +115,30 @@
   const raw = JSON.parse((document.getElementById('user-hourly-data') || {}).textContent || '[]');
   const chart = echarts.init(el);
   const cats = raw.map(r => new Date(r[0]).toLocaleString('pt-BR', {day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}));
+  // Tokens em MILHÕES (MTokens): divisão do valor CRU por 1e6 feita aqui no
+  // JS (nunca embutir a saída pt-BR de fmtMTokens como literal numérico).
+  // fmtTick/fmtM: números pt-BR (vírgula decimal, ponto de milhar) — o ECharts
+  // agrupa milhares com vírgula por padrão ("50,000").
+  const fmtTick = (v) => v.toLocaleString('pt-BR', {maximumFractionDigits: 1});
+  const fmtM = (v) => fmtTick(v) + ' M';
+  const fmtInt = (v) => v.toLocaleString('pt-BR', {maximumFractionDigits: 0});
   chart.setOption({
     tooltip: { trigger: 'axis' },
-    grid: { left: 50, right: 20, top: 30, bottom: 60 },
+    // grid.right reserva rótulos do eixo direito + o nome (este grid não usa
+    // containLabel).
+    grid: { left: 50, right: 72, top: 30, bottom: 60 },
     xAxis: { type: 'category', data: cats, axisLabel: { rotate: 45, fontSize: 10 } },
     yAxis: [
-      { type: 'value', name: 'Requisições' },
-      { type: 'value', name: 'Tokens' }
+      { type: 'value', name: 'Requisições', minInterval: 1, axisLabel: { formatter: fmtInt } },
+      // Nome no MEIO do eixo: em nameLocation 'end' ele era cortado na borda
+      // direita do card.
+      { type: 'value', name: 'MTokens', nameLocation: 'middle', nameGap: 56,
+        axisLabel: { formatter: fmtTick } }
     ],
     series: [
       { name: 'Requisições', type: 'bar', data: raw.map(r => r[1]) },
-      { name: 'Tokens consumidos', type: 'line', yAxisIndex: 1, smooth: true, data: raw.map(r => r[2]) }
+      { name: 'MTokens consumidos', type: 'line', yAxisIndex: 1, smooth: true,
+        tooltip: { valueFormatter: fmtM }, data: raw.map(r => r[2] / 1e6) }
     ],
     legend: { top: 0 }
   });
