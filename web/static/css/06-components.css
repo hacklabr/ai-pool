@@ -294,6 +294,22 @@
   margin-top: var(--spacing-5);
 }
 
+/* === c-key-legend (legenda de estados da tela de chaves) ================= */
+/* Modificador local do c-card__body: badge e explicação formam um item; os
+ * três itens ficam na mesma linha e quebram somente quando necessário. */
+.c-key-legend {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacing-3);
+}
+
+.c-key-legend__item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-2);
+}
+
 /* === c-key-row (tela de chaves — a mais complexa) ======================== */
 /* Grade de duas colunas: cabeçalho (rótulo + provedor) e, à direita, o status
  * com a data de retorno em destaque; abaixo, em largura total, o grupo de meta

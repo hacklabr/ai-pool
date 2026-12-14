@@ -596,6 +596,24 @@ func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 			t.Errorf("render keys: missing %q", want)
 		}
 	}
+	// A legenda mantém badge e explicação no mesmo item; os três itens usam a
+	// classe dedicada que os alinha em uma única linha com wrap.
+	if !strings.Contains(out, `class="c-card__body c-key-legend u-text-sm"`) {
+		t.Error("legenda de estados sem o modificador c-key-legend")
+	}
+	if got := strings.Count(out, `class="c-key-legend__item"`); got != 3 {
+		t.Errorf("legenda tem %d itens agrupados, want 3", got)
+	}
+	for _, want := range []string{
+		`Ativa</span><span>no pool, candidata a LRU.</span>`,
+		`Manual</span><span>admin desativou; só admin reativa.</span>`,
+		`Auto-desativada</span><span>sistema desativou; reativa na data agendada.</span>`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("legenda sem badge e texto agrupados: %q", want)
+		}
+	}
+
 	// O contêiner de cota vem DEPOIS do bloco de uso estimado da mesma chave.
 	planBlock := strings.Index(out, "uso do plano:")
 	quotaHook := strings.Index(out, `id="key-quota-5"`)
