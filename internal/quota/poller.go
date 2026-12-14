@@ -384,7 +384,15 @@ func (p *Poller) processKey(ctx context.Context, key *domain.ProviderKey, prov *
 		return p.disable(ctx, key, host, snap, reset)
 	case key.Status == domain.KeyStatusAutoDisabled && isQuotaReason(key.DisabledReason):
 		if blocked {
-			// Ainda esgotada: a data provisória vira a renovação real.
+			// Ainda esgotada: a data provisória vira a renovação real — a menos
+			// que já seja exatamente essa. Sem esta checagem cada rodada
+			// reescrevia a mesma data e acrescentava um evento de auditoria por
+			// chave, para sempre.
+			if adjustmentIsNoop(key, reset) {
+				p.logger.Debug("quota poll: disabled_until already matches the real reset; nothing to adjust",
+					"key_id", key.ID, "host", host)
+				return outcomeRead
+			}
 			return p.adjust(ctx, key, host, snap, reset, false)
 		}
 		if *key.DisabledReason == domain.ReasonQuotaExceeded {
@@ -412,6 +420,27 @@ func isQuotaReason(reason *domain.KeyDisabledReason) bool {
 		return false
 	}
 	return *reason == domain.ReasonQuotaExceeded || *reason == domain.ReasonParseFailedRetry
+}
+
+// adjustTolerance é a folga de comparação entre a data armazenada e a renovação
+// lida: o banco guarda microssegundos e o provedor informa segundos, então a
+// igualdade exata não sobrevive a uma viagem de ida e volta.
+const adjustTolerance = time.Second
+
+// adjustmentIsNoop diz se o ajuste para a renovação real não mudaria nada:
+// o motivo já é quota_exceeded e a data armazenada é essa mesma renovação
+// (dentro da tolerância). Espelha a regra do corretor de desbloqueio do
+// routing, para que os dois caminhos não gerem gravações repetidas na mesma
+// chave. Motivo parse_failed_retry nunca é no-op — vira quota_exceeded.
+func adjustmentIsNoop(key *domain.ProviderKey, reset time.Time) bool {
+	if key.DisabledReason == nil || *key.DisabledReason != domain.ReasonQuotaExceeded || key.DisabledUntil == nil {
+		return false
+	}
+	d := key.DisabledUntil.Sub(reset)
+	if d < 0 {
+		d = -d
+	}
+	return d <= adjustTolerance
 }
 
 // disable tira do pool uma chave ativa cuja janela esgotou. Os contadores

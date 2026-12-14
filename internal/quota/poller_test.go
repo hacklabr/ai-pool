@@ -721,6 +721,147 @@ func TestPoller_AutoDesativadaPorQuota_AindaEsgotada_DataRefinada(t *testing.T) 
 	}
 }
 
+// TestPoller_AjusteIdempotente_DuasRodadas: com a janela ainda esgotada e a
+// data armazenada já igual à renovação real, a rodada seguinte não reescreve
+// nem reaudita — só uma leitura. Reproduz o defeito do ambiente real: quatro
+// chaves reajustadas e quatro eventos de auditoria por rodada, para sempre.
+func TestPoller_AjusteIdempotente_DuasRodadas(t *testing.T) {
+	reset := pollNow.Add(3 * time.Hour)
+	provisional := pollNow.Add(30 * time.Minute)
+	key := pollKey(18, pollProvZai, domain.KeyStatusAutoDisabled, domain.ReasonQuotaExceeded, &provisional, 5, 5)
+	e := newPollEnv(t, []domain.ProviderKey{key})
+	e.reader.snaps[18] = pollSnap(pollWindow(domain.QuotaWindowWeekly, 100, reset))
+
+	// Rodada 1: a data provisória vira a renovação real.
+	if rep := e.run(); rep != (PollReport{Read: 1, Adjusted: 1}) {
+		t.Fatalf("rodada 1: relatório = %+v, want {Read:1 Adjusted:1}", rep)
+	}
+	if _, a := e.deps.snapshot(); len(a) != 1 || !a[0].until.Equal(reset) {
+		t.Fatalf("rodada 1: ajustes = %+v, want 1 até %v", a, reset)
+	}
+	if ev := e.auditor.Events(); len(ev) != 1 {
+		t.Fatalf("rodada 1: auditoria = %+v, want 1 evento", ev)
+	}
+
+	// O que o banco devolve na rodada seguinte: motivo e data já corrigidos
+	// (o poller relê as chaves via ListAll a cada rodada).
+	reason := domain.ReasonQuotaExceeded
+	e.keys.keys[0].DisabledReason = &reason
+	e.keys.keys[0].DisabledUntil = timePtr(reset)
+
+	// Rodada 2: mesma janela esgotada, mesma renovação — nada a fazer.
+	if rep := e.run(); rep != (PollReport{Read: 1}) {
+		t.Errorf("rodada 2: relatório = %+v, want {Read:1} (Adjusted == 0)", rep)
+	}
+	if _, a := e.deps.snapshot(); len(a) != 1 {
+		t.Errorf("ajustes acumulados = %d, want exatamente 1", len(a))
+	}
+	if ev := e.auditor.Events(); len(ev) != 1 {
+		t.Errorf("eventos de auditoria acumulados = %d, want exatamente 1", len(ev))
+	}
+	// A decisão de não ajustar deixa no máximo um rastro de depuração.
+	traces := 0
+	for _, line := range strings.Split(e.logs.String(), "\n") {
+		if strings.Contains(line, "nothing to adjust") {
+			traces++
+			if !strings.Contains(line, `"level":"DEBUG"`) {
+				t.Errorf("rastro da decisão deveria ser Debug; linha: %s", line)
+			}
+		}
+	}
+	if traces != 1 {
+		t.Errorf("linhas de depuração 'nothing to adjust' = %d, want 1 (só a rodada 2)", traces)
+	}
+}
+
+// TestPoller_AjusteIdempotente_JaNaRenovacaoReal: a forma exata vista no
+// ambiente real — chave já com motivo e data corretos — não gera nenhuma
+// gravação nem evento em rodada alguma.
+func TestPoller_AjusteIdempotente_JaNaRenovacaoReal(t *testing.T) {
+	reset := pollNow.Add(3 * time.Hour)
+	e := newPollEnv(t, []domain.ProviderKey{pollKey(19, pollProvZai, domain.KeyStatusAutoDisabled, domain.ReasonQuotaExceeded, timePtr(reset), 5, 5)})
+	e.reader.snaps[19] = pollSnap(pollWindow(domain.QuotaWindowWeekly, 100, reset))
+
+	for round := 1; round <= 2; round++ {
+		if rep := e.run(); rep != (PollReport{Read: 1}) {
+			t.Errorf("rodada %d: relatório = %+v, want {Read:1}", round, rep)
+		}
+	}
+	e.requireNoStateChange()
+}
+
+// TestPoller_AjusteTolerancia: a data armazenada só conta como "já é a
+// renovação real" dentro de um segundo de diferença; além disso o ajuste
+// acontece e leva a renovação lida.
+func TestPoller_AjusteTolerancia(t *testing.T) {
+	reset := pollNow.Add(3 * time.Hour)
+	cases := []struct {
+		name   string
+		diff   time.Duration
+		adjust bool
+	}{
+		{"igual", 0, false},
+		{"meio segundo antes", -500 * time.Millisecond, false},
+		{"um segundo depois (limite)", time.Second, false},
+		{"um segundo e um milissegundo depois", time.Second + time.Millisecond, true},
+		{"dois segundos antes", -2 * time.Second, true},
+		{"dois segundos depois", 2 * time.Second, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			until := reset.Add(tc.diff)
+			e := newPollEnv(t, []domain.ProviderKey{pollKey(20, pollProvZai, domain.KeyStatusAutoDisabled, domain.ReasonQuotaExceeded, &until, 5, 5)})
+			e.reader.snaps[20] = pollSnap(pollWindow(domain.QuotaWindowWeekly, 100, reset))
+
+			want := PollReport{Read: 1}
+			if tc.adjust {
+				want.Adjusted = 1
+			}
+			if rep := e.run(); rep != want {
+				t.Errorf("relatório = %+v, want %+v", rep, want)
+			}
+			_, a := e.deps.snapshot()
+			if len(a) != boolToInt(tc.adjust) {
+				t.Fatalf("ajustes = %+v, want %d", a, boolToInt(tc.adjust))
+			}
+			if tc.adjust && !a[0].until.Equal(reset) {
+				t.Errorf("ajuste até %v, want a renovação lida %v", a[0].until, reset)
+			}
+			if ev := e.auditor.Events(); len(ev) != boolToInt(tc.adjust) {
+				t.Errorf("eventos de auditoria = %d, want %d", len(ev), boolToInt(tc.adjust))
+			}
+		})
+	}
+
+	// Sem data armazenada não há com o que comparar: ajusta.
+	t.Run("sem data (nil)", func(t *testing.T) {
+		e := newPollEnv(t, []domain.ProviderKey{pollKey(20, pollProvZai, domain.KeyStatusAutoDisabled, domain.ReasonQuotaExceeded, nil, 5, 5)})
+		e.reader.snaps[20] = pollSnap(pollWindow(domain.QuotaWindowWeekly, 100, reset))
+		if rep := e.run(); rep != (PollReport{Read: 1, Adjusted: 1}) {
+			t.Errorf("relatório = %+v, want {Read:1 Adjusted:1}", rep)
+		}
+	})
+}
+
+// TestPoller_AjusteParseFailedRetryInstanteIgual: motivo parse_failed_retry
+// nunca é no-op — vira quota_exceeded mesmo com a data já igual à renovação.
+func TestPoller_AjusteParseFailedRetryInstanteIgual(t *testing.T) {
+	reset := pollNow.Add(3 * time.Hour)
+	e := newPollEnv(t, []domain.ProviderKey{pollKey(21, pollProvZai, domain.KeyStatusAutoDisabled, domain.ReasonParseFailedRetry, timePtr(reset), 0, 0)})
+	e.reader.snaps[21] = pollSnap(pollWindow(domain.QuotaWindowWeekly, 100, reset))
+
+	if rep := e.run(); rep != (PollReport{Read: 1, Adjusted: 1}) {
+		t.Errorf("relatório = %+v, want {Read:1 Adjusted:1}", rep)
+	}
+	if _, a := e.deps.snapshot(); len(a) != 1 || a[0].reason != domain.ReasonQuotaExceeded || !a[0].until.Equal(reset) {
+		t.Fatalf("ajustes = %+v, want 1 para quota_exceeded até %v", a, reset)
+	}
+	ev := e.auditor.Events()
+	if len(ev) != 1 || ev[0].action != routing.AuditActionQuotaAdjust || ev[0].meta["previous_reason"] != string(domain.ReasonParseFailedRetry) {
+		t.Errorf("auditoria = %+v, want 1 quota_adjust vindo de parse_failed_retry", ev)
+	}
+}
+
 // TestPoller_AjusteParaAgora_RespeitaGuardaDataVencida: com a janela renovada,
 // a data vira "agora" só enquanto a chave ainda está bloqueada (disabled_until
 // nil ou futuro); com a data já vencida (ou exatamente agora) nada é escrito
@@ -1147,7 +1288,9 @@ func TestPoller_ErroDeGravacao_ContaFalhaSemEfeitos(t *testing.T) {
 		e.requireNoStateChange()
 	})
 	t.Run("ajuste", func(t *testing.T) {
-		until := pollNow.Add(time.Hour)
+		// Data provisória DIFERENTE da renovação lida: só assim o ajuste é
+		// tentado (já igual seria no-op) e o erro de gravação entra em cena.
+		until := pollNow.Add(30 * time.Minute)
 		e := newPollEnv(t, []domain.ProviderKey{pollKey(54, pollProvZai, domain.KeyStatusAutoDisabled, domain.ReasonQuotaExceeded, &until, 0, 0)})
 		e.reader.snaps[54] = pollSnap(pollWindow(domain.QuotaWindow5h, 100, reset))
 		e.deps.adjustErr = errors.New("db down")
