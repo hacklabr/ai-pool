@@ -96,6 +96,6 @@ aprovação explícita.
 ## ADRs são imutáveis
 
 Decisão nova = ADR novo em `docs/reference/decisions/` (sequência de 4
-dígitos a partir do máximo existente — atual: 0014), que referencia o
+dígitos a partir do máximo existente — atual: 0019), que referencia o
 substituído. Nunca edite um ADR aceito; nunca renumere ADRs existentes.
 Formato: `docs/reference/decisions/0000-template-adr.md`.

@@ -1,7 +1,6 @@
 # ADR-0019 — Roteamento e desativação orientados pela cota real do provedor
 
-**Status:** proposto (round R12, épico #38 — passa a `aceito` no consentimento
-para implementar)
+**Status:** aceito (round R12, épico #38)
 
 **Contexto:** os planos usados pelo pool (Z.ai GLM Coding Plan, Kimi Code)
 cobram por janelas (5h, semanal, mensal), mas o pool não enxerga essa cota: a

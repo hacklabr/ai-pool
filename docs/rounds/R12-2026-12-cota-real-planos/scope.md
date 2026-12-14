@@ -44,6 +44,26 @@ desativação antecipada.
   real como data de desbloqueio; chave desativada por cota cuja janela já
   renovou → data corrigida. Leitura recusada ou falha → nenhum estado de
   chave muda. (#42)
+- RF-18 — **Chave sem plano de código ativo permanece inativa.** Quando a API
+  de uso diz que a conta não tem plano de código (`no_plan`, classe própria de
+  erro da leitura), a chave sai do pool **sem retorno agendado**
+  (`auto_disabled` + `disabled_until` NULL): nem o agendador de reativação nem
+  a reativação lazy a devolvem. A desativação automática exige **duas leituras
+  consecutivas** (contagem em memória) e tem interruptor próprio
+  (`AIPP_QUOTA_NO_PLAN_DISABLE`, default ligado). Reativação manual é recusada
+  (409), teste de chave que ativaria (200) mantém a chave desativada e o
+  cadastro registra a chave já desativada — os três só barram no `no_plan` de
+  leitura nova; qualquer outra falha segue como hoje. O plano voltando, a mesma
+  leitura periódica devolve a chave (ou vira `quota_exceeded` com a renovação
+  real, se a janela já estiver esgotada). Requer migration para aceitar o motivo
+  `no_plan` no CHECK de `disabled_reason`. (#60)
+- RF-14 — **polimento do painel (#60):** o bloco "cota no provedor" ganha
+  barras de medição com faixas de cor (normal < 70%, atenção ≥ 70%, crítica ≥
+  95%, selo "esgotada" a partir de 100%), percentual arredondado a uma casa,
+  data de retorno da chave em destaque no cabeçalho do cartão, motivo de
+  desativação em PT-BR, botão "Atualizar cotas" (todas, sem testar conexões) e
+  "Testar todas" que faz a página voltar com a cota relida; o caso "sem plano"
+  tem texto próprio ("sem plano de código ativo no provedor") e tom de erro.
 
 ## Requirements changed
 <!-- RFs/RNFs existentes modificados nesta rodada, com o resumo da mudança. -->
@@ -52,10 +72,12 @@ desativação antecipada.
   após o limiar de erros. **now:** em provedores com leitura de cota, a data
   vem da renovação real informada pelo provedor (RF-15), com o parse e a
   espera como plano B; e a chave pode sair do pool antes do primeiro erro
-  (RF-17).
+  (RF-17) — inclusive **sem retorno agendado**, quando a conta não tem plano
+  de código (`no_plan`, RF-18), caso em que nem o agendador nem a reativação
+  lazy a devolvem.
 - RF-05 — **before:** a tela de chaves mostra os estados visuais, o teste de
-  chaves e o uso do plano estimado. **now:** passa a mostrar também a linha
-  "cota no provedor" por chave, carregada sob demanda (RF-14).
+  chaves e o uso do plano estimado. **now:** passa a mostrar também o bloco
+  "cota no provedor" por chave, carregado sob demanda (RF-14, polido na #60).
 - RF-01 — **before:** roteamento por afinidade de cache de contexto e, sem
   afinidade, LRU entre as chaves habilitadas. **now:** sessão nova escolhe
   pela folga com o LRU como desempate e plano B; a afinidade não muda (RF-16).
@@ -84,7 +106,8 @@ desativação antecipada.
 | #40 | Data de desbloqueio pela leitura (RF-15) | #39 | onda 2, em paralelo com #41 e #42 |
 | #41 | Escolher chave pela folga (RF-16) | #39 | onda 2, em paralelo com #40 e #42 |
 | #42 | Desativar antes de errar (RF-17) | #39 | onda 2, em paralelo com #40 e #41 |
+| #60 | Polimento do painel (RF-14) e regra sem plano (RF-18) | #39–#42 | onda 3, após o teste real; PR #62 |
 
 Cobertura requisito × issue: RF-14 → #39 · RF-15 → #40 · RF-16 → #41 ·
-RF-17 → #42. A revisão final da rodada (reconciliação) é conduzida pelo
+RF-17 → #42 · RF-18 → #60. A revisão final da rodada (reconciliação) é conduzida pelo
 facilitador na mesma sessão, ao fechamento do épico #38.
