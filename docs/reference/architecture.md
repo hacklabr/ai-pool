@@ -296,10 +296,20 @@ como **ocupada**. Tudo em memória, sem I/O no hot path.
 Interruptores: `AIPP_KEY_WAIT_ENABLED` (ligado; desligado = só a não-penalização, com
 resfriamento curto e failover como antes) e `AIPP_CONCURRENCY_COOLDOWN` (5 s; 0 = sem
 resfriamento). A espera acontece antes do envio, sob o contexto do request (tempo total 10 min);
-o teto efetivo é `min(cap da chave, prazo do contexto)`. Métricas por provedor:
-`aipp_key_concurrency_refusals_total`, `aipp_key_inflight`, `aipp_key_waiters`,
+o teto efetivo é `min(cap da chave, prazo do contexto)`, aplicado **por requisição**. Métricas por
+provedor: `aipp_key_concurrency_refusals_total`, `aipp_key_inflight`, `aipp_key_waiters`,
 `aipp_key_wait_duration_seconds`, `aipp_key_wait_exhausted_total`. Limitação conhecida: §8,
 item 14.
+
+**Como foi construído (2026-12-15, #66 e #67):** `MarkSaturated` devolve a borda (entrou na
+ocupação agora?) para a auditoria de borda `provider_key.cooldown` ficar atômica sob rajada; o
+esgotamento do teto é o erro tipado `domain.WaitExhaustedError` (carrega status e corpo
+originais); a liberação da vaga é idempotente (`sync.Once`) e o chain a chama em toda saída da
+tentativa (`defer`); o painel lê a ocupação pela porta `domain.KeyOccupancyView` (setter nil-safe
+`SetKeyOccupancyView`, `admin/key_occupancy.go`) e envia o teto em minutos
+(`concurrency_wait_cap_min`; a API aceita ms); o slug do provedor para as métricas chega ao
+`KeySlots` por `NoteProvider` (chamado pelo engine, sem I/O). O resfriamento da #66 (mapa no
+engine) foi absorvido pelo `KeySlots` — um mecanismo só.
 
 ## 5. Persistência
 

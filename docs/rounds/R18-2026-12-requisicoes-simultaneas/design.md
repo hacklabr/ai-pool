@@ -93,7 +93,13 @@ Z.ai 3009, Z.ai 1305 negativo, 429 de cota negativo).
   `limit_layer` da auditoria.
 - `ClassifyErrorClass`: concorrência → `"rate_limit"` (antes da regra
   `401/403 → auth`). Assim `usage_logs.error_class` deixa de dizer `auth`.
-- `usage_logs` e o resto do caminho de registro não mudam.
+- `usage_logs` e o resto do caminho de registro não mudam. **Nota da
+  implementação (2026-12-15):** tentativas recusadas (retryable) nunca passam
+  por `HandleResponse`, e o proxy só registra a resposta entregue — ao esgotar
+  o chain grava apenas 502 + `requests_total` (`server.go:337-343`, invariante
+  da #43). Logo o `rate_limit` do classificador é latente em `usage_logs`; a
+  visibilidade real da recusa é a auditoria de borda, a métrica e o log
+  (desvio 2 do registro da rodada).
 
 ### 4.3 Chain — `FailoverChain.Execute`, ramo `FailureRetryable`
 
@@ -379,3 +385,28 @@ auto-desativada), RNF-O (métricas). Jornadas: 1c (uso contínuo — espera no
 pico) e 2 (admin — ocupada, espera máxima, Desativar). Arquitetura: §3
 (diagrama), subseção "Concorrência por chave" e §8 (limitação). ADR-0020.
 CHANGELOG `[Unreleased]`: uma entrada por filha, no PR da filha.
+
+## 10. Notas de implementação (adendo de 2026-12-15, após a entrega)
+
+O que só a implementação definiu — registrado para o desenho e a documentação
+viva contarem a mesma história:
+
+- **#66:** o detector e o resfriamento ficaram como desenhados; a auditoria de
+  borda usa `AuditActionCooldown` e o `ClassifyLimitLayer` ganhou
+  `concurrency`. A metade `usage_logs` do critério não é observável (desvio 2):
+  tentativas recusadas não geram linha de uso (invariante da #43).
+- **#67:** `MarkSaturated` devolve a borda (bool) — auditoria atômica sob
+  rajada; esgotamento do teto = `domain.WaitExhaustedError` tipado (status e
+  corpo originais); teto de espera **por requisição** (não por `Acquire`) para
+  um espera sondado nunca ficar indefinidamente; ocupação com nível 0 expira
+  por `hold`; `release` idempotente + `defer` no chain; recusa repassada pelo
+  `HandleResponse` (cabeçalhos do provedor não são guardados); formulário do
+  painel em minutos; `NoteProvider` para o slug nas métricas; o resfriamento da
+  #66 foi absorvido pelo `KeySlots`; comentários em PT-BR (convenção do
+  repositório em `code-style.md` — o brief do especialista dizia EN, estava
+  errado). Helm não expõe nenhuma variável `AIPP_QUOTA_*`/`AIPP_CONCURRENCY_*`
+  no `values.yaml` — chart intocado, como na #66.
+- **#68:** portas locais `keyStore`/`auditStore` no App admin para testar o
+  handler com fakes (padrão hexagonal; nenhum call site mudou); `SetLogger`
+  nil-safe (o pacote não tinha logger e `slog.Default()` é proibido); o
+  notificador degrada "seguir sem notificar" (não 503), como a issue pede.

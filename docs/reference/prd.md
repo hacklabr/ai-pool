@@ -505,9 +505,12 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   (`routing.IsConcurrencyRefusal`, função pura) serve ao roteamento e ao teste
   de chaves — a regra da #33 passa a valer também para 429.
 - Recusa assim identificada **não conta** para o limiar de 5 erros em 2 min,
-  **não dispara** a espera progressiva e **não** grava `auth`: a classe do erro
-  em `usage_logs.error_class` é `rate_limit`; a camada do limite na auditoria é
-  `concurrency`.
+  **não dispara** a espera progressiva e **não** é classificada como `auth`: o
+  classificador de erro devolve `rate_limit` e a camada do limite é
+  `concurrency`. Tentativas recusadas pelo provedor não geram linha em
+  `usage_logs` (invariante da #43: uma requisição, um registro — só a resposta
+  entregue é registrada); a recusa é visível pela auditoria, pela métrica e
+  pelo log estruturado.
 - No lugar, **resfriamento curto** da chave (`AIPP_CONCURRENCY_COOLDOWN`,
   5 s; 0 desliga): sessões novas preferem outras chaves até expirar; expirado,
   a chave volta a ser candidata normalmente. Afinidade não olha o resfriamento.
@@ -527,21 +530,25 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   guardando a recusa original (status e corpo). A vaga abre quando uma
   requisição em curso na chave termina (em-voo abaixo do nível da recusa) ou
   por sondagem a cada `AIPP_CONCURRENCY_COOLDOWN` (cliente externo usando a
-  mesma chave).
+  mesma chave); ocupação sem nenhuma em-voo nossa (nível 0) expira por tempo.
 - **Afinidade espera e não migra:** requisição com afinidade cuja chave está
   ocupada espera a vaga nela, sem migrar enquanto durar a recusa de
   concorrência (ADR-0020). **Sessão nova** escolhe entre chaves não-ocupadas;
   com todas ocupadas, espera na fila "qualquer chave" do provedor e re-resolve
   quando uma vaga abre.
 - **Teto de espera por chave**, campo "espera máxima por vaga" no painel
-  (coluna `provider_keys.concurrency_wait_cap_ms`, NULL = default global
-  `AIPP_KEY_WAIT_CAP`, 5 min), sempre limitado pelo tempo total do request
-  (RF-02: 10 min). A espera acontece **antes do envio** ao provedor, sob o
+  (minutos no formulário; coluna `provider_keys.concurrency_wait_cap_ms`, NULL
+  = default global `AIPP_KEY_WAIT_CAP`, 5 min), sempre limitado pelo tempo
+  total do request (RF-02: 10 min). O teto vale **por requisição** — soma de
+  todas as suas esperas —, para um espera sondado nunca aguardar
+  indefinidamente. A espera acontece **antes do envio** ao provedor, sob o
   contexto do request — o cliente que desistir cancela a espera e o pool
   limpa a fila.
 - **Ao estourar o teto** com a chave ainda recusando: o cliente recebe o
-  **429 original do provedor**, no formato original (o SDK retenta) — nunca um
-  erro inventado pelo pool, nunca migração.
+  **429 original do provedor** — status e corpo guardados na ocupação (até
+  4 KB; os cabeçalhos do provedor não são guardados), repassados pelo mesmo
+  caminho das respostas (o SDK retenta) — nunca um erro inventado pelo pool,
+  nunca migração.
 - Nenhuma chamada de rede ou banco entra na escolha nem na espera; o em-voo
   nunca vaza: `release` em toda saída da tentativa (sucesso, erro, erro do
   cliente, cancelamento, stream encerrado ou interrompido).
