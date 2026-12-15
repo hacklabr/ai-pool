@@ -1,6 +1,6 @@
 # Arquitetura — AI Provider Pool
 
-> Criado em: 2026-08-13 · Última revisão: 2026-12-15 (concorrência por chave, §4b)
+> Criado em: 2026-08-13 · Última revisão: 2026-12-15 (concorrência por chave, §4b; cota mensal da assinatura Kimi, §4)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo de referência: descreve **como o produto é hoje**. Decisões e seus
 > motivos vivem em `decisions/` (ADRs).
@@ -94,7 +94,7 @@ Pontos estruturais:
 | `internal/adapters/providerquota` | Leitores HTTP da API de uso por host (`Registry` implementa `domain.QuotaReader`; tabela fixa `api.z.ai` → Z.ai, `api.kimi.com` → Kimi; `parse.go` decodificação defensiva: percentual, epoch/RFC3339, duração → janela normalizada; resposta real híbrida da Kimi; payload vazio e "no coding plan" classificados como `no_plan`) | domain, routing (`SanitizeUpstreamMessage`) |
 | `internal/adapters/crypto` | Envelope encryption AES-256-GCM: map KEK por `encryption_key_id` (rotação), formato `nonce‖ciphertext‖tag`, `LoadKEKFromFile` (32 bytes raw) | stdlib crypto |
 | `internal/adapters/security` | `SanitizingHandler` (slog): redação por nome de atributo + regexes de secrets (tokens sk-aipp, Bearer, AWS/Google keys, Authorization) | stdlib slog |
-| `migrations/` | Fonte de verdade do schema (9 pares up/down), embed.FS | golang-migrate |
+| `migrations/` | Fonte de verdade do schema (10 pares up/down), embed.FS | golang-migrate |
 | `web/` | Templates (8+ telas) + CSS ITCSS/BEM via embed.FS; JS libs via CDN com SRI | html/template |
 | `deploy/helm/ai-pool` | Chart completo: app Deployment, PostgreSQL StatefulSet nativo, migration Job hook, ESO, Ingress (annotations SSE), NetworkPolicy | Helm v3 |
 
@@ -184,8 +184,8 @@ existentes e um `UPDATE` novo (`KeyRepo.AdjustAutoDisabled`).
 | `internal/adapters/providerquota` | `Registry` (`domain.QuotaReader`): tabela FIXA host → URL de uso + interpretador (`zai.go`, `kimi.go`, helpers em `parse.go`); GET com `Authorization: Bearer`, corpo limitado, timeout por contexto, classificação das falhas; remove a chave de qualquer mensagem de erro | implementa `domain.QuotaReader` |
 | `internal/quota/service.go` | `Service`: chave → provedor → `Supports`? (senão `not_supported`, sem decifrar nem rede) → `Decrypt` (zeroiza) → `ReadQuota` com timeout → carimba `KeyID/ProviderID/ReadAt` → `view.Put` → registra sucesso ou `QuotaErrorKind` na extensão `QuotaOutcomeView` → `aipp_quota_reads_total`; falhas locais anteriores ao provedor não viram outcome; `GetKeyQuota` reaproveita a leitura por `SnapshotTTL`; `force` ignora a view | consome `KeySource`, `ProviderSource`, `domain.KeyDecryptor`, `domain.QuotaReader`, `domain.QuotaView` |
 | `internal/quota/resolver.go` | `Resolver`: leitura nova → `BlockedReset`; falha = `ok=false` | implementa `routing.QuotaResetResolver` |
-| `internal/routing/quota_unlock.go` | `QuotaUnlockCorrector`: depois de uma desativação por cota, agenda (sem esperar, semáforo de 16, `WithoutCancel` + timeout) a resolução e ajusta a data/motivo; auditoria `provider_key.quota_adjust` (`trigger: quota_api`) | consome `QuotaResetResolver`, `QuotaAdjuster`, `KeyTransitionAuditor` |
-| `internal/quota/poller.go` | `Poller`: tarefa periódica (primeira rodada imediata + ticker) que relê a cota de todas as chaves elegíveis, alimenta a view, desativa a chave ativa com janela esgotada (ajuste idempotente: motivo já `quota_exceeded` e data igual à renovação ±1 s → sem gravação nem evento) e tira a chave sem plano (`no_plan`, 2 leituras consecutivas em memória, `disabled_until` NULL — inclusive **convertendo** a auto-desativada por cota/espera com retorno agendado, idempotente, `WithPollerNoPlanDisable`); auditoria com `trigger: quota_poll` | consome `*Service`, `KeySource`, `ProviderSource`, `PollerDeps` (`TransitionToAutoDisabled`, `AdjustAutoDisabled`, `ApplyTestStatus`), `domain.LRUStore`, `KeyTransitionAuditor` |
+| `internal/routing/quota_unlock.go` | `QuotaUnlockCorrector`: depois de uma desativação por cota, agenda (sem esperar, semáforo de 16, `WithoutCancel` + timeout) a resolução e ajusta a data/motivo; auditoria `provider_key.quota_adjust` (`trigger: quota_api`); **não agenda nem ajusta `quota_monthly`** (#72 — a leitura não vê a cota mensal) | consome `QuotaResetResolver`, `QuotaAdjuster`, `KeyTransitionAuditor` |
+| `internal/quota/poller.go` | `Poller`: tarefa periódica (primeira rodada imediata + ticker) que relê a cota de todas as chaves elegíveis, alimenta a view, desativa a chave ativa com janela esgotada (ajuste idempotente: motivo já `quota_exceeded` e data igual à renovação ±1 s → sem gravação nem evento) e tira a chave sem plano (`no_plan`, 2 leituras consecutivas em memória, `disabled_until` NULL — inclusive **convertendo** a auto-desativada por cota/espera/**`quota_monthly`** com retorno agendado, idempotente, `WithPollerNoPlanDisable`); chave `quota_monthly` nunca tem a data ajustada (#72); auditoria com `trigger: quota_poll` | consome `*Service`, `KeySource`, `ProviderSource`, `PollerDeps` (`TransitionToAutoDisabled`, `AdjustAutoDisabled`, `ApplyTestStatus`), `domain.LRUStore`, `KeyTransitionAuditor` |
 
 **Fluxos:**
 
@@ -313,7 +313,21 @@ engine) foi absorvido pelo `KeySlots` — um mecanismo só.
 
 ## 5. Persistência
 
-Tabelas (migrations `202606252100` + 8 incrementais):
+**Cota mensal da assinatura Kimi (#72, R19).** A API de uso do Kimi não expõe a cota
+mensal da membresia para as contas do pool (as amostras reais só trazem `limit_5h` e
+`limit_7d`), mas o provedor recusa com 429 "monthly usage limit" quando ela esgota — e
+congela o Kimi Code mesmo com cota restante nas janelas lidas. O pool trata o caso pela
+mensagem: `classifyKimi` → `monthly`; com a **data de renovação do plano** da chave
+(`plan_renewal_date`, campo que o admin preenche), `AutoDisableManager.RecordError` e o
+teste de chaves gravam `quota_monthly` com `disabled_until = domain.NextPlanRenewal(...)`
+(próxima ocorrência do dia do mês, 00:00 UTC, estritamente futura; auditoria
+`disabled_until_source: plan_renewal`) — a leitura da data acontece só no caminho de falha,
+nunca na escolha de chave. Poller (RF-17) e correção de data (RF-15) não mexem em
+`quota_monthly`; o scheduler devolve na data. Sem a data, vale o comportamento anterior
+(`parse_failed_retry` + espera progressiva no roteamento; 1 h no teste) e `last_error_hint`
+recebe o marcador que o painel transforma em aviso.
+
+Tabelas (migrations `202606252100` + 9 incrementais):
 
 | Tabela | Papel | Notas |
 |---|---|---|
@@ -321,7 +335,7 @@ Tabelas (migrations `202606252100` + 8 incrementais):
 | `users` | usuários admin/user | Argon2id; soft-disable (`status`+`disabled_at`); sem DELETE físico |
 | `api_tokens` | tokens `sk-aipp-[key_id8]-[secret48]` | só `key_id` + `token_hmac` (HMAC-SHA256+pepper); partial unique index por `key_id` entre ativos |
 | `providers` | provedores LLM | `base_url` validada por SSRF guard; `api_spec` pavimenta parsers |
-| `provider_keys` | chaves de provedores (ativo mais sensível) | `encrypted_value` AES-256-GCM; máquina de estados `enabled/auto_disabled/manual_disabled`; `disabled_until` (NULL quando não há retorno agendado: manual, `auth_failed`, `no_plan`); contadores de erro; `version` (lock otimista); CHECK `disabled_reason` inclui `no_plan` (migration 202612141400); `concurrency_wait_cap_ms` (NULL = default; teto de espera por vaga, §4b) |
+| `provider_keys` | chaves de provedores (ativo mais sensível) | `encrypted_value` AES-256-GCM; máquina de estados `enabled/auto_disabled/manual_disabled`; `disabled_until` (NULL quando não há retorno agendado: manual, `auth_failed`, `no_plan`); contadores de erro; `version` (lock otimista); CHECK `disabled_reason` inclui `no_plan` (migration 202612141400) e `quota_monthly` (migration 202612151942 — cota mensal da assinatura Kimi, §4); `concurrency_wait_cap_ms` (NULL = default; teto de espera por vaga, §4b); `plan_renewal_date` (âncora do ciclo mensal — usada pelo caso `quota_monthly`) |
 | `models` | modelos por provedor | `context_window`, `output_limit`, `modalities`, `model_aliases`/`model_pricing` JSONB |
 | `rate_limits` | **configuração** de rate limit | contagem fica em memória (x/time/rate), nunca no DB por request |
 | `usage_logs` | log por requisição | **PARTITION BY RANGE (created_at)**, mensal |

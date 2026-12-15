@@ -1,6 +1,6 @@
 # PRD — AI Provider Pool (documento vivo)
 
-> Criado em: 2026-08-13 · Última revisão: 2026-12-15 (round R18 — requisições simultâneas, RF-20 a RF-22)
+> Criado em: 2026-08-13 · Última revisão: 2026-12-15 (rounds R18 e R19 — requisições simultâneas, RF-20 a RF-22; cota mensal da assinatura Kimi em RF-03/05/15/17)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo de referência: descreve **como o produto é hoje**, derivado do código.
 > Fontes: `README.md`, `DECISIONS.md`, `ROADMAP.md`, `internal/`, `web/`, `migrations/`.
@@ -69,6 +69,18 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   dispara a espera progressiva (RF-20): a chave fica alguns segundos em
   resfriamento e, com a fila de espera ligada, marcada como ocupada até a vaga
   abrir (RF-21).
+- **Cota mensal da assinatura (Kimi, #72):** a recusa 429 cujo texto é
+  "monthly usage limit" indica um teto que a API de uso **não expõe** (as
+  contas do pool só informam as janelas 5h e 7d). Em chave com a **data de
+  renovação do plano** (`plan_renewal_date`) preenchida, a chave vai para
+  `auto_disabled` com motivo `quota_monthly` e `disabled_until` = próxima
+  renovação (`disabled_until_source: plan_renewal`; auditoria com
+  `limit_layer: monthly`) — sem espera progressiva e sem correção pela leitura
+  (RF-15/RF-17 não a devolvem; o scheduler a devolve na data). Sem a data, vale
+  o comportamento anterior (abaixo) e a chave recebe a dica "cota mensal sem
+  data de renovação do plano", que o painel transforma em aviso (RF-05). Os
+  textos reais das janelas do Kimi também são reconhecidos: "weekly (7-day)
+  usage limit" → `weekly`; "5-hour usage limit" → `window_5h`.
 - **Parse da mensagem de erro do provedor** (registry de parsers por provedor)
   para extrair a data de liberação de cota → `disabled_until`. Essa data é
   **provisória** (auditoria `disabled_until_source: error_text`).
@@ -92,7 +104,9 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   transitório (ex.: "concurrent request limit") — não altera o status, apenas
   reporta; o mesmo vale para 429 de concorrência, pelo detector compartilhado
   com o roteamento (RF-20); 429 de cota marca `quota_exceeded` com
-  `Retry-After` (ou 1 h como fallback),
+  `Retry-After` (ou 1 h como fallback), data também corrigível pela leitura da
+  cota (RF-15); 429 de **cota mensal da assinatura** com data de renovação do
+  plano preenchida marca `quota_monthly` com a próxima renovação (#72).
   data também corrigível pela leitura da cota (RF-15).
 
 ### RF-04 — Tokens de API para usuários (`sk-aipp-...`)
@@ -109,7 +123,9 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   detalhe de usuário, provedores, modelos, chaves (4 estados visuais + selo
   **"ocupada"** com requisições em curso e na fila + campo **"espera máxima por
   vaga"** por chave, RF-21 + "Desativar" também em chave auto-desativada,
-  RF-22 + force enable/disable + o bloco **"cota no provedor"** por chave, com
+  RF-22 + force enable/disable + motivo **"cota mensal da assinatura
+  esgotada"** com a data de renovação do plano e aviso "⚠ sem data de renovação
+  do plano" quando falta a âncora (#72) + o bloco **"cota no provedor"** por chave, com
   barras de medição, faixas de cor e motivo em PT-BR, carregado sob demanda —
   RF-14), tokens, meus tokens, meu uso, auditoria.
 - RBAC `admin`/`user`: `/web/admin/*` e `/api/web/admin/*` exigem role admin;
@@ -363,6 +379,9 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   `disabled_until`, `limit_layer`); a desativação original não é reescrita.
 - Interruptor `AIPP_QUOTA_UNLOCK_ENABLED` (ligado; desligado = só a data
   provisória vale até a reativação).
+- **Fora da correção (#72):** o motivo `quota_monthly` (cota mensal da
+  assinatura Kimi, janela não exposta pela API de uso) não é agendado nem
+  ajustado — a data é a próxima renovação do plano por construção (RF-03).
 
 ### RF-16 — Escolha de chave pela folga em sessão nova
 - Só o motor muda (`internal/routing/engine.go`, `SetQuotaView`): a escolha
@@ -404,6 +423,9 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
     com `trigger: quota_poll` (motivo, data, `limit_layer` no vocabulário de
     `ClassifyLimitLayer`, `window_kind`, `source`, `read_at`) →
     `LRUStore.OnKeyDisabled`.
+  - Chave `auto_disabled` por `quota_monthly`: **nenhum ajuste** — a leitura
+    não enxerga a cota mensal; a data (próxima renovação do plano) vale até o
+    scheduler devolver a chave (#72).
   - Chave **auto-desativada** por `quota_exceeded` ou `parse_failed_retry`:
     leitura ainda esgotada → a data vira a renovação real (motivo
     `quota_exceeded`); leitura sem janela esgotada e motivo `quota_exceeded` →
@@ -443,7 +465,8 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   `provider_key.auto_disable` com `trigger: quota_poll`, `reason: no_plan` e
   `consecutive`.
 - **Conversão de chave com retorno agendado:** a **mesma regra** atinge a chave
-  já `auto_disabled` por `quota_exceeded` ou `parse_failed_retry` com data
+  já `auto_disabled` por `quota_exceeded`, `parse_failed_retry` ou
+  `quota_monthly` (#72) com data
   futura — na segunda leitura `no_plan` consecutiva, ela vira `no_plan` com
   `disabled_until` NULL. Sem isso, o agendador (que olha só a data) a devolvia
   ao pool sem plano na data e só duas rodadas depois ela sairia de novo (visto

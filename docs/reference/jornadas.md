@@ -1,6 +1,6 @@
 # Jornadas dos usuários — AI Provider Pool (documento vivo)
 
-> Criado em: 2026-08-13 · Última revisão: 2026-12-15 (jornadas 1c e 2 — requisições simultâneas, RF-20 a RF-22)
+> Criado em: 2026-08-13 · Última revisão: 2026-12-15 (jornadas 1c e 2 — requisições simultâneas, RF-20 a RF-22; jornada 2 — cota mensal da assinatura Kimi, #72)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo: descreve as jornadas **como existem hoje** no produto.
 > Atores: **Consumidor da API** (role `user`), **Administrador** (role `admin`),
@@ -92,7 +92,11 @@ visibilidade de uso.
      `max_tokens=1` e atualiza status (200 reabilita; 401 → `auth_failed`;
      403/429 de concorrência → não altera o status, só reporta, RF-20; 429 de
      cota → `quota_exceeded` com reativação agendada — em provedor com leitor
-     de cota, a data é corrigida em segundo plano pela renovação real, RF-15).
+     de cota, a data é corrigida em segundo plano pela renovação real, RF-15;
+     429 de **cota mensal da assinatura** (Kimi) → "cota mensal da assinatura
+     esgotada", com retorno na data de renovação do plano quando o admin a
+     preencheu — sem ela, 1 h provisório e o aviso "⚠ sem data de renovação
+     do plano", #72).
      O 200 **não reativa** quando a leitura da cota diz que a conta não tem
      plano de código ativo: a chave fica desativada, motivo `no_plan`, sem
      data de retorno (RF-18). Cadastrar uma chave assim também é possível,
@@ -113,7 +117,12 @@ visibilidade de uso.
    "Estados" ocupa uma linha única quebrável; pode forçar disable/enable —
    **"Desativar"** aparece tanto em chave ativa quanto em auto-desativada (que
    passa a "desativada manualmente", sem data de retorno, e não volta sozinha;
-   RF-22), e "Forçar reativação" nas duas formas de desativada. Chave que o
+   RF-22), e "Forçar reativação" nas duas formas de desativada. Chave recusada
+   por **cota mensal da assinatura** (Kimi) aparece como "cota mensal da
+   assinatura esgotada", com retorno na data de renovação do plano — e, quando
+   o campo "renova em" está vazio, com o aviso "⚠ sem data de renovação do
+   plano — não é possível calcular o retorno da cota mensal" (preencher a data
+   resolve). Chave que o
    provedor recusou por **limite de simultâneas** ganha o selo **"ocupada"**,
    com "N em curso · M na fila" — não é desativada, só espera a vaga (RF-21);
    o modal de edição tem o campo "Espera máxima por vaga" (vazio = padrão de
