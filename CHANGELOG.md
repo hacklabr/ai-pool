@@ -18,9 +18,11 @@ adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - Chave não é mais auto-desativada por recusa de limite de concorrência do
   provedor (Kimi 403/429 "concurrent request limit", Z.ai 429 código 1302/3009):
-  a recusa não conta como erro, a classe em `usage_logs` passa a ser `rate_limit`
-  e a requisição segue por outra chave; no teste de chaves, 403 e 429 de
-  concorrência não alteram o status (#66)
+  a recusa não conta como erro da chave (visível na auditoria
+  `provider_key.cooldown` e na métrica `aipp_key_concurrency_refusals_total`),
+  o classificador de erro a marca como `rate_limit` e a requisição segue por
+  outra chave; no teste de chaves, 403 e 429 de concorrência não alteram o
+  status (#66)
 
 ## [0.14.0] - 2026-12-14
 
