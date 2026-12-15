@@ -7,6 +7,11 @@ adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Painel admin: botão "Desativar" também em chave auto-desativada (ao lado de "Forçar
+  reativação"); o disable manual tira a chave do LRU na hora e registra na auditoria o
+  estado anterior (status, motivo e data) (#68)
+
 ## [0.14.0] - 2026-12-14
 
 ### Added
