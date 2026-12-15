@@ -7,6 +7,8 @@ adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-15
+
 ### Added
 - Painel admin: botão "Desativar" também em chave auto-desativada (ao lado de "Forçar
   reativação"); o disable manual tira a chave do LRU na hora e registra na auditoria o
@@ -237,7 +239,8 @@ adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   chaves, painel admin, Helm chart com PostgreSQL incluído por padrão (subchart
   opcional), `INSTALL.md` e `README.md`
 
-[Unreleased]: https://github.com/hacklabr/ai-pool/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/hacklabr/ai-pool/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/hacklabr/ai-pool/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/hacklabr/ai-pool/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/hacklabr/ai-pool/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/hacklabr/ai-pool/compare/v0.11.2...v0.12.0
