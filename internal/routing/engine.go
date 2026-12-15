@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/hacklabr/ai-pool/internal/domain"
+	"github.com/hacklabr/ai-pool/internal/observability"
 )
 
 // =============================================================================
@@ -26,12 +28,15 @@ import (
 //
 // Decisões:
 //   - DecryptedValue é populado pelo decryptor injetado (Identity dev, AES-GCM prod).
-//   - Afinidade é best-effort: se a chave alvo está em cooldown/desabilitada,
-//     cai para a escolha de sessão nova.
+//   - Afinidade é best-effort: se a chave alvo não está mais utilizável ou foi
+//     excluída (já tentada neste request), cai para a escolha de sessão nova.
 //   - Afinidade vence a cota: sessão existente continua na chave lembrada mesmo
 //     se a leitura a dá como cheia — o cache de contexto precisa ser mantido.
 //   - Cota nunca recusa: sem leitura fresca, ou com todas as candidatas cheias,
 //     a escolha é a de antes (LRU). A view é consultada só em memória (sem I/O).
+//   - Recusa de concorrência (issue #66, RF-20) não é erro da chave: a chave
+//     fica em resfriamento curto, fora da escolha de sessão nova — mesma
+//     mecânica das cheias — e a afinidade não é afetada.
 //   - LRU é heurística pura (não persistida); o store in-memory cuida do ranking.
 // =============================================================================
 
@@ -73,6 +78,16 @@ type RoutingEngine struct {
 	quotaView    domain.QuotaView
 	quotaSkipPct float64       // percentual usado a partir do qual a chave é "cheia"
 	quotaMaxAge  time.Duration // idade máxima de uma leitura reaproveitada
+
+	// Resfriamento por recusa de concorrência (issue #66, RF-20): chave que o
+	// provedor recusou por limite de requisições simultâneas fica fora da
+	// escolha de SESSÃO NOVA até `until` (relógio injetado); a afinidade não
+	// olha isto. Estado em processo — perde-se no restart, como o contador de
+	// erros. concurrencyCooldown <= 0 desliga o resfriamento (a não-penalização
+	// continua). Configurado uma vez no boot (WithConcurrencyCooldown).
+	concurrencyCooldown time.Duration
+	cooldownMu          sync.Mutex
+	cooldown            map[domain.ID]time.Time // keyID → até quando
 }
 
 // EngineOption configura o RoutingEngine no construtor.
@@ -86,6 +101,19 @@ func WithEngineLogger(l *slog.Logger) EngineOption {
 // WithEngineClock injeta um clock (testes determinísticos).
 func WithEngineClock(now func() time.Time) EngineOption {
 	return func(e *RoutingEngine) { e.now = now }
+}
+
+// WithConcurrencyCooldown define por quanto tempo (no relógio injetado) uma
+// chave recusada por limite de requisições simultâneas fica fora da escolha
+// de sessão nova (issue #66, RF-20). <= 0 desliga o resfriamento — a recusa
+// continua sem penalizar a chave. Deve ser fixado no boot, antes de o motor
+// receber requisições.
+func WithConcurrencyCooldown(d time.Duration) EngineOption {
+	return func(e *RoutingEngine) {
+		if d > 0 {
+			e.concurrencyCooldown = d
+		}
+	}
 }
 
 // SetTransitionAuditor injeta o auditor de transições (issue #19). Opcional
@@ -133,6 +161,7 @@ func NewRoutingEngine(
 		autoDisable: autoDisable,
 		logger:      logger,
 		now:         time.Now,
+		cooldown:    make(map[domain.ID]time.Time),
 	}
 	for _, opt := range opts {
 		opt(e)
@@ -158,10 +187,11 @@ func (e *RoutingEngine) ResolveKey(ctx context.Context, orgID domain.Organizatio
 //     b. Se keyID alvo está na lista de chaves usable E não está em exclude → usa.
 //     c. Senão (indisponível/excluída) → cai para a escolha de sessão nova.
 //  4. Sessão nova, com a view de cota configurada: entre as chaves usable e
-//     não excluídas, as que a leitura fresca dá como cheias ficam fora; entre
-//     as demais, ganha a de maior folga (empate → LRU entre as empatadas).
-//     Sem nenhuma leitura fresca (ou todas cheias) → passo 5 puro.
-//  5. LRU: ListUsableByProvider + PickLeastUsed(exclude ∪ cheias).
+//     não excluídas, as que a leitura fresca dá como cheias ficam fora — como
+//     ficam as em resfriamento de concorrência (issue #66), com ou sem view;
+//     entre as demais, ganha a de maior folga (empate → LRU entre as
+//     empatadas). Sem nenhuma leitura fresca (ou todas fora) → passo 5 puro.
+//  5. LRU: ListUsableByProvider + PickLeastUsed(exclude ∪ cheias ∪ resfriando).
 //  6. Decrypt valor.
 func (e *RoutingEngine) ResolveKeyWithAffinity(
 	ctx context.Context,
@@ -278,8 +308,9 @@ func (e *RoutingEngine) ResolveKeyWithAffinity(
 	}
 
 	// 4. Sessão nova: escolha pela folga (RF-16). Uma consulta em memória por
-	//    candidata; sem view configurada não faz nada.
-	rank := e.rankByQuota(now, usableIDs, excluded)
+	//    candidata; sem view configurada não faz nada. Chaves em resfriamento
+	//    de concorrência entram como cheias (issue #66).
+	rank := e.rankCandidates(now, usableIDs, excluded)
 	if pick, headroom, ok := e.pickByHeadroom(ctx, provider.ID, usableIDs, exclude, rank); ok {
 		if k, usable := keyByID[pick]; usable {
 			decrypted, derr := e.decryptor.Decrypt(ctx, *k)
@@ -309,8 +340,8 @@ func (e *RoutingEngine) ResolveKeyWithAffinity(
 		}
 	}
 
-	// 5. LRU: PickLeastUsed com exclusões — e com as cheias, quando o filtro
-	//    de cota está ativo e sobrou alguma aberta.
+	// 5. LRU: PickLeastUsed com exclusões — e com as cheias e as em
+	//    resfriamento, quando o filtro está ativo e sobrou alguma aberta.
 	lruExclude := exclude
 	if len(rank.full) > 0 {
 		lruExclude = make([]domain.ID, 0, len(exclude)+len(rank.full))
@@ -374,12 +405,13 @@ func (e *RoutingEngine) ResolveKeyWithAffinity(
 	return nil, domain.ErrNoKeysAvailable
 }
 
-// quotaRank é o resultado de classificar as candidatas de uma resolução pela
-// leitura fresca da QuotaView. O zero value (sem view) não filtra nada.
+// quotaRank é o resultado de classificar as candidatas de uma resolução para
+// sessão nova. O zero value (sem view, sem resfriamento) não filtra nada.
 type quotaRank struct {
-	// full são as chaves cuja leitura fresca dá como cheias: ficam fora da
-	// escolha de sessão nova (LRU e fallback final). nil quando o filtro está
-	// desligado ou foi ignorado.
+	// full são as chaves fora da escolha de sessão nova: em resfriamento de
+	// concorrência (issue #66) ou cuja leitura fresca dá como cheias. Ficam
+	// fora do LRU e do fallback final. nil quando o filtro está desligado ou
+	// foi ignorado.
 	full map[domain.ID]struct{}
 	// headroom é a folga (100 − maior percentual usado) das candidatas abertas
 	// com leitura fresca e percentual informado — as únicas que concorrem na
@@ -387,19 +419,26 @@ type quotaRank struct {
 	headroom map[domain.ID]float64
 }
 
-// rankByQuota classifica as candidatas utilizáveis e não excluídas pela
-// leitura FRESCA da view: uma consulta em memória por candidata, sem I/O.
+// rankCandidates classifica as candidatas utilizáveis e não excluídas de
+// uma SESSÃO NOVA — uma consulta em memória por candidata, sem I/O — por dois
+// filtros que saem da escolha da mesma maneira (via rank.full):
 //
-//   - Leitura ausente, velha (além de quotaMaxAge) ou sem percentual não
-//     classifica a chave: ela nem fica fora nem é preferida.
-//   - Leitura com alguma janela em percentual usado >= quotaSkipPct → cheia.
-//   - As demais abertas com percentual → folga para a escolha.
+//   - Resfriamento de concorrência (issue #66): chave recusada pelo provedor
+//     por limite de requisições simultâneas, ainda dentro do resfriamento.
+//     Vale com ou sem QuotaView.
+//   - Leitura FRESCA da QuotaView: leitura ausente, velha (além de
+//     quotaMaxAge) ou sem percentual não classifica a chave — ela nem fica
+//     fora nem é preferida. Leitura com alguma janela em percentual usado >=
+//     quotaSkipPct → cheia. As demais abertas com percentual → folga para a
+//     escolha.
 //
-// Se TODAS as candidatas constam cheias, o filtro é ignorado (full = nil): o
-// pool nunca recusa nem degrada um pedido por causa da leitura.
-func (e *RoutingEngine) rankByQuota(now time.Time, usableIDs []domain.ID, excluded map[domain.ID]struct{}) quotaRank {
+// Se TODAS as candidatas estão fora (por qualquer um dos filtros), o filtro
+// é ignorado (full = nil): o pool nunca recusa nem degrada um pedido — nunca
+// pior que hoje.
+func (e *RoutingEngine) rankCandidates(now time.Time, usableIDs []domain.ID, excluded map[domain.ID]struct{}) quotaRank {
 	var r quotaRank
-	if e.quotaView == nil {
+	cooling := e.coolingCandidates(now, usableIDs, excluded)
+	if e.quotaView == nil && len(cooling) == 0 {
 		return r
 	}
 	candidates := 0
@@ -408,6 +447,16 @@ func (e *RoutingEngine) rankByQuota(now time.Time, usableIDs []domain.ID, exclud
 			continue
 		}
 		candidates++
+		if _, isCooling := cooling[id]; isCooling {
+			if r.full == nil {
+				r.full = make(map[domain.ID]struct{})
+			}
+			r.full[id] = struct{}{}
+			continue
+		}
+		if e.quotaView == nil {
+			continue
+		}
 		snap, ok := e.quotaView.Get(id)
 		if !ok || !snap.IsFresh(now, e.quotaMaxAge) {
 			continue
@@ -432,6 +481,43 @@ func (e *RoutingEngine) rankByQuota(now time.Time, usableIDs []domain.ID, exclud
 		r.full = nil
 	}
 	return r
+}
+
+// coolingCandidates devolve as candidatas utilizáveis e não excluídas que
+// estão em resfriamento de concorrência em `now` (now < until). Resfriamento
+// expirado é descartado na passagem (nada a limpar depois). Se TODAS as
+// candidatas estão em resfriamento, devolve nil — o filtro é ignorado, nunca
+// pior que hoje. Nil quando o resfriamento está desligado ou vazio.
+func (e *RoutingEngine) coolingCandidates(now time.Time, usableIDs []domain.ID, excluded map[domain.ID]struct{}) map[domain.ID]struct{} {
+	e.cooldownMu.Lock()
+	defer e.cooldownMu.Unlock()
+	if len(e.cooldown) == 0 {
+		return nil
+	}
+	var cooling map[domain.ID]struct{}
+	candidates := 0
+	for _, id := range usableIDs {
+		if _, isExcluded := excluded[id]; isExcluded {
+			continue
+		}
+		candidates++
+		until, ok := e.cooldown[id]
+		if !ok {
+			continue
+		}
+		if !now.Before(until) {
+			delete(e.cooldown, id)
+			continue
+		}
+		if cooling == nil {
+			cooling = make(map[domain.ID]struct{})
+		}
+		cooling[id] = struct{}{}
+	}
+	if candidates > 0 && len(cooling) == candidates {
+		return nil
+	}
+	return cooling
 }
 
 // pickByHeadroom devolve a candidata aberta com a maior folga no ranking.
@@ -528,6 +614,94 @@ func (e *RoutingEngine) OnKeyFailed(
 		return nil
 	}
 	return e.autoDisable.RecordError(ctx, orgID, keyID, providerID, providerSlug, statusCode, errBody)
+}
+
+// OnKeyConcurrencyRefused implementa domain.RoutingEngine (issue #66, RF-20).
+//
+// Chamado pelo chain no lugar de OnKeyFailed quando o provedor recusa a
+// requisição por limite de requisições simultâneas. Nunca toca o
+// AutoDisableManager: a chave não conta erro nem entra na espera progressiva.
+// No lugar:
+//
+//   - conta a recusa em aipp_key_concurrency_refusals_total{provider} — TODA
+//     recusa, não só a borda;
+//   - marca o resfriamento da chave (cooldown[keyID] = now + d, relógio
+//     injetado) — sessões novas ficam longe dela até expirar; a afinidade
+//     não olha o resfriamento; uma nova recusa dentro do resfriamento o
+//     prorroga;
+//   - audita NA BORDA — só quando a chave entra em resfriamento; repetição
+//     dentro dele não gera linha — com provider_key.cooldown e a mensagem
+//     upstream sanitizada (best-effort, como as outras auditorias).
+//
+// Resfriamento desligado (ConcurrencyCooldown <= 0): conta a métrica e nada
+// mais — a não-penalização continua valendo.
+func (e *RoutingEngine) OnKeyConcurrencyRefused(
+	ctx context.Context,
+	orgID domain.OrganizationID,
+	keyID domain.ID,
+	providerID domain.ID,
+	providerSlug string,
+	statusCode int,
+	errBody []byte,
+) error {
+	observability.IncKeyConcurrencyRefusal(providerSlug)
+	if e.concurrencyCooldown <= 0 {
+		return nil
+	}
+	now := e.now()
+	if !e.enterCooldown(keyID, now, now.Add(e.concurrencyCooldown)) {
+		// Já em resfriamento: métrica contada, sem nova linha de auditoria.
+		return nil
+	}
+	// Log estruturado com key_id apenas — nunca o corpo upstream nem a chave.
+	e.logger.Debug("key entered concurrency cooldown",
+		"key_id", keyID,
+		"provider_slug", providerSlug,
+		"status_code", statusCode,
+		"cooldown", e.concurrencyCooldown.String(),
+	)
+	e.auditCooldown(ctx, orgID, keyID, providerSlug, statusCode, errBody)
+	return nil
+}
+
+// enterCooldown marca o resfriamento da chave até `until` e reporta se a
+// chave ENTROU em resfriamento agora (não estava em resfriamento em `now`).
+// Uma recusa dentro do resfriamento só o prorroga (devolve false).
+func (e *RoutingEngine) enterCooldown(keyID domain.ID, now, until time.Time) bool {
+	e.cooldownMu.Lock()
+	defer e.cooldownMu.Unlock()
+	current, cooling := e.cooldown[keyID]
+	e.cooldown[keyID] = until
+	return !cooling || !now.Before(current)
+}
+
+// auditCooldown registra a entrada em resfriamento no audit_log (issue #66):
+// motivo, gatilho, status, camada `concurrency` e a mensagem upstream
+// sanitizada (SanitizeUpstreamMessage — nunca a chave de API). Best-effort:
+// falha não pode derrubar o request.
+func (e *RoutingEngine) auditCooldown(
+	ctx context.Context,
+	orgID domain.OrganizationID,
+	keyID domain.ID,
+	providerSlug string,
+	statusCode int,
+	errBody []byte,
+) {
+	if e.auditor == nil {
+		return
+	}
+	meta := map[string]any{
+		"reason":        "rate_limited",
+		"trigger":       "concurrency_limit",
+		"status_code":   statusCode,
+		"provider_slug": providerSlug,
+		"limit_layer":   LimitLayerConcurrency,
+		"error_message": SanitizeUpstreamMessage(errBody),
+		"cooldown":      e.concurrencyCooldown.String(),
+	}
+	if err := e.auditor.AppendKeyTransition(ctx, orgID, keyID, AuditActionCooldown, meta); err != nil {
+		e.logger.Warn("concurrency cooldown audit append failed", "key_id", keyID, "err", err)
+	}
 }
 
 // conversationSource extrai a origem do conversationKey ("header" vs "hash")

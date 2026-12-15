@@ -38,11 +38,13 @@ import (
 //	401 (auth)           → auto_disabled + auth_failed (sem disabled_until)
 //	403 (auth)           → auto_disabled + auth_failed (sem disabled_until)
 //	                      EXCETO quando o corpo indica limite concorrente
-//	                      transitório (ex.: Kimi "concurrent request limit")
-//	                      → NÃO muda status, apenas reporta (issue #33)
+//	                      transitório (routing.IsConcurrencyRefusal — ex.: Kimi
+//	                      "concurrent request limit") → NÃO muda status, apenas
+//	                      reporta (issue #33; para 403 e 429, issue #66)
 //	429 (rate/quota)     → auto_disabled + quota_exceeded + disabled_until
 //	                      (Retry-After: N ou fallback 1h; corrigida em
 //	                      segundo plano pela leitura da cota real, RF-15)
+//	                      EXCETO recusa de concorrência → NÃO muda status (#66)
 //	5xx, timeout, rede   → NÃO muda status (infra do provedor, não da chave)
 //	outros 4xx           → NÃO muda status (reporta só)
 //
@@ -94,16 +96,6 @@ const testAllConcurrency = 5
 // Regex simplificada (para uso inline no KeyTester — não substitui o parser
 // completo do routing engine, que tem mais formatos).
 var reRetryAfterInline = regexp.MustCompile(`(?i)retry[-_ ]?after["']?\s*[:=]\s*"?(\d+)`)
-
-// reConcurrentLimit detecta textos de limite de concorrência (Kimi Code:
-// "You've reached your concurrent request limit", type access_terminated_error).
-var reConcurrentLimit = regexp.MustCompile(`(?i)concurrent (request )?limit`)
-
-// isTransientLimit403 reporta se o corpo de um 403 indica limite concorrente
-// transitório (não é falha de autenticação — outra request está em curso).
-func isTransientLimit403(body []byte) bool {
-	return reConcurrentLimit.Match(body)
-}
 
 // handleAdminTestKey testa UMA chave e atualiza seu status.
 //
@@ -338,7 +330,7 @@ func (kt *keyTesterImpl) testKey(ctx context.Context, orgID domain.OrganizationI
 		ErrorHint:    hint,
 	}
 
-	newStatus, reason, disabledUntil, persist := decideTestAction(resp.StatusCode, resp.Header, respBody)
+	newStatus, reason, disabledUntil, persist := decideTestAction(providerSlug, resp.StatusCode, resp.Header, respBody)
 	// Guarda do plano (#60): a sonda de chat continua como está, mas um
 	// resultado que ATIVARIA a chave (200) exige plano de código ativo. A cota
 	// é lida SÓ nesse caso, com force=true; qualquer outro resultado da
@@ -357,16 +349,11 @@ func (kt *keyTesterImpl) testKey(ctx context.Context, orgID domain.OrganizationI
 	}
 	switch {
 	case !persist:
-		// Erro de infra (5xx) ou 4xx não mapeado → não mexe no status.
+		// Erro de infra (5xx), recusa de concorrência (403/429) ou 4xx não
+		// mapeado → não mexe no status.
 		result.OK = false
 		result.NewStatus = ""
-		if resp.StatusCode == http.StatusForbidden && isTransientLimit403(respBody) {
-			// 403 de limite concorrente transitório (issue #33): mensagem
-			// dedicada — deixa claro que a chave segue com o status anterior.
-			result.Message = formatTransientLimitMessage(latency)
-		} else {
-			result.Message = formatProviderMessage(resp.StatusCode, latency, hint)
-		}
+		result.Message = formatNotPersistedMessage(providerSlug, resp.StatusCode, respBody, latency, hint)
 	case newStatus == string(domain.KeyStatusEnabled):
 		// 200 OK → reativa.
 		if err := app.keyRepo.ApplyTestStatus(ctx, orgID, k.ID, true, "", nil, nil); err != nil {
@@ -526,10 +513,20 @@ func buildTestChatBody(model string) ([]byte, error) {
 //   - persist: true se deve aplicar a transição (false para 5xx/4xx não mapeados)
 //
 // Mapa resposta→ação: 200 → enabled; 401 → auth_failed; 403 → auth_failed
-// EXCETO se o corpo indica limite concorrente transitório (isTransientLimit403)
-// → não altera status, apenas reporta (issue #33); 429 → quota_exceeded +
-// disabled_until (Retry-After ou fallback 1h); 5xx e demais 4xx → não persiste.
-func decideTestAction(statusCode int, header http.Header, body []byte) (newStatus string, reason domain.KeyDisabledReason, disabledUntil *time.Time, persist bool) {
+// EXCETO recusa de concorrência (routing.IsConcurrencyRefusal, issue #33/#66)
+// → não altera status, apenas reporta; 429 → quota_exceeded + disabled_until
+// (Retry-After ou fallback 1h) EXCETO recusa de concorrência → não altera
+// status; 5xx e demais 4xx → não persiste.
+//
+// providerSlug alimenta o detector (regras por provedor, ex.: código 1302 da
+// Z.ai em 429).
+func decideTestAction(providerSlug string, statusCode int, header http.Header, body []byte) (newStatus string, reason domain.KeyDisabledReason, disabledUntil *time.Time, persist bool) {
+	// Limite concorrente transitório (403 ou 429): o provedor pede que as
+	// requisições em curso terminem — isso não diz nada sobre a validade da
+	// chave. Decisão (#33, estendida a 429 na #66): NÃO altera o status.
+	if routing.IsConcurrencyRefusal(providerSlug, statusCode, body) {
+		return "", "", nil, false
+	}
 	switch {
 	case statusCode == http.StatusOK:
 		return string(domain.KeyStatusEnabled), "", nil, true
@@ -537,13 +534,6 @@ func decideTestAction(statusCode int, header http.Header, body []byte) (newStatu
 		// Auth falhou — não há quando reativar (chave inválida até correção).
 		return string(domain.KeyStatusAutoDisabled), domain.ReasonAuthFailed, nil, true
 	case statusCode == http.StatusForbidden:
-		// 403 pode ser auth OU limite concorrente transitório: o Kimi Code
-		// responde 403 com "concurrent request limit" quando outra request
-		// está em curso — isso não diz nada sobre a validade da chave.
-		// Decisão (issue #33): limite concorrente NÃO altera o status.
-		if isTransientLimit403(body) {
-			return "", "", nil, false
-		}
 		// Auth falhou — não há quando reativar (chave inválida até correção).
 		return string(domain.KeyStatusAutoDisabled), domain.ReasonAuthFailed, nil, true
 	case statusCode == http.StatusTooManyRequests:
@@ -612,11 +602,23 @@ func formatProviderMessage(statusCode int, latency time.Duration, hint string) s
 	return msg
 }
 
+// formatNotPersistedMessage escolhe a mensagem da UI para o resultado que NÃO
+// altera o status: a dedicada de limite concorrente transitório quando o
+// detector casa (403 ou 429 — issue #33/#66), senão a mensagem genérica do
+// provedor (5xx, 4xx não mapeado).
+func formatNotPersistedMessage(providerSlug string, statusCode int, respBody []byte, latency time.Duration, hint string) string {
+	if routing.IsConcurrencyRefusal(providerSlug, statusCode, respBody) {
+		return formatTransientLimitMessage(statusCode, latency)
+	}
+	return formatProviderMessage(statusCode, latency, hint)
+}
+
 // formatTransientLimitMessage constrói a mensagem exibida quando o provedor
-// responde 403 por limite concorrente transitório (issue #33): a chave segue
-// válida e o status NÃO foi alterado — apenas reporta para tentar de novo.
-func formatTransientLimitMessage(latency time.Duration) string {
-	return fmt.Sprintf("limite concorrente transitório (403) · status não alterado · %dms", latency.Milliseconds())
+// recusa por limite concorrente transitório (403 ou 429 — issue #33, #66): a
+// chave segue válida e o status NÃO foi alterado — apenas reporta para tentar
+// de novo.
+func formatTransientLimitMessage(statusCode int, latency time.Duration) string {
+	return fmt.Sprintf("limite concorrente transitório (%d) · status não alterado · %dms", statusCode, latency.Milliseconds())
 }
 
 // formatDisabledMessage constroi a mensagem exibida quando a chave foi

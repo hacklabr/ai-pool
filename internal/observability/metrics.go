@@ -34,6 +34,10 @@
 //     Conta chaves tiradas do pool pela leitura periódica antes do primeiro
 //     erro (RF-17) — janela de cota esgotada com renovação futura.
 //
+//   - aipp_key_concurrency_refusals_total{provider}
+//     Conta cada recusa do provedor por limite de requisições simultâneas
+//     (RF-20) — transitória: a chave não é penalizada, só resfriada.
+//
 // Filosofia (DevOps T1 §7.3):
 //   - Instrumentação sempre presente (custo baixo, pavimenta ROADMAP).
 //   - Endpoint /metrics GATEADO por env (default false no MVP). Quando chegar
@@ -133,6 +137,18 @@ var quotaPollDisablesTotal = promauto.NewCounter(
 	},
 )
 
+// keyConcurrencyRefusalsTotal conta cada recusa do provedor por limite de
+// requisições simultâneas (RF-20, issue #66) — transitória: a chave não é
+// penalizada, só entra em resfriamento curto. Toda recusa conta, inclusive
+// as repetidas dentro do resfriamento (a auditoria é que é de borda).
+var keyConcurrencyRefusalsTotal = promauto.NewCounterVec(
+	prometheus.CounterOpts{
+		Name: "aipp_key_concurrency_refusals_total",
+		Help: "Total provider refusals by concurrent request limit (transient; the key is not penalized, only cooled down).",
+	},
+	[]string{"provider"},
+)
+
 // =============================================================================
 // Helpers públicos — ponto ÚNICO de uso para cada métrica.
 //
@@ -165,6 +181,14 @@ func ObserveProxyDuration(provider, model string, seconds float64) {
 // provider pode ser "" se o chain ainda não sabe (será "unknown" no painel).
 func IncFailoverAttempt(provider string) {
 	failoverAttemptsTotal.WithLabelValues(sanitizeLabel(provider)).Inc()
+}
+
+// IncKeyConcurrencyRefusal conta UMA recusa do provedor por limite de
+// requisições simultâneas (RF-20). Chamado pelo routing engine a cada recusa
+// identificada pelo detector — dentro ou fora do resfriamento. provider pode
+// ser "" se o slug não é conhecido (será "unknown" no painel).
+func IncKeyConcurrencyRefusal(provider string) {
+	keyConcurrencyRefusalsTotal.WithLabelValues(sanitizeLabel(provider)).Inc()
 }
 
 // AddTokens adiciona tokens ao contador apropriado.

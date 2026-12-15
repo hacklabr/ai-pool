@@ -25,6 +25,10 @@ const (
 	AuditActionAutoDisable = "provider_key.auto_disable"
 	// AuditActionReactivate: auto_disabled → enabled (scheduler ou lazy).
 	AuditActionReactivate = "provider_key.reactivate"
+	// AuditActionCooldown: chave entrou em resfriamento por recusa de
+	// concorrência do provedor (issue #66, RF-20). Não muda o status da chave;
+	// auditoria de borda — uma linha por entrada em resfriamento.
+	AuditActionCooldown = "provider_key.cooldown"
 )
 
 // KeyTransitionAuditor é a porta mínima de auditoria de transições de chave.

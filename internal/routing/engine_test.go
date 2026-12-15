@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/hacklabr/ai-pool/internal/adapters/store"
 	"github.com/hacklabr/ai-pool/internal/domain"
 )
@@ -137,6 +139,8 @@ type engineFixture struct {
 	decrypt  engineTestDecryptor
 	engine   *RoutingEngine
 	now      time.Time
+	// cooldown é o resfriamento de concorrência aplicado pelo build (#66).
+	cooldown time.Duration
 }
 
 func newEngineFixture(t *testing.T, keyIDs ...domain.ID) *engineFixture {
@@ -163,10 +167,21 @@ func newEngineFixture(t *testing.T, keyIDs ...domain.ID) *engineFixture {
 	return f
 }
 
-// build cria o motor com o LRU dado (nil para exercitar só o fallback final).
+// build cria o motor com o LRU dado (nil para exercitar só o fallback final)
+// e o resfriamento de concorrência configurado em f.cooldown (0 = desligado).
 func (f *engineFixture) build(lru domain.LRUStore) *RoutingEngine {
 	return NewRoutingEngine(f.deps, f.decrypt, lru, f.affinity, nil, discardLogger(),
-		WithEngineClock(func() time.Time { return f.now }))
+		WithEngineClock(func() time.Time { return f.now }),
+		WithConcurrencyCooldown(f.cooldown),
+	)
+}
+
+// enableCooldown liga o resfriamento de concorrência (#66) com a duração dada
+// e reconstrói o motor (mesmos deps, LRU, afinidade e relógio). Chamar ANTES
+// de enable/put — SetQuotaView vale para o motor corrente.
+func (f *engineFixture) enableCooldown(d time.Duration) {
+	f.cooldown = d
+	f.engine = f.build(f.lru)
 }
 
 // enable liga a escolha pela folga com o corte dado (0 = default de 100).
@@ -635,5 +650,340 @@ func TestEngine_QuotaSelectionLogsKeyAndHeadroom(t *testing.T) {
 	}
 	if !strings.Contains(out, "reason=quota") {
 		t.Errorf("CONTEXT CACHE MISS deveria levar reason=quota:\n%s", out)
+	}
+}
+
+// =============================================================================
+// Resfriamento por recusa de concorrência (issue #66, RF-20).
+//
+// Chave recusada pelo provedor por limite de requisições simultâneas fica
+// fora da escolha de SESSÃO NOVA (folga, LRU e fallback final — mesma
+// mecânica das cheias) até o resfriamento expirar; a afinidade não olha o
+// resfriamento; com todas em resfriamento, o filtro é ignorado.
+// =============================================================================
+
+// refuseKey registra no motor uma recusa de concorrência da chave (#66).
+func (f *engineFixture) refuseKey(t *testing.T, keyID domain.ID, statusCode int, body string) {
+	t.Helper()
+	if err := f.engine.OnKeyConcurrencyRefused(context.Background(), engineTestOrgID, keyID,
+		engineTestProviderID, "kimi", statusCode, []byte(body)); err != nil {
+		t.Fatalf("OnKeyConcurrencyRefusal(key %d): %v", keyID, err)
+	}
+}
+
+// cooldownEntries devolve quantas chaves estão no mapa de resfriamento.
+func (f *engineFixture) cooldownEntries() int {
+	f.engine.cooldownMu.Lock()
+	defer f.engine.cooldownMu.Unlock()
+	return len(f.engine.cooldown)
+}
+
+// concurrencyRefusalsCount lê aipp_key_concurrency_refusals_total{provider}
+// do registry global (o DefaultRegisterer do promauto) — os testes do pacote
+// rodam no mesmo processo, por isso a label única e a comparação por delta.
+func concurrencyRefusalsCount(t *testing.T, provider string) float64 {
+	t.Helper()
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != "aipp_key_concurrency_refusals_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "provider" && lp.GetValue() == provider {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// Depois de uma recusa a chave fica fora da sessão nova — fora do LRU
+// (excluída da consulta) mesmo sendo a menos usada recentemente; dentro do
+// resfriamento continua fora; expirado, volta a ser candidata normalmente.
+func TestEngine_CooldownSkipsKeyForNewSession(t *testing.T) {
+	f := newEngineFixture(t, 1, 2)
+	f.enableCooldown(5 * time.Second)
+	f.used(2) // a LRU pura escolheria a 1
+	f.refuseKey(t, 1, 403, kimiConcurrencyBody)
+
+	mustResolveKey(t, f.resolveNewSession(t), 2, "chave em resfriamento fica fora da sessão nova")
+	if len(f.lru.picks) != 1 || !excludeHas(f.lru.picks[0], 1) {
+		t.Errorf("PickLeastUsed deveria excluir a chave em resfriamento; picks = %v", f.lru.picks)
+	}
+
+	// Ainda dentro do resfriamento: segue fora (LRU agora também preferiria
+	// a 1 — só o resfriamento explica a escolha).
+	f.now = f.now.Add(4 * time.Second)
+	mustResolveKey(t, f.resolveNewSession(t), 2, "dentro do resfriamento continua fora")
+
+	// Expirado (now < until deixa de valer): volta.
+	f.now = f.now.Add(2 * time.Second)
+	mustResolveKey(t, f.resolveNewSession(t), 1, "expirado o resfriamento, a chave volta")
+	if f.cooldownEntries() != 0 {
+		t.Errorf("resfriamento expirado deveria ser descartado na passagem; entradas = %d", f.cooldownEntries())
+	}
+}
+
+// O resfriamento entra como "cheia" no ranking: a chave fica fora da escolha
+// pela folga mesmo tendo a maior folga — com ou sem leitura de cota.
+func TestEngine_CooldownBeatsHeadroom(t *testing.T) {
+	f := newEngineFixture(t, 1, 2)
+	f.enableCooldown(5 * time.Second)
+	f.put(1, 0) // a de mais folga — mas recusada por concorrência
+	f.put(2, 90)
+	f.enable(100)
+	f.refuseKey(t, 1, 429, kimiConcurrencyBody)
+
+	mustResolveKey(t, f.resolveNewSession(t), 2, "chave em resfriamento não concorre pela folga")
+
+	// Exatamente no fim do resfriamento já volta (now < until).
+	f.now = f.now.Add(5 * time.Second)
+	mustResolveKey(t, f.resolveNewSession(t), 1, "expirado, a folga decide de novo")
+}
+
+// Com o fallback final (sem LRU), a chave em resfriamento também é pulada —
+// mesma mecânica das cheias.
+func TestEngine_FinalFallbackSkipsCooldown(t *testing.T) {
+	f := newEngineFixture(t, 1, 2)
+	f.cooldown = 5 * time.Second
+	f.engine = f.build(nil) // sem LRU: só o fallback final
+	f.refuseKey(t, 1, 403, kimiConcurrencyBody)
+
+	mustResolveKey(t, f.resolveNewSession(t), 2, "fallback final não pode devolver a em resfriamento")
+	// Só a em resfriamento sobra (a outra excluída) → filtro ignorado: atende.
+	mustResolveKey(t, f.resolveNewSession(t, 2), 1, "sozinha, a em resfriamento atende (nunca recusa)")
+}
+
+// Afinidade ignora o resfriamento (ADR-0020: afinidade vence; se a chave
+// recusar de novo, o chain trata) — sessão existente segue na chave lembrada.
+func TestEngine_AffinityIgnoresCooldown(t *testing.T) {
+	f := newEngineFixture(t, 1, 2)
+	f.enableCooldown(5 * time.Second)
+	f.put(1, 0)
+	f.put(2, 0)
+	f.enable(100)
+	_ = f.affinity.Remember(context.Background(), engineTestUser, convKey, 1, 3)
+	f.refuseKey(t, 1, 403, kimiConcurrencyBody)
+
+	for i := 0; i < 3; i++ {
+		res, err := f.engine.ResolveKeyWithAffinity(context.Background(), engineTestOrgID, engineTestUser,
+			engineTestModel, convKey, nil)
+		if err != nil {
+			t.Fatalf("ResolveKeyWithAffinity: %v", err)
+		}
+		mustResolveKey(t, res, 1, "afinidade não olha o resfriamento")
+		if !res.ViaAffinity {
+			t.Error("ViaAffinity = false, want true")
+		}
+	}
+	if len(f.lru.picks) != 0 {
+		t.Errorf("afinidade não deveria consultar o LRU; picks = %v", f.lru.picks)
+	}
+}
+
+// A chave de afinidade excluída (já tentada) cai para a sessão nova — e aí o
+// resfriamento a tira da escolha, como qualquer outra.
+func TestEngine_AffinityExcludedFallsToNewSessionWithoutCoolingKey(t *testing.T) {
+	f := newEngineFixture(t, 1, 2)
+	f.enableCooldown(5 * time.Second)
+	f.used(2)
+	_ = f.affinity.Remember(context.Background(), engineTestUser, convKey, 1, 3)
+	f.refuseKey(t, 1, 403, kimiConcurrencyBody)
+
+	res, err := f.engine.ResolveKeyWithAffinity(context.Background(), engineTestOrgID, engineTestUser,
+		engineTestModel, convKey, []domain.ID{1})
+	if err != nil {
+		t.Fatalf("ResolveKeyWithAffinity: %v", err)
+	}
+	mustResolveKey(t, res, 2, "afinidade excluída → sessão nova sem a em resfriamento")
+	if res.ViaAffinity {
+		t.Error("ViaAffinity = true, want false")
+	}
+}
+
+// Todas as candidatas em resfriamento → filtro ignorado: a escolha é a de
+// hoje (LRU). Nunca pior que hoje.
+func TestEngine_AllInCooldownIgnoresFilter(t *testing.T) {
+	f := newEngineFixture(t, 1, 2)
+	f.enableCooldown(5 * time.Second)
+	f.used(2) // LRU: 1 primeiro
+	f.refuseKey(t, 1, 403, kimiConcurrencyBody)
+	f.refuseKey(t, 2, 403, kimiConcurrencyBody)
+
+	mustResolveKey(t, f.resolveNewSession(t), 1, "todas em resfriamento → filtro ignorado, LRU de hoje")
+	mustResolveKey(t, f.resolveNewSession(t), 2, "segunda resolução segue o LRU")
+	if len(f.lru.picks) != 2 || excludeHas(f.lru.picks[0], 1) || excludeHas(f.lru.picks[0], 2) {
+		t.Errorf("com o filtro ignorado o LRU não deveria excluir ninguém; picks = %v", f.lru.picks)
+	}
+}
+
+// Mistura de filtros: uma em resfriamento e a outra cheia pela leitura →
+// todas fora → ignorado (cota nunca recusa; resfriamento idem).
+func TestEngine_CooldownPlusFullIgnoresFilter(t *testing.T) {
+	f := newEngineFixture(t, 1, 2)
+	f.enableCooldown(5 * time.Second)
+	f.enable(100)
+	f.put(2, 100)
+	f.refuseKey(t, 1, 403, kimiConcurrencyBody)
+
+	res := f.resolveNewSession(t)
+	if res.Key.ID != 1 && res.Key.ID != 2 {
+		t.Errorf("key_id = %d, want 1 ou 2 (todas filtradas → filtro ignorado)", res.Key.ID)
+	}
+}
+
+// Sem resfriamento (ConcurrencyCooldown = 0) a recusa não marca nada: a
+// não-penalização continua (o chain não chama OnKeyFailed), mas a sessão nova
+// segue a escolha de hoje.
+func TestEngine_CooldownDisabledMarksNothing(t *testing.T) {
+	f := newEngineFixture(t, 1, 2)
+	f.used(2) // LRU puro: 1 primeiro (determinístico)
+	// Motor default: cooldown 0.
+	f.refuseKey(t, 1, 403, kimiConcurrencyBody)
+
+	mustResolveKey(t, f.resolveNewSession(t), 1, "sem resfriamento a escolha é a de hoje")
+	if n := f.cooldownEntries(); n != 0 {
+		t.Errorf("mapa de resfriamento = %d entradas, want 0 (desligado)", n)
+	}
+}
+
+// A recusa de concorrência nunca chega ao AutoDisableManager — nem com o
+// engine real: contador de erros intocado (ResetCounter/RecordError não são
+// chamados por este caminho). Prova pelo efeito: a chave nunca transita.
+func TestEngine_ConcurrencyRefusalNeverReachesAutoDisable(t *testing.T) {
+	f := newEngineFixture(t, 1)
+	autoDisable, repo, _ := newAutoDisableManagerForTest(t, f.now)
+	f.engine = NewRoutingEngine(f.deps, f.decrypt, f.lru, f.affinity, autoDisable, discardLogger(),
+		WithEngineClock(func() time.Time { return f.now }),
+		WithConcurrencyCooldown(time.Second))
+
+	for i := 0; i < 10; i++ {
+		f.engine.OnKeyConcurrencyRefused(context.Background(), engineTestOrgID, 1, engineTestProviderID,
+			"kimi", 403, []byte(kimiConcurrencyBody))
+	}
+	if repo.transitions != 0 {
+		t.Errorf("TransitionToAutoDisabled chamado %d vez(es), want 0 (recusa de concorrência não é erro da chave)", repo.transitions)
+	}
+}
+
+// Auditoria de BORDA: duas recusas dentro do resfriamento geram UMA linha
+// provider_key.cooldown — com a metadata fechada (reason rate_limited,
+// trigger concurrency_limit, status, slug, camada concurrency, mensagem
+// upstream sanitizada, duração); a métrica conta as DUAS. Fora do
+// resfriamento, uma nova recusa gera nova linha.
+func TestEngine_CooldownAuditEdgeTrigger(t *testing.T) {
+	f := newEngineFixture(t, 1)
+	f.enableCooldown(5 * time.Second)
+	auditor := &fakeAuditor{}
+	f.engine.SetTransitionAuditor(auditor)
+	// Label única: o registry é global e compartilhado entre os testes do pacote.
+	const slug = "kimi-edge-test"
+	body := []byte("{\"error\":{\"message\":\"You've reached your concurrent request limit.\\nPlease retry.\",\"type\":\"access_terminated_error\"}}")
+
+	before := concurrencyRefusalsCount(t, slug)
+	for i := 0; i < 2; i++ {
+		if err := f.engine.OnKeyConcurrencyRefused(context.Background(), engineTestOrgID, 1,
+			engineTestProviderID, slug, 403, body); err != nil {
+			t.Fatalf("OnKeyConcurrencyRefusal[%d]: %v", i, err)
+		}
+	}
+	if got := concurrencyRefusalsCount(t, slug) - before; got != 2 {
+		t.Errorf("aipp_key_concurrency_refusals_total{provider=%q} variou %v, want 2 (TODA recusa conta)", slug, got)
+	}
+
+	if got := countAuditEvents(auditor, AuditActionCooldown); got != 1 {
+		t.Fatalf("eventos %s = %d, want 1 (auditoria de borda)", AuditActionCooldown, got)
+	}
+	if got := countAuditEvents(auditor, AuditActionAutoDisable); got != 0 {
+		t.Errorf("eventos %s = %d, want 0", AuditActionAutoDisable, got)
+	}
+
+	auditor.mu.Lock()
+	meta := auditor.metas[0]
+	auditor.mu.Unlock()
+	want := map[string]any{
+		"reason":        "rate_limited",
+		"trigger":       "concurrency_limit",
+		"status_code":   403,
+		"provider_slug": slug,
+		"limit_layer":   LimitLayerConcurrency,
+		"cooldown":      "5s",
+	}
+	for k, v := range want {
+		if fmt.Sprint(meta[k]) != fmt.Sprint(v) {
+			t.Errorf("metadata[%q] = %v, want %v", k, meta[k], v)
+		}
+	}
+	msg, _ := meta["error_message"].(string)
+	if msg == "" {
+		t.Fatal("metadata[error_message] vazia, want mensagem upstream sanitizada")
+	}
+	if strings.ContainsAny(msg, "\n\t") {
+		t.Errorf("metadata[error_message] deveria estar sanitizada (sem newline/tab): %q", msg)
+	}
+	if !strings.Contains(msg, "concurrent request limit") {
+		t.Errorf("metadata[error_message] deveria preservar o texto upstream: %q", msg)
+	}
+
+	// Fora do resfriamento: nova entrada → nova linha.
+	f.now = f.now.Add(5 * time.Second)
+	f.engine.OnKeyConcurrencyRefused(context.Background(), engineTestOrgID, 1, engineTestProviderID, slug, 403, body)
+	if got := countAuditEvents(auditor, AuditActionCooldown); got != 2 {
+		t.Errorf("eventos %s = %d, want 2 (nova entrada em resfriamento)", AuditActionCooldown, got)
+	}
+}
+
+// Auditoria falhando não afeta o resfriamento (best-effort) — e sem auditor
+// nada acontece.
+func TestEngine_CooldownAuditFailureIsBestEffort(t *testing.T) {
+	f := newEngineFixture(t, 1)
+	f.enableCooldown(5 * time.Second)
+	f.engine.SetTransitionAuditor(&fakeAuditor{failErr: errors.New("audit down")})
+
+	if err := f.engine.OnKeyConcurrencyRefused(context.Background(), engineTestOrgID, 1,
+		engineTestProviderID, "kimi", 403, []byte(kimiConcurrencyBody)); err != nil {
+		t.Fatalf("OnKeyConcurrencyRefusal com auditor falho: %v", err)
+	}
+	if f.cooldownEntries() != 1 {
+		t.Errorf("resfriamento = %d entradas, want 1 (auditoria falha não derruba o resfriamento)", f.cooldownEntries())
+	}
+	mustResolveKey(t, f.resolveNewSession(t), 1, "sozinha, atende (filtro ignorado)")
+
+	g := newEngineFixture(t, 1, 2)
+	g.enableCooldown(5 * time.Second)
+	g.refuseKey(t, 1, 403, kimiConcurrencyBody) // sem auditor
+	mustResolveKey(t, g.resolveNewSession(t), 2, "sem auditor o resfriamento vale do mesmo jeito")
+}
+
+// A entrada em resfriamento emite uma linha de debug com key_id apenas —
+// nunca o corpo upstream, nunca o valor da chave.
+func TestEngine_CooldownLogsKeyOnly(t *testing.T) {
+	var buf bytes.Buffer
+	f := newEngineFixture(t, 1, 2)
+	f.engine = NewRoutingEngine(f.deps, f.decrypt, f.lru, f.affinity, nil,
+		slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		WithEngineClock(func() time.Time { return f.now }),
+		WithConcurrencyCooldown(5*time.Second),
+	)
+
+	if err := f.engine.OnKeyConcurrencyRefused(context.Background(), engineTestOrgID, 1,
+		engineTestProviderID, "kimi", 403, []byte(kimiConcurrencyBody)); err != nil {
+		t.Fatalf("OnKeyConcurrencyRefusal: %v", err)
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "key entered concurrency cooldown") || !strings.Contains(out, "key_id=1") {
+		t.Errorf("linha de debug ausente ou sem key_id:\n%s", out)
+	}
+	if strings.Contains(out, "concurrent request limit") {
+		t.Errorf("log não deveria carregar o corpo upstream:\n%s", out)
+	}
+	if strings.Contains(out, "secret-") {
+		t.Errorf("log vazou segredo:\n%s", out)
 	}
 }

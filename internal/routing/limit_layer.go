@@ -31,6 +31,10 @@ const (
 	LimitLayerBalance  = "balance"
 	LimitLayerTier     = "tier"
 	LimitLayerOther    = "other"
+	// LimitLayerConcurrency é a recusa por limite de requisições simultâneas
+	// (issue #66, RF-20): não é janela de cota nem auth — é transitória e
+	// nunca tira a chave do pool.
+	LimitLayerConcurrency = "concurrency"
 )
 
 // regexes compiladas uma vez (imutáveis; thread-safe após MustCompile).
@@ -50,6 +54,10 @@ var (
 // ClassifyLimitLayer classifica a camada do limite (5h/semanal/mensal/saldo/
 // tier/other) a partir do erro upstream. Retorna também resetAt (data de
 // liberação extraída do body, quando presente).
+//
+// Antes das regras por provedor: recusa de concorrência identificada pelo
+// detector (IsConcurrencyRefusal, issue #66) → concurrency — vale para
+// qualquer provedor, em 403 ou 429.
 //
 // Regras por provedor:
 //
@@ -73,6 +81,9 @@ var (
 // Provedor desconhecido → other (resetAt ainda é extraído best-effort).
 func ClassifyLimitLayer(providerSlug string, statusCode int, errBody string) (layer string, resetAt *time.Time) {
 	resetAt = extractResetAt(errBody)
+	if IsConcurrencyRefusal(providerSlug, statusCode, []byte(errBody)) {
+		return LimitLayerConcurrency, resetAt
+	}
 	switch strings.ToLower(strings.TrimSpace(providerSlug)) {
 	case "zai", "z-ai":
 		return classifyZai(errBody), resetAt
@@ -187,6 +198,8 @@ func parseRFC3339Loose(s string) (time.Time, error) {
 // ClassifyErrorClass mapeia o status/erro upstream para a classe usada em
 // usage_logs.error_class (issue #19, de-quebra b):
 //
+//	concorrência → 'rate_limit' quando IsConcurrencyRefusal casa (issue #66:
+//	               recusa de limite simultâneo em 403/429 nunca é 'auth')
 //	429          → 'quota' quando a ClassifyLimitLayer identifica uma janela
 //	               de plano (window_5h/weekly/monthly/balance); senão 'rate_limit'
 //	401/403      → 'auth'
@@ -198,6 +211,8 @@ func parseRFC3339Loose(s string) (time.Time, error) {
 func ClassifyErrorClass(statusCode int, providerSlug string, errBody string) *string {
 	var class string
 	switch {
+	case IsConcurrencyRefusal(providerSlug, statusCode, []byte(errBody)):
+		class = "rate_limit"
 	case statusCode == 429:
 		layer, _ := ClassifyLimitLayer(providerSlug, statusCode, errBody)
 		switch layer {

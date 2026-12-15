@@ -258,3 +258,75 @@ func TestValidate_QuotaPollConcurrency(t *testing.T) {
 		}
 	}
 }
+
+// TestLoad_ConcurrencyCooldownDefaults valida o default do resfriamento por
+// recusa de concorrência (RF-20, issue #66): 5s.
+func TestLoad_ConcurrencyCooldownDefaults(t *testing.T) {
+	// Valor vazio conta como "não definido" — isola o teste do ambiente.
+	t.Setenv("AIPP_CONCURRENCY_COOLDOWN", "")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ConcurrencyCooldown != 5*time.Second {
+		t.Errorf("ConcurrencyCooldown = %v, want 5s", cfg.ConcurrencyCooldown)
+	}
+}
+
+// TestLoad_ConcurrencyCooldownOverrides valida a leitura de Go duration e o
+// "0" que desliga o resfriamento (a não-penalização continua); negativo é
+// rejeitado pelo Validate com o nome da variável.
+func TestLoad_ConcurrencyCooldownOverrides(t *testing.T) {
+	t.Setenv("AIPP_CONCURRENCY_COOLDOWN", "250ms")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load com 250ms: %v", err)
+	}
+	if cfg.ConcurrencyCooldown != 250*time.Millisecond {
+		t.Errorf("ConcurrencyCooldown = %v, want 250ms", cfg.ConcurrencyCooldown)
+	}
+
+	t.Setenv("AIPP_CONCURRENCY_COOLDOWN", "0")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load com 0: %v", err)
+	}
+	if cfg.ConcurrencyCooldown != 0 {
+		t.Errorf("ConcurrencyCooldown = %v, want 0 (resfriamento desligado)", cfg.ConcurrencyCooldown)
+	}
+
+	t.Setenv("AIPP_CONCURRENCY_COOLDOWN", "-1s")
+	if _, err = Load(); err == nil || !strings.Contains(err.Error(), "AIPP_CONCURRENCY_COOLDOWN") {
+		t.Errorf("Load com -1s: err = %v, want erro citando AIPP_CONCURRENCY_COOLDOWN", err)
+	}
+}
+
+// TestValidate_ConcurrencyCooldownNonNegative valida que o resfriamento
+// aceita 0 (desliga) e qualquer valor positivo, mas nunca negativo — o
+// zero value de Config (sem Load) também é válido.
+func TestValidate_ConcurrencyCooldownNonNegative(t *testing.T) {
+	base := Config{
+		LogLevel:                        "info",
+		LogFormat:                       "json",
+		DevMode:                         true,
+		UnderutilizationThresholdPct:    30,
+		UnderutilizationDaysBeforeReset: 2,
+		QuotaReadTimeout:                8 * time.Second,
+		QuotaSnapshotTTL:                15 * time.Minute,
+		QuotaSelectSkipPct:              100,
+		QuotaPollConcurrency:            4,
+	}
+	for _, d := range []time.Duration{0, time.Second, 5 * time.Second, time.Minute} {
+		ok := base
+		ok.ConcurrencyCooldown = d
+		if err := ok.Validate(); err != nil {
+			t.Errorf("ConcurrencyCooldown=%v: err = %v, want nil", d, err)
+		}
+	}
+	bad := base
+	bad.ConcurrencyCooldown = -time.Second
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "AIPP_CONCURRENCY_COOLDOWN") {
+		t.Errorf("ConcurrencyCooldown<0: err = %v, want erro citando AIPP_CONCURRENCY_COOLDOWN", err)
+	}
+}

@@ -7,10 +7,24 @@ adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-15
+
 ### Added
 - Painel admin: botão "Desativar" também em chave auto-desativada (ao lado de "Forçar
   reativação"); o disable manual tira a chave do LRU na hora e registra na auditoria o
   estado anterior (status, motivo e data) (#68)
+- Resfriamento curto para chave recusada por limite de requisições simultâneas —
+  `AIPP_CONCURRENCY_COOLDOWN` (5s; 0 desliga) — e ação de auditoria
+  `provider_key.cooldown` na entrada em resfriamento (#66)
+
+### Fixed
+- Chave não é mais auto-desativada por recusa de limite de concorrência do
+  provedor (Kimi 403/429 "concurrent request limit", Z.ai 429 código 1302/3009):
+  a recusa não conta como erro da chave (visível na auditoria
+  `provider_key.cooldown` e na métrica `aipp_key_concurrency_refusals_total`),
+  o classificador de erro a marca como `rate_limit` e a requisição segue por
+  outra chave; no teste de chaves, 403 e 429 de concorrência não alteram o
+  status (#66)
 
 ## [0.14.0] - 2026-12-14
 
@@ -225,7 +239,8 @@ adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   chaves, painel admin, Helm chart com PostgreSQL incluído por padrão (subchart
   opcional), `INSTALL.md` e `README.md`
 
-[Unreleased]: https://github.com/hacklabr/ai-pool/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/hacklabr/ai-pool/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/hacklabr/ai-pool/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/hacklabr/ai-pool/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/hacklabr/ai-pool/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/hacklabr/ai-pool/compare/v0.11.2...v0.12.0

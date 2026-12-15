@@ -910,8 +910,11 @@ func buildRoutingEngine(cfg *config.Config, logger *slog.Logger, pool *pgxpool.P
 	// RoutingEngine completo.
 	engine := routing.NewRoutingEngine(
 		engineDeps, decryptor, lruStore, affinityStore, autoDisable, logger,
+		// (#66, RF-20) recusa de concorrência não penaliza a chave: resfriamento
+		// curto, configurável (AIPP_CONCURRENCY_COOLDOWN; 0 desliga).
+		routing.WithConcurrencyCooldown(cfg.ConcurrencyCooldown),
 	)
-	engine.SetTransitionAuditor(transitionAuditor) // auditoria da reativação lazy
+	engine.SetTransitionAuditor(transitionAuditor) // auditoria da reativação lazy e do resfriamento (#66)
 	// --- #41 escolha pela folga (RoutingEngine) ---
 
 	// Boot seeding: popula o LRUStore com last_used_at reais do DB para

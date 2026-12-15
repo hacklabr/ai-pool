@@ -118,6 +118,13 @@ type Config struct {
 	// renovação real lida na API de uso. Desligado, vale só a data provisória.
 	QuotaUnlockEnabled bool // AIPP_QUOTA_UNLOCK_ENABLED (default true)
 
+	// Resfriamento por recusa de concorrência (RF-20, issue #66): chave que o
+	// provedor recusou por limite de requisições simultâneas fica fora da
+	// escolha de sessão nova por este tempo (a afinidade não é afetada). Go
+	// duration ("5s"); 0 desliga o resfriamento — a recusa continua sem
+	// penalizar a chave.
+	ConcurrencyCooldown time.Duration // AIPP_CONCURRENCY_COOLDOWN (default 5s)
+
 	// Organização default (multi-tenant ready)
 	DefaultOrgID int64
 
@@ -193,6 +200,10 @@ func Load() (*Config, error) {
 		// Interruptor do desbloqueio pela leitura (RF-15).
 		QuotaUnlockEnabled: getbool("AIPP_QUOTA_UNLOCK_ENABLED", true),
 
+		// Go duration ("5s"); "0" desliga o resfriamento por recusa de
+		// concorrência (RF-20) — a não-penalização continua.
+		ConcurrencyCooldown: getduration("AIPP_CONCURRENCY_COOLDOWN", 5*time.Second),
+
 		DefaultOrgID: getenvInt64("DEFAULT_ORG_ID", 1),
 
 		EnableMetrics: getbool("ENABLE_METRICS", false),
@@ -260,6 +271,12 @@ func (c *Config) Validate() error {
 	}
 	if c.QuotaSnapshotTTL <= 0 {
 		return errors.New("config: AIPP_QUOTA_SNAPSHOT_TTL must be > 0")
+	}
+	// Resfriamento por recusa de concorrência (RF-20): 0 desliga (válido);
+	// negativo não tem significado — o filtro é "now < until" e um até no
+	// passado já estaria expirado ao nascer.
+	if c.ConcurrencyCooldown < 0 {
+		return errors.New("config: AIPP_CONCURRENCY_COOLDOWN must be >= 0")
 	}
 	return nil
 }

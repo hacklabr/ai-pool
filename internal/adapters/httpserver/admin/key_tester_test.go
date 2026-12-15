@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,7 @@ import (
 func TestDecideTestAction(t *testing.T) {
 	cases := []struct {
 		name            string
+		slug            string
 		statusCode      int
 		header          http.Header
 		body            []byte
@@ -25,6 +27,7 @@ func TestDecideTestAction(t *testing.T) {
 	}{
 		{
 			name:            "200 OK reativa",
+			slug:            "kimi",
 			statusCode:      200,
 			header:          http.Header{},
 			body:            nil,
@@ -35,6 +38,7 @@ func TestDecideTestAction(t *testing.T) {
 		},
 		{
 			name:            "401 auth_failed sem disabled_until",
+			slug:            "kimi",
 			statusCode:      401,
 			header:          http.Header{},
 			body:            []byte(`{"error":{"message":"invalid api key"}}`),
@@ -45,6 +49,7 @@ func TestDecideTestAction(t *testing.T) {
 		},
 		{
 			name:            "403 auth_failed sem disabled_until",
+			slug:            "kimi",
 			statusCode:      403,
 			header:          http.Header{},
 			body:            nil,
@@ -56,7 +61,8 @@ func TestDecideTestAction(t *testing.T) {
 		{
 			// Kimi Code responde 403 com "concurrent request limit" quando outra
 			// request está em curso — transitório, não é falha de auth (issue #33).
-			name:            "403 concurrent não persiste",
+			name:            "403 concurrent não persiste (#33)",
+			slug:            "kimi",
 			statusCode:      403,
 			header:          http.Header{},
 			body:            []byte(`{"error":{"message":"You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again.","type":"access_terminated_error"}}`),
@@ -66,7 +72,44 @@ func TestDecideTestAction(t *testing.T) {
 			wantUntilNonNil: false,
 		},
 		{
+			// Kimi Code também responde 429 com o mesmo texto (doc oficial): a
+			// regra da #33 passa a valer para 429 (issue #66) — antes virava
+			// quota_exceeded + 1h.
+			name:            "429 concurrent não persiste (#66)",
+			slug:            "kimi",
+			statusCode:      429,
+			header:          http.Header{},
+			body:            []byte(`{"error":{"message":"You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again.","type":"rate_limit_error"}}`),
+			wantNewStatus:   "",
+			wantReason:      "",
+			wantPersist:     false,
+			wantUntilNonNil: false,
+		},
+		{
+			name:            "429 Z.ai código 1302 (concorrência) não persiste (#66)",
+			slug:            "zai",
+			statusCode:      429,
+			header:          http.Header{},
+			body:            []byte(`{"error":{"code":"1302","msg":"Your account reached the concurrent request limit, please try again later."}}`),
+			wantNewStatus:   "",
+			wantReason:      "",
+			wantPersist:     false,
+			wantUntilNonNil: false,
+		},
+		{
+			name:            "429 Z.ai código 1302 numérico, mesmo com Retry-After, não persiste (#66)",
+			slug:            "z-ai",
+			statusCode:      429,
+			header:          http.Header{"Retry-After": []string{"3600"}},
+			body:            []byte(`{"error":{"code":1302}}`),
+			wantNewStatus:   "",
+			wantReason:      "",
+			wantPersist:     false,
+			wantUntilNonNil: false,
+		},
+		{
 			name:            "429 com Retry-After header (segundos)",
+			slug:            "kimi",
 			statusCode:      429,
 			header:          http.Header{"Retry-After": []string{"3600"}},
 			body:            nil,
@@ -77,6 +120,7 @@ func TestDecideTestAction(t *testing.T) {
 		},
 		{
 			name:            "429 sem Retry-After → fallback 1h",
+			slug:            "kimi",
 			statusCode:      429,
 			header:          http.Header{},
 			body:            []byte(`{"error":"quota exceeded"}`),
@@ -86,7 +130,56 @@ func TestDecideTestAction(t *testing.T) {
 			wantUntilNonNil: true,
 		},
 		{
+			// 429 de cota (amostra real): segue quota_exceeded + data, como antes.
+			name:            "429 de cota (usage limit for this period) → quota_exceeded",
+			slug:            "kimi",
+			statusCode:      429,
+			header:          http.Header{},
+			body:            []byte(`You've reached your usage limit for this period. Your quota will be refreshed in the next period.`),
+			wantNewStatus:   string(domain.KeyStatusAutoDisabled),
+			wantReason:      domain.ReasonQuotaExceeded,
+			wantPersist:     true,
+			wantUntilNonNil: true,
+		},
+		{
+			// 1305 é falta de capacidade do modelo — não é concorrência da conta.
+			name:            "429 Z.ai código 1305 (capacidade) → quota_exceeded, como antes",
+			slug:            "zai",
+			statusCode:      429,
+			header:          http.Header{},
+			body:            []byte(`{"error":{"code":"1305","msg":"The model is at capacity, please try again later."}}`),
+			wantNewStatus:   string(domain.KeyStatusAutoDisabled),
+			wantReason:      domain.ReasonQuotaExceeded,
+			wantPersist:     true,
+			wantUntilNonNil: true,
+		},
+		{
+			// 403 de plano (amostra real) é auth — a regra de texto não casa.
+			name:            "403 de plano (does not have access) → auth_failed",
+			slug:            "moonshot",
+			statusCode:      403,
+			header:          http.Header{},
+			body:            []byte(`Your current subscription does not have access to k3. Upgrade to an Moderato plan or above.`),
+			wantNewStatus:   string(domain.KeyStatusAutoDisabled),
+			wantReason:      domain.ReasonAuthFailed,
+			wantPersist:     true,
+			wantUntilNonNil: false,
+		},
+		{
+			// O código da Z.ai só vale em 429: em 403 é auth/assinatura.
+			name:            "403 Z.ai código 1302 → auth_failed",
+			slug:            "zai",
+			statusCode:      403,
+			header:          http.Header{},
+			body:            []byte(`{"error":{"code":"1302"}}`),
+			wantNewStatus:   string(domain.KeyStatusAutoDisabled),
+			wantReason:      domain.ReasonAuthFailed,
+			wantPersist:     true,
+			wantUntilNonNil: false,
+		},
+		{
 			name:          "500 não persiste (infra do provedor)",
+			slug:          "kimi",
 			statusCode:    500,
 			header:        http.Header{},
 			body:          []byte(`{"error":"internal"}`),
@@ -96,6 +189,7 @@ func TestDecideTestAction(t *testing.T) {
 		},
 		{
 			name:          "502 não persiste",
+			slug:          "kimi",
 			statusCode:    502,
 			header:        http.Header{},
 			body:          nil,
@@ -104,6 +198,7 @@ func TestDecideTestAction(t *testing.T) {
 		},
 		{
 			name:          "503 não persiste",
+			slug:          "kimi",
 			statusCode:    503,
 			header:        http.Header{},
 			body:          nil,
@@ -112,6 +207,7 @@ func TestDecideTestAction(t *testing.T) {
 		},
 		{
 			name:          "400 bad request não persiste (erro do body, não da chave)",
+			slug:          "kimi",
 			statusCode:    400,
 			header:        http.Header{},
 			body:          []byte(`{"error":{"message":"invalid model"}}`),
@@ -120,6 +216,7 @@ func TestDecideTestAction(t *testing.T) {
 		},
 		{
 			name:          "404 não persiste",
+			slug:          "kimi",
 			statusCode:    404,
 			header:        http.Header{},
 			body:          nil,
@@ -130,7 +227,7 @@ func TestDecideTestAction(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			newStatus, reason, until, persist := decideTestAction(tc.statusCode, tc.header, tc.body)
+			newStatus, reason, until, persist := decideTestAction(tc.slug, tc.statusCode, tc.header, tc.body)
 			if newStatus != tc.wantNewStatus {
 				t.Errorf("newStatus = %q, want %q", newStatus, tc.wantNewStatus)
 			}
@@ -265,42 +362,60 @@ func TestWipeBytes(t *testing.T) {
 	}
 }
 
-// TestIsTransientLimit403 valida a detecção do 403 de limite concorrente
-// transitório (Kimi Code: "concurrent request limit", access_terminated_error).
-func TestIsTransientLimit403(t *testing.T) {
-	cases := []struct {
-		name string
-		body string
-		want bool
-	}{
-		{"kimi access_terminated_error", `{"error":{"message":"You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again.","type":"access_terminated_error"}}`, true},
-		{"concurrent limit curto", `concurrent limit reached`, true},
-		{"case-insensitive", `Concurrent Request Limit`, true},
-		{"403 de auth comum", `{"error":{"message":"forbidden"}}`, false},
-		{"rate limit sem concurrent", `{"error":{"message":"rate limit exceeded"}}`, false},
-		{"body vazio", ``, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := isTransientLimit403([]byte(tc.body)); got != tc.want {
-				t.Errorf("isTransientLimit403(%q) = %v, want %v", tc.body, got, tc.want)
-			}
-		})
+// TestFormatTransientLimitMessage valida a mensagem de limite concorrente
+// transitório (403 ou 429): deve deixar claro que o status da chave NÃO foi
+// alterado (issue #33, #66) e citar o status recebido.
+func TestFormatTransientLimitMessage(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusTooManyRequests} {
+		msg := formatTransientLimitMessage(status, 569*time.Millisecond)
+		if !strings.Contains(msg, "transitório") {
+			t.Errorf("%d: esperava 'transitório' na mensagem: %s", status, msg)
+		}
+		if !strings.Contains(msg, "não alterado") {
+			t.Errorf("%d: esperava 'não alterado' na mensagem: %s", status, msg)
+		}
+		if !strings.Contains(msg, fmt.Sprintf("(%d)", status)) {
+			t.Errorf("%d: esperava o status na mensagem: %s", status, msg)
+		}
+		if !strings.Contains(msg, "569ms") {
+			t.Errorf("%d: esperava latência na mensagem: %s", status, msg)
+		}
 	}
 }
 
-// TestFormatTransientLimitMessage valida a mensagem de 403 transitório: deve
-// deixar claro que o status da chave NÃO foi alterado (issue #33).
-func TestFormatTransientLimitMessage(t *testing.T) {
-	msg := formatTransientLimitMessage(569 * time.Millisecond)
-	if !strings.Contains(msg, "transitório") {
-		t.Errorf("esperava 'transitório' na mensagem: %s", msg)
+// TestFormatNotPersistedMessage (#66): entre os resultados que não alteram o
+// status, a recusa de concorrência — em 403 E em 429 — recebe a mensagem de
+// limite transitório; 5xx e 4xx não mapeados recebem a mensagem genérica do
+// provedor. Um 429 de cota nunca cai aqui (persiste), mas se caísse seria
+// genérico — o detector é o que decide.
+func TestFormatNotPersistedMessage(t *testing.T) {
+	cases := []struct {
+		name       string
+		slug       string
+		statusCode int
+		body       []byte
+		hint       string
+		want       string // trecho obrigatório
+		notWant    string // trecho proibido
+	}{
+		{"403 Kimi concorrência → transitório", "kimi", 403, []byte(`{"error":{"message":"You've reached your concurrent request limit.","type":"access_terminated_error"}}`), "You've reached your concurrent request limit.", "transitório", "HTTP 403"},
+		{"429 Kimi concorrência → transitório", "kimi", 429, []byte(`{"error":{"message":"You've reached your concurrent request limit.","type":"rate_limit_error"}}`), "You've reached your concurrent request limit.", "transitório", "HTTP 429"},
+		{"429 Z.ai 1302 → transitório", "zai", 429, []byte(`{"error":{"code":"1302","msg":"concurrent request limit"}}`), "concurrent request limit", "(429)", "hint"},
+		{"500 → genérico com hint", "kimi", 500, []byte(`{"error":"internal"}`), "internal", "erro do provedor (HTTP 500)", "transitório"},
+		{"502 sem hint → genérico", "kimi", 502, nil, "", "HTTP 502", "transitório"},
+		{"404 → genérico", "kimi", 404, []byte(`not found`), "not found", "HTTP 404", "transitório"},
+		{"429 de cota → genérico (não é concorrência)", "kimi", 429, []byte(`You've reached your usage limit for this period.`), "usage limit", "HTTP 429", "transitório"},
 	}
-	if !strings.Contains(msg, "não alterado") {
-		t.Errorf("esperava 'não alterado' na mensagem: %s", msg)
-	}
-	if !strings.Contains(msg, "569ms") {
-		t.Errorf("esperava latência na mensagem: %s", msg)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatNotPersistedMessage(tc.slug, tc.statusCode, tc.body, 100*time.Millisecond, tc.hint)
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("mensagem = %q, want trecho %q", got, tc.want)
+			}
+			if strings.Contains(got, tc.notWant) {
+				t.Errorf("mensagem = %q, não deveria conter %q", got, tc.notWant)
+			}
+		})
 	}
 }
 
@@ -349,7 +464,7 @@ func TestRetryAfterHeaderNaResposta(t *testing.T) {
 	}
 	defer resp.Body.Close()
 
-	newStatus, reason, until, persist := decideTestAction(resp.StatusCode, resp.Header, nil)
+	newStatus, reason, until, persist := decideTestAction("kimi", resp.StatusCode, resp.Header, nil)
 	if newStatus != string(domain.KeyStatusAutoDisabled) {
 		t.Errorf("newStatus = %q, want auto_disabled", newStatus)
 	}
