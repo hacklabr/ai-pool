@@ -49,12 +49,13 @@ func (unusedKeyResolver) ResolveKey(context.Context, domain.OrganizationID, stri
 }
 
 // seqRoutingEngine devolve chaves em sequência (respeitando exclude) e
-// captura OnKeyFailed/OnKeySucceeded.
+// captura OnKeyFailed/OnKeyConcurrencyRefused/OnKeySucceeded.
 type seqRoutingEngine struct {
 	mu        sync.Mutex
 	queue     []*domain.KeyResolution
 	idx       int
 	failed    []domain.ID
+	refused   []domain.ID
 	succeeded domain.ID
 }
 
@@ -95,6 +96,13 @@ func (e *seqRoutingEngine) OnKeyFailed(_ context.Context, _ domain.OrganizationI
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.failed = append(e.failed, keyID)
+	return nil
+}
+
+func (e *seqRoutingEngine) OnKeyConcurrencyRefused(_ context.Context, _ domain.OrganizationID, keyID domain.ID, _ domain.ID, _ string, _ int, _ []byte) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.refused = append(e.refused, keyID)
 	return nil
 }
 

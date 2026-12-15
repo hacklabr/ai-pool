@@ -53,7 +53,10 @@ import (
 //	    return SUCCESS_WITH_CLIENT_ERROR
 //	  case FailureRetryable (401/403/429/5xx):
 //	    // Failover!
-//	    engine.OnKeyFailed(...)
+//	    if recusa de concorrência (IsConcurrencyRefusal, #66):
+//	      engine.OnKeyConcurrencyRefused(...)   // NÃO é erro da chave
+//	    else:
+//	      engine.OnKeyFailed(...)
 //	    triedKeys.append(resolution.Key.ID)
 //	    backoff.Wait(attempt)
 //	    continue
@@ -430,9 +433,26 @@ func (fc *FailoverChain) Execute(
 
 			// Captura body para AutoDisableManager.ErrorParser (best-effort).
 			errBody := readErrorBody(outcome.Resp)
+			slug := attemptSlug(opts.ProviderSlug, resolution)
+
+			// Recusa por limite de requisições simultâneas (issue #66, RF-20):
+			// o provedor pede que as requisições em curso terminem — não é
+			// erro da chave. Não passa por OnKeyFailed (não conta para o
+			// auto-disable, não dispara a espera progressiva); o engine marca
+			// o resfriamento curto e a requisição segue pela próxima chave,
+			// como hoje (exclusão + backoff). Status 0 (falha de stream sem
+			// status) nunca casa: segue penalizando, como antes.
+			var stop *FailoverResult
+			if IsConcurrencyRefusal(slug, statusCode, errBody) {
+				_ = fc.engine.OnKeyConcurrencyRefused(ctx, opts.OrgID, resolution.Key.ID,
+					resolution.Provider.ID, slug, statusCode, errBody)
+				if triedKeys, stop = fc.excludeAndBackoff(ctx, resolution, outcome, triedKeys, attempts); stop != nil {
+					return *stop
+				}
+				continue
+			}
 
 			// Registra erro (pode disparar auto-disable) + backoff + próxima.
-			var stop *FailoverResult
 			if triedKeys, stop = fc.penalizeAndBackoff(ctx, opts, resolution, outcome,
 				statusCode, errBody, triedKeys, attempts); stop != nil {
 				return *stop
@@ -468,6 +488,9 @@ func attemptSlug(fallback string, resolution *domain.KeyResolution) string {
 //  2. exclui a chave das próximas resoluções (triedKeys);
 //  3. espera o backoff, interrompível pelo cancelamento.
 //
+// Passos 2 e 3 vivem em excludeAndBackoff — a recusa de concorrência
+// (issue #66) usa só eles, sem o passo 1.
+//
 // Retorna next (triedKeys atualizado) e stop: nil quando o chain deve seguir
 // para a próxima tentativa, ou o resultado terminal se o contexto acabar
 // durante a espera. Err de contexto vai SEM wrap, para errors.Is(err,
@@ -485,7 +508,20 @@ func (fc *FailoverChain) penalizeAndBackoff(
 	// Registra erro (pode disparar auto-disable).
 	_ = fc.engine.OnKeyFailed(ctx, opts.OrgID, resolution.Key.ID,
 		resolution.Provider.ID, attemptSlug(opts.ProviderSlug, resolution), statusCode, errBody)
+	return fc.excludeAndBackoff(ctx, resolution, outcome, triedKeys, attempts)
+}
 
+// excludeAndBackoff é a parte de toda nova tentativa depois de uma falha do
+// provedor: exclui a chave das próximas resoluções (triedKeys) e espera o
+// backoff, interrompível pelo cancelamento. Mesmo contrato de retorno de
+// penalizeAndBackoff.
+func (fc *FailoverChain) excludeAndBackoff(
+	ctx context.Context,
+	resolution *domain.KeyResolution,
+	outcome UpstreamOutcome,
+	triedKeys []domain.ID,
+	attempts int,
+) (next []domain.ID, stop *FailoverResult) {
 	triedKeys = append(triedKeys, resolution.Key.ID)
 
 	// Backoff antes da próxima tentativa (respeitando cancelamento).

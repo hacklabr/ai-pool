@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -35,6 +36,9 @@ type mockRoutingEngine struct {
 	triedKeys    []domain.ID
 	succeededKey domain.ID
 	failedKeys   []failedKeyInfo
+	// concurrencyRefused registra as chamadas a OnKeyConcurrencyRefusal
+	// (issue #66) — o caminho que NÃO passa por OnKeyFailed.
+	concurrencyRefused []failedKeyInfo
 }
 
 type failedKeyInfo struct {
@@ -93,6 +97,15 @@ func (m *mockRoutingEngine) OnKeyFailed(_ context.Context, _ domain.Organization
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.failedKeys = append(m.failedKeys, failedKeyInfo{
+		KeyID: keyID, StatusCode: statusCode, BodyLen: len(body),
+	})
+	return nil
+}
+
+func (m *mockRoutingEngine) OnKeyConcurrencyRefused(_ context.Context, _ domain.OrganizationID, keyID domain.ID, _ domain.ID, _ string, statusCode int, body []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.concurrencyRefused = append(m.concurrencyRefused, failedKeyInfo{
 		KeyID: keyID, StatusCode: statusCode, BodyLen: len(body),
 	})
 	return nil
@@ -707,6 +720,305 @@ func TestFailoverChain_CancelledContextBeforeExecuteSendsNothing(t *testing.T) {
 			}
 			if len(engine.failedKeys) != 0 {
 				t.Errorf("OnKeyFailed não deve ser chamado; failedKeys = %v", engine.failedKeys)
+			}
+		})
+	}
+}
+
+// =============================================================================
+// Recusa de concorrência (issue #66, RF-20) — nunca é erro da chave.
+// =============================================================================
+
+// refusalOutcome é uma resposta de erro do provedor com o corpo dado.
+func refusalOutcome(statusCode int, body string) UpstreamOutcome {
+	return UpstreamOutcome{Resp: &http.Response{
+		StatusCode: statusCode,
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Header:     make(http.Header),
+	}}
+}
+
+// keyTaggedExecOpts é execOpts com um header que identifica a chave da
+// tentativa — o send falso decide a resposta por ele.
+func keyTaggedExecOpts(handle func(ctx context.Context, resp *http.Response, res *domain.KeyResolution) (bool, error)) ExecuteOptions {
+	opts := execOpts(handle)
+	opts.BuildRequest = func(_ context.Context, res *domain.KeyResolution) (*http.Request, error) {
+		req := httptest.NewRequest("POST", "/v1/x", nil)
+		req.Header.Set("X-Test-Key-ID", strconv.FormatInt(int64(res.Key.ID), 10))
+		return req, nil
+	}
+	return opts
+}
+
+// refuseKeyThenOK devolve um send que recusa a chave dada com o status/corpo
+// dados e responde 200 a qualquer outra.
+func refuseKeyThenOK(refusedKeyID domain.ID, statusCode int, body string) SendUpstreamFunc {
+	tag := strconv.FormatInt(int64(refusedKeyID), 10)
+	return func(_ context.Context, req *http.Request) UpstreamOutcome {
+		if req.Header.Get("X-Test-Key-ID") == tag {
+			return refusalOutcome(statusCode, body)
+		}
+		return okOutcome()
+	}
+}
+
+// TestFailoverChain_ConcurrencyRefusalDoesNotPenalizeKey (#66, RF-20): a
+// recusa identificada pelo detector (corpos reais do Kimi em 403 e 429, da
+// Z.ai em 429) vai por OnKeyConcurrencyRefused — nunca por OnKeyFailed — e a
+// requisição segue pela próxima chave com a mecânica de hoje: chave recusada
+// excluída desta requisição, backoff, segunda tentativa.
+func TestFailoverChain_ConcurrencyRefusalDoesNotPenalizeKey(t *testing.T) {
+	cases := []struct {
+		name       string
+		slug       string
+		statusCode int
+		body       string
+	}{
+		{"Kimi 403 da produção", "kimi", 403, kimiConcurrencyBody},
+		{"Kimi 429 da doc oficial", "kimi", 429, kimiConcurrencyBody},
+		{"Z.ai 429 código 1302", "zai", 429, zaiConcurrency429},
+		{"Z.ai 429 código 3009", "z-ai", 429, zai3009Body},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			first := makeKeyResolution(1)
+			first.Provider.Slug = tc.slug
+			engine := &mockRoutingEngine{queue: []*domain.KeyResolution{first, makeKeyResolution(2)}}
+			chain := makeChain(engine)
+
+			sendCount := 0
+			send := func(ctx context.Context, req *http.Request) UpstreamOutcome {
+				sendCount++
+				return refuseKeyThenOK(1, tc.statusCode, tc.body)(ctx, req)
+			}
+
+			result := chain.Execute(context.Background(), keyTaggedExecOpts(
+				func(_ context.Context, _ *http.Response, _ *domain.KeyResolution) (bool, error) {
+					return true, nil
+				},
+			), send)
+
+			if result.Err != nil {
+				t.Fatalf("err: %v (deveria ter seguido pela chave 2)", result.Err)
+			}
+			if !result.Committed {
+				t.Error("Committed = false, want true (resposta da 2ª chave entregue)")
+			}
+			if sendCount != 2 || result.Attempts != 2 {
+				t.Errorf("send = %d, attempts = %d; want 2, 2", sendCount, result.Attempts)
+			}
+			if len(result.TriedKeyIDs) != 1 || result.TriedKeyIDs[0] != 1 {
+				t.Errorf("TriedKeyIDs = %v, want [1] (chave recusada sai desta requisição)", result.TriedKeyIDs)
+			}
+			if len(engine.failedKeys) != 0 {
+				t.Errorf("OnKeyFailed não deve ser chamado por recusa de concorrência; failedKeys = %v", engine.failedKeys)
+			}
+			if len(engine.concurrencyRefused) != 1 {
+				t.Fatalf("OnKeyConcurrencyRefused = %v, want exatamente uma chamada", engine.concurrencyRefused)
+			}
+			got := engine.concurrencyRefused[0]
+			if got.KeyID != 1 || got.StatusCode != tc.statusCode || got.BodyLen != len(tc.body) {
+				t.Errorf("OnKeyConcurrencyRefused = %+v, want {KeyID:1 StatusCode:%d BodyLen:%d}", got, tc.statusCode, len(tc.body))
+			}
+			if engine.succeededKey != 2 {
+				t.Errorf("OnKeySucceeded = chave %v, want 2", engine.succeededKey)
+			}
+			// A segunda resolução excluiu a chave recusada — como hoje. Que a
+			// exclusão vale só para ESTA requisição (não para as outras) é
+			// provado com o engine real em TestEngine_CooldownSkipsKeyForNewSession
+			// e TestFailoverChain_FiveConcurrencyRefusalsNeverAutoDisable.
+			if len(engine.triedKeys) != 1 || engine.triedKeys[0] != 1 {
+				t.Errorf("exclude na 2ª resolução = %v, want [1]", engine.triedKeys)
+			}
+		})
+	}
+}
+
+// TestFailoverChain_OtherRefusalsStillPenalize (#66): tudo o que NÃO é
+// recusa de concorrência segue o caminho de hoje — OnKeyFailed com status e
+// corpo, nunca OnKeyConcurrencyRefused. Inclui os negativos do detector: 429
+// de cota, 403 de plano, 1305 da Z.ai, e texto de concorrência em status que
+// não é 403/429.
+func TestFailoverChain_OtherRefusalsStillPenalize(t *testing.T) {
+	cases := []struct {
+		name       string
+		slug       string
+		statusCode int
+		body       string
+	}{
+		{"401 auth", "kimi", 401, `{"error":{"message":"invalid api key"}}`},
+		{"403 de plano (does not have access)", "kimi", 403, kimiPlan403Body},
+		{"429 de cota (usage limit for this period)", "kimi", 429, kimiQuota429Body},
+		{"429 Z.ai 1305 (capacidade do modelo)", "zai", 429, zai1305Body},
+		{"403 Z.ai 1302 (código só vale em 429)", "zai", 403, `{"error":{"code":"1302"}}`},
+		{"500 com texto de concorrência (status decide)", "kimi", 500, `concurrent request limit`},
+		{"erro de rede (sem status)", "kimi", 0, ``},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			first := makeKeyResolution(1)
+			first.Provider.Slug = tc.slug
+			engine := &mockRoutingEngine{queue: []*domain.KeyResolution{first, makeKeyResolution(2)}}
+			chain := makeChain(engine)
+
+			sendCount := 0
+			send := func(ctx context.Context, req *http.Request) UpstreamOutcome {
+				sendCount++
+				if req.Header.Get("X-Test-Key-ID") == "1" && tc.statusCode == 0 {
+					return UpstreamOutcome{Err: errors.New("connection reset")}
+				}
+				return refuseKeyThenOK(1, tc.statusCode, tc.body)(ctx, req)
+			}
+
+			result := chain.Execute(context.Background(), keyTaggedExecOpts(
+				func(_ context.Context, _ *http.Response, _ *domain.KeyResolution) (bool, error) {
+					return true, nil
+				},
+			), send)
+
+			if result.Err != nil || engine.succeededKey != 2 {
+				t.Fatalf("err = %v, succeeded = %v; want nil e chave 2", result.Err, engine.succeededKey)
+			}
+			if sendCount != 2 {
+				t.Errorf("send = %d, want 2", sendCount)
+			}
+			if len(engine.concurrencyRefused) != 0 {
+				t.Errorf("OnKeyConcurrencyRefused não deveria ser chamado; got %v", engine.concurrencyRefused)
+			}
+			if len(engine.failedKeys) != 1 {
+				t.Fatalf("OnKeyFailed = %v, want exatamente a chave 1", engine.failedKeys)
+			}
+			fk := engine.failedKeys[0]
+			if fk.KeyID != 1 || fk.StatusCode != tc.statusCode {
+				t.Errorf("OnKeyFailed = %+v, want {KeyID:1 StatusCode:%d}", fk, tc.statusCode)
+			}
+		})
+	}
+}
+
+// TestFailoverChain_StreamFailureWithConcurrencyTextStillPenalizes (#66):
+// 2xx que falha antes do commit com erro de stream cujo TEXTO cita
+// "concurrent request limit" chega com statusCode 0 — o detector devolve
+// false e a chave é penalizada como hoje (#43). Só um 403/429 do provedor
+// com corpo de concorrência escapa da penalização.
+func TestFailoverChain_StreamFailureWithConcurrencyTextStillPenalizes(t *testing.T) {
+	engine := &mockRoutingEngine{queue: []*domain.KeyResolution{
+		makeKeyResolution(1),
+		makeKeyResolution(2),
+	}}
+	chain := makeChain(engine)
+
+	handleCount := 0
+	result := chain.Execute(context.Background(), execOpts(
+		func(_ context.Context, _ *http.Response, _ *domain.KeyResolution) (bool, error) {
+			handleCount++
+			if handleCount == 1 {
+				return false, errors.New("stream first-byte timeout; upstream said: concurrent request limit")
+			}
+			return true, nil
+		},
+	), func(_ context.Context, _ *http.Request) UpstreamOutcome { return okOutcome() })
+
+	if result.Err != nil || engine.succeededKey != 2 {
+		t.Fatalf("err = %v, succeeded = %v; want nil e chave 2", result.Err, engine.succeededKey)
+	}
+	if len(engine.concurrencyRefused) != 0 {
+		t.Errorf("OnKeyConcurrencyRefused não deveria ser chamado com status 0; got %v", engine.concurrencyRefused)
+	}
+	if len(engine.failedKeys) != 1 || engine.failedKeys[0].KeyID != 1 || engine.failedKeys[0].StatusCode != 0 {
+		t.Errorf("OnKeyFailed = %v, want exatamente a chave 1 com status 0", engine.failedKeys)
+	}
+}
+
+// countAuditEvents conta os eventos de auditoria com a ação dada.
+func countAuditEvents(f *fakeAuditor, action string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, a := range f.events {
+		if a == action {
+			n++
+		}
+	}
+	return n
+}
+
+// TestFailoverChain_FiveConcurrencyRefusalsNeverAutoDisable (#66, RF-20 —
+// critério de aceite): chave que recebe CINCO recusas de limite simultâneo em
+// dois minutos continua no pool. RoutingEngine e AutoDisableManager REAIS
+// atrás do chain (o KeyRepoPort falso conta a transição); a conversa está
+// pinada na chave 1 pela afinidade — o caso de produção: a mesma conversa
+// bate no limite repetidamente, cada requisição segue pela chave 2 e nada
+// conta como erro da chave. A contraprova (429 de cota) prova que o caminho
+// de penalização segue intacto: cinco erros de cota desativam a chave.
+func TestFailoverChain_FiveConcurrencyRefusalsNeverAutoDisable(t *testing.T) {
+	cases := []struct {
+		name            string
+		statusCode      int
+		body            string
+		wantTransitions int
+		wantCooldown    bool
+	}{
+		{"Kimi 403 da produção", 403, kimiConcurrencyBody, 0, true},
+		{"Kimi 429 da doc oficial", 429, kimiConcurrencyBody, 0, true},
+		{"Z.ai 429 código 1302", 429, zaiConcurrency429, 0, true},
+		{"contraprova: 429 de cota desativa como hoje", 429, kimiQuota429Body, 1, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEngineFixture(t, 1, 2)
+			f.deps.provider.Slug = "kimi"
+			autoDisable, repo, _ := newAutoDisableManagerForTest(t, f.now)
+			auditor := &fakeAuditor{}
+			autoDisable.SetTransitionAuditor(auditor)
+			engine := NewRoutingEngine(f.deps, f.decrypt, f.lru, f.affinity, autoDisable, discardLogger(),
+				WithEngineClock(func() time.Time { return f.now }),
+				WithConcurrencyCooldown(5*time.Second),
+			)
+			engine.SetTransitionAuditor(auditor)
+			chain := makeChain(engine)
+
+			send := refuseKeyThenOK(1, tc.statusCode, tc.body)
+			opts := keyTaggedExecOpts(func(_ context.Context, _ *http.Response, _ *domain.KeyResolution) (bool, error) {
+				return true, nil
+			})
+			opts.OrgID, opts.UserID, opts.Model, opts.ConversationKey = engineTestOrgID, engineTestUser, engineTestModel, convKey
+
+			// Cinco recusas em dois minutos (10 s entre cada — cada uma fora
+			// do resfriamento de 5 s da anterior, como numa rajada real).
+			for i := 0; i < 5; i++ {
+				f.now = f.now.Add(10 * time.Second)
+				// A conversa está pinada na chave 1 (a afinidade vence o
+				// resfriamento — #66, ADR-0020).
+				if err := f.affinity.Remember(context.Background(), engineTestUser, convKey, 1, 3); err != nil {
+					t.Fatalf("Remember: %v", err)
+				}
+				res := chain.Execute(context.Background(), opts, send)
+				if res.Err != nil {
+					t.Fatalf("execução %d: err = %v (deveria seguir pela chave 2)", i+1, res.Err)
+				}
+				if res.Attempts != 2 || len(res.TriedKeyIDs) != 1 || res.TriedKeyIDs[0] != 1 {
+					t.Fatalf("execução %d: attempts = %d tried = %v, want 2 e [1]", i+1, res.Attempts, res.TriedKeyIDs)
+				}
+			}
+
+			if repo.transitions != tc.wantTransitions {
+				t.Errorf("TransitionToAutoDisabled chamado %d vez(es), want %d", repo.transitions, tc.wantTransitions)
+			}
+			if got := countAuditEvents(auditor, AuditActionAutoDisable); got != tc.wantTransitions {
+				t.Errorf("eventos %s = %d, want %d", AuditActionAutoDisable, got, tc.wantTransitions)
+			}
+			if got := countAuditEvents(auditor, AuditActionCooldown); (got > 0) != tc.wantCooldown {
+				t.Errorf("eventos %s = %d, want %v", AuditActionCooldown, got, map[bool]string{true: "≥ 1", false: "0"}[tc.wantCooldown])
+			}
+
+			// Expirado o último resfriamento, a chave 1 volta a ser candidata
+			// para sessão nova — não ficou excluída para as outras requisições.
+			f.now = f.now.Add(10 * time.Second)
+			res, err := engine.ResolveKeyWithAffinity(context.Background(), engineTestOrgID, engineTestUser,
+				engineTestModel, "", []domain.ID{2})
+			if err != nil || res == nil || res.Key.ID != 1 {
+				t.Errorf("sessão nova com a chave 2 excluída = (%v, %v), want chave 1 de volta", res, err)
 			}
 		})
 	}
