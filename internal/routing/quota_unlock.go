@@ -24,6 +24,12 @@ import (
 // persistida fica valendo até a correção chegar; falha na leitura, data no
 // passado ou acima do teto = nada muda. Erros nunca propagam.
 //
+// Fora do corretor, por construção: a desativação por cota MENSAL da
+// assinatura (domain.ReasonQuotaMonthly, #72). Essa janela não aparece na
+// leitura — a API de uso só expõe 5h e 7d —, então a data de retorno já é a
+// renovação do plano, e uma resolução que "não acha janela esgotada" não
+// diria nada sobre ela. Schedule e ResolveNow recusam o motivo.
+//
 // Portas consumer-side (o routing não conhece quota.Service nem postgres):
 // QuotaResetResolver (adapter: quota.Resolver) e QuotaAdjuster (adapter:
 // postgres.KeyRepo.AdjustAutoDisabled).
@@ -161,7 +167,9 @@ func (c *QuotaUnlockCorrector) ready() bool {
 // não bloqueante (cheio → log de depuração e desiste); a goroutine usa uma
 // cópia do contexto do pai sem o cancelamento (WithoutCancel) mais o timeout,
 // e recupera qualquer pânico com log de erro — uma goroutine de fundo não
-// pode derrubar o processo. No-op sem resolvedor ou sem ajustador.
+// pode derrubar o processo. No-op sem resolvedor ou sem ajustador, e para o
+// motivo quota_monthly (#72): a leitura não vê a cota mensal, não há o que
+// corrigir.
 func (c *QuotaUnlockCorrector) Schedule(
 	parent context.Context,
 	orgID domain.OrganizationID,
@@ -171,6 +179,11 @@ func (c *QuotaUnlockCorrector) Schedule(
 	layer string,
 ) {
 	if !c.ready() {
+		return
+	}
+	if previousReason == domain.ReasonQuotaMonthly {
+		c.logger.Debug("quota unlock: monthly plan quota is not corrected by the quota read; skipping",
+			"key_id", keyID, "limit_layer", layer)
 		return
 	}
 	if parent == nil {
@@ -208,7 +221,8 @@ func (c *QuotaUnlockCorrector) Schedule(
 // Erro do ajustador é logado (Warn) e nunca propagado.
 //
 // Devolve (data, true) somente quando o ajuste foi aplicado ou seria idêntico
-// ao já gravado; (zero, false) em qualquer outro caso.
+// ao já gravado; (zero, false) em qualquer outro caso — inclusive para o
+// motivo quota_monthly (#72), que a leitura não corrige.
 func (c *QuotaUnlockCorrector) ResolveNow(
 	ctx context.Context,
 	orgID domain.OrganizationID,
@@ -218,6 +232,11 @@ func (c *QuotaUnlockCorrector) ResolveNow(
 	layer string,
 ) (time.Time, bool) {
 	if !c.ready() {
+		return time.Time{}, false
+	}
+	if previousReason == domain.ReasonQuotaMonthly {
+		c.logger.Debug("quota unlock: monthly plan quota is not corrected by the quota read; skipping",
+			"key_id", keyID, "limit_layer", layer)
 		return time.Time{}, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)

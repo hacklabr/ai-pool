@@ -79,6 +79,24 @@ func (r *KeyRepo) GetByID(ctx context.Context, orgID domain.OrganizationID, id d
 	return k, nil
 }
 
+// GetPlanRenewalDate devolve a data de renovação do plano cadastrada na chave
+// (plan_renewal_date, meia-noite UTC); nil quando não preenchida. É a âncora
+// da data de retorno da desativação por cota mensal da assinatura (#72) —
+// lida só no caminho de falha do auto-disable (limiar atingido com recusa
+// mensal), nunca na escolha de chave. ErrNotFound se a chave não existe na
+// org.
+func (r *KeyRepo) GetPlanRenewalDate(ctx context.Context, orgID domain.OrganizationID, keyID domain.ID) (*time.Time, error) {
+	const q = `SELECT plan_renewal_date FROM provider_keys WHERE organization_id = $1 AND id = $2`
+	var d pgtype.Date
+	if err := r.pool.QueryRow(ctx, q, int64(orgID), int64(keyID)).Scan(&d); err != nil {
+		if isNoRows(err) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("KeyRepo.GetPlanRenewalDate: %w", err)
+	}
+	return dateToPtr(d), nil
+}
+
 // ListUsableByProvider retorna as chaves 'enabled' de um provedor, ordenadas
 // por last_used_at ASC (NULLS FIRST = chaves nunca usadas vêm primeiro).
 //

@@ -94,6 +94,7 @@ func TestKeyTester_ScheduleQuotaUnlock_SkipsNonQuota(t *testing.T) {
 		{"auth_com_data", domain.ReasonAuthFailed, &until},
 		{"cota_sem_data", domain.ReasonQuotaExceeded, nil},
 		{"motivo_vazio", "", &until},
+		{"cota_mensal_ancorada (#72)", domain.ReasonQuotaMonthly, &until},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -137,13 +138,13 @@ func TestKeyTester_ScheduleQuotaUnlock_NilCorrector_NoPanic(t *testing.T) {
 // corretor exige; 401/403 produzem auth_failed (sem data), que o engate pula.
 func TestDecideTestAction_429MeetsQuotaUnlockPreconditions(t *testing.T) {
 	for _, body := range [][]byte{nil, []byte(`{"error":"rate limited"}`), []byte(`{"retry-after": 60}`)} {
-		_, reason, until, persist := decideTestAction("kimi", http.StatusTooManyRequests, http.Header{}, body)
+		_, reason, until, persist := decideTestAction("kimi", http.StatusTooManyRequests, http.Header{}, body, nil)
 		if !persist || reason != domain.ReasonQuotaExceeded || until == nil {
 			t.Errorf("429 (body=%q): persist=%v reason=%q until=%v, want true/quota_exceeded/data", body, persist, reason, until)
 		}
 	}
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
-		_, reason, until, _ := decideTestAction("kimi", status, http.Header{}, []byte(`nope`))
+		_, reason, until, _ := decideTestAction("kimi", status, http.Header{}, []byte(`nope`), nil)
 		if reason != domain.ReasonAuthFailed || until != nil {
 			t.Errorf("%d: reason=%q until=%v, want auth_failed sem data", status, reason, until)
 		}

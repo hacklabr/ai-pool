@@ -70,9 +70,12 @@ var (
 //	  1319-1321     → pelo texto de unidade; sem unidade → other
 //	  resetAt       → next_flush_time ou RFC3339 na mensagem
 //
-//	Kimi (slug "kimi"/"moonshot") — por texto:
+//	Kimi (slug "kimi"/"moonshot") — por texto (textos reais, na ordem):
 //	  "monthly usage limit"                    → monthly (checado ANTES de
 //	  "billing cycle" — o texto mensal também contém "billing cycle")
+//	  "weekly"                                 → weekly ("weekly (7-day) usage
+//	                                            limit", issue #72)
+//	  "5-hour usage limit"                     → window_5h (issue #72)
 //	  "billing cycle"                          → weekly
 //	  "usage limit for this period"            → window_5h
 //	  "does not have access" / 401 tier errors → tier
@@ -132,12 +135,19 @@ func classifyZai(body string) string {
 
 // classifyKimi classifica pelo texto da mensagem (Kimi Code/Membership).
 // ORDEM IMPORTA: o texto mensal ("monthly usage limit for this billing
-// cycle") também contém "billing cycle" — monthly é checado primeiro.
+// cycle") também contém "billing cycle" — monthly é checado primeiro; e os
+// textos reais das janelas semanal ("weekly (7-day) usage limit") e de 5h
+// ("5-hour usage limit") são checados antes das regras genéricas, que não
+// casam com eles (issue #72: ambos viravam other).
 func classifyKimi(statusCode int, body string) string {
 	lower := strings.ToLower(body)
 	switch {
 	case strings.Contains(lower, "monthly usage limit"):
 		return LimitLayerMonthly
+	case strings.Contains(lower, "weekly"):
+		return LimitLayerWeekly
+	case strings.Contains(lower, "5-hour usage limit"):
+		return LimitLayerWindow5h
 	case strings.Contains(lower, "billing cycle"):
 		return LimitLayerWeekly
 	case strings.Contains(lower, "usage limit for this period"):

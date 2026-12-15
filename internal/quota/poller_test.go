@@ -1140,6 +1140,9 @@ func TestPoller_OutrosMotivos_NuncaAjustam(t *testing.T) {
 		{"auth_failed", pollKey(41, pollProvZai, domain.KeyStatusAutoDisabled, domain.ReasonAuthFailed, &until, 0, 0), 1},
 		{"rate_limited", pollKey(42, pollProvZai, domain.KeyStatusAutoDisabled, domain.ReasonRateLimited, &until, 0, 0), 1},
 		{"error_threshold", pollKey(43, pollProvZai, domain.KeyStatusAutoDisabled, domain.ReasonErrorThreshold, &until, 0, 0), 1},
+		// Cota mensal da assinatura (#72): a data é a renovação do plano, que a
+		// leitura não vê — nem janela esgotada nem renovada a mudam.
+		{"quota_monthly", pollKey(45, pollProvZai, domain.KeyStatusAutoDisabled, domain.ReasonQuotaMonthly, &until, 0, 0), 1},
 		{"sem motivo", pollKey(44, pollProvZai, domain.KeyStatusAutoDisabled, "", &until, 0, 0), 1},
 	}
 	snaps := []struct {
@@ -2111,5 +2114,119 @@ func TestPoller_CancelamentoNoMeioDaRodada(t *testing.T) {
 	}
 	if got := e.reader.Calls(); got != 1 {
 		t.Errorf("leituras = %d, want 1 (nenhuma iniciada depois do cancelamento)", got)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Cota mensal da assinatura (#72): quota_monthly não é ajustado pelo poller,
+// mas continua sujeito à conversão para no_plan.
+// -----------------------------------------------------------------------------
+
+// TestPoller_QuotaMonthly_NuncaAjusta: chave auto-desativada por cota mensal
+// da assinatura — com a data futura (renovação do plano) e também já vencida,
+// caso em que a regra do quota_exceeded moveria a data para agora — não tem
+// data nem motivo alterados, seja a leitura com janela esgotada, renovada ou
+// sem fotografia. O agendador, não o poller, devolve a chave na data.
+func TestPoller_QuotaMonthly_NuncaAjusta(t *testing.T) {
+	snaps := []struct {
+		name string
+		snap *domain.QuotaSnapshot
+	}{
+		{"janela esgotada", pollSnap(pollWindow(domain.QuotaWindow5h, 100, pollNow.Add(2*time.Hour)))},
+		{"janela renovada", pollSnap(pollWindow(domain.QuotaWindow5h, 10, pollNow.Add(time.Hour)))},
+		{"sem fotografia", nil},
+	}
+	untils := []struct {
+		name  string
+		until time.Time
+	}{
+		{"data futura (renovação do plano)", pollNow.Add(5 * 24 * time.Hour)},
+		{"data já vencida", pollNow.Add(-time.Hour)},
+	}
+	for _, s := range snaps {
+		for _, u := range untils {
+			t.Run(s.name+"/"+u.name, func(t *testing.T) {
+				e := newPollEnv(t, []domain.ProviderKey{pollKey(80, pollProvZai, domain.KeyStatusAutoDisabled, domain.ReasonQuotaMonthly, timePtr(u.until), 5, 5)})
+				if s.snap != nil {
+					e.reader.snaps[80] = s.snap
+				}
+
+				if rep := e.run(); rep != (PollReport{Read: 1}) {
+					t.Errorf("relatório = %+v, want {Read:1}", rep)
+				}
+				e.requireNoStateChange()
+			})
+		}
+	}
+}
+
+// TestPoller_QuotaMonthly_LeituraNoPlan_ContinuaContando: a conta sem plano
+// continua valendo para a chave quota_monthly — a primeira leitura no_plan só
+// conta (como nas demais chaves elegíveis), sem gravação.
+func TestPoller_QuotaMonthly_LeituraNoPlan_ContinuaContando(t *testing.T) {
+	until := pollNow.Add(5 * 24 * time.Hour)
+	e := newPollEnv(t, []domain.ProviderKey{pollKey(81, pollProvZai, domain.KeyStatusAutoDisabled, domain.ReasonQuotaMonthly, &until, 5, 5)})
+	e.reader.errs[81] = noPlanErr("kimi")
+
+	if rep := e.run(); rep != (PollReport{Read: 1, Failed: 1}) {
+		t.Fatalf("rodada 1: relatório = %+v, want {Read:1 Failed:1}", rep)
+	}
+	e.requireNoStateChange()
+}
+
+// TestPoller_NoPlan_ConverteQuotaMonthly: na segunda leitura no_plan
+// consecutiva, a chave desativada por cota mensal com retorno agendado vira
+// no_plan sem data — o agendador não a devolve ao pool sem plano na
+// renovação. A auditoria leva o motivo e a data anteriores.
+func TestPoller_NoPlan_ConverteQuotaMonthly(t *testing.T) {
+	until := pollNow.Add(5 * 24 * time.Hour)
+	e := newPollEnv(t, []domain.ProviderKey{pollKey(82, pollProvZai, domain.KeyStatusAutoDisabled, domain.ReasonQuotaMonthly, &until, 5, 5)})
+	e.reader.errs[82] = noPlanErr("kimi")
+
+	if rep := e.run(); rep != (PollReport{Read: 1, Failed: 1}) {
+		t.Fatalf("rodada 1: relatório = %+v, want {Read:1 Failed:1}", rep)
+	}
+	e.requireNoStateChange()
+
+	if rep := e.run(); rep != (PollReport{Read: 1, Disabled: 1}) {
+		t.Fatalf("rodada 2: relatório = %+v, want {Read:1 Disabled:1}", rep)
+	}
+	d, a := e.deps.snapshot()
+	if len(d) != 0 || len(a) != 0 {
+		t.Errorf("conversão não passa por Transition/Adjust: disables=%+v adjusts=%+v", d, a)
+	}
+	ap := e.deps.appliesSnapshot()
+	if len(ap) != 1 || ap[0].keyID != 82 || ap[0].ok || ap[0].reason != domain.ReasonNoPlan || ap[0].until != nil {
+		t.Fatalf("ApplyTestStatus = %+v, want 1 conversão da chave 82 para no_plan até NULL", ap)
+	}
+	if ap[0].hint == nil || *ap[0].hint != noPlanHint {
+		t.Errorf("hint = %v, want %q", ap[0].hint, noPlanHint)
+	}
+	if lru := e.lru.Disabled(); len(lru) != 1 || lru[0] != 82 {
+		t.Errorf("LRU notificado = %v, want [82]", lru)
+	}
+	ev := e.auditor.Events()
+	if len(ev) != 1 || ev[0].action != routing.AuditActionAutoDisable || ev[0].keyID != 82 {
+		t.Fatalf("auditoria = %+v, want 1 %s da chave 82", ev, routing.AuditActionAutoDisable)
+	}
+	for k, want := range map[string]any{
+		"reason":                  "no_plan",
+		"trigger":                 "quota_poll",
+		"consecutive":             2,
+		"previous_reason":         "quota_monthly",
+		"previous_disabled_until": until.Format(time.RFC3339),
+	} {
+		if ev[0].meta[k] != want {
+			t.Errorf("meta[%q] = %v, want %v", k, ev[0].meta[k], want)
+		}
+	}
+
+	// Já no_plan: a terceira rodada não grava nada.
+	setNoPlanDisabled(e, 82)
+	if rep := e.run(); rep != (PollReport{Read: 1, Failed: 1}) {
+		t.Errorf("rodada 3: relatório = %+v, want {Read:1 Failed:1}", rep)
+	}
+	if len(e.deps.appliesSnapshot()) != 1 || len(e.auditor.Events()) != 1 {
+		t.Errorf("rodada 3 regravou: applies=%d eventos=%d, want 1/1", len(e.deps.appliesSnapshot()), len(e.auditor.Events()))
 	}
 }

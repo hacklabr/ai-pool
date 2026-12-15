@@ -793,3 +793,44 @@ func TestAutoDisable_WithoutCorrector_Unchanged(t *testing.T) {
 		t.Errorf("transições=%d lru_disabled=%v, want 1 e true", fakeRepo.transitions, fakeLRU.disabled[testKey])
 	}
 }
+
+// TestQuotaUnlock_SkipsQuotaMonthly: a desativação por cota mensal da
+// assinatura (#72) não é corrigida pela leitura — nem agendada (Schedule não
+// ocupa slot nem aciona o resolvedor), nem resolvida (ResolveNow devolve
+// (zero, false) sem consultar o resolvedor) — mesmo com uma janela esgotada
+// na leitura: ela só diria respeito a 5h/7d, e a data da mensal já é a
+// renovação do plano.
+func TestQuotaUnlock_SkipsQuotaMonthly(t *testing.T) {
+	fx := newUnlockFixture(t, WithQuotaUnlockSlots(1))
+	fx.setExhausted(fx.now.Add(time.Hour))
+	until := fx.now.Add(20 * 24 * time.Hour)
+
+	fx.corrector.Schedule(context.Background(), testOrgID, testKey, until, domain.ReasonQuotaMonthly, LimitLayerMonthly)
+	time.Sleep(20 * time.Millisecond)
+	if fx.resolver.callCount() != 0 || len(fx.adjuster.all()) != 0 {
+		t.Errorf("Schedule para quota_monthly acionou o corretor: resoluções=%d ajustes=%d, want 0/0", fx.resolver.callCount(), len(fx.adjuster.all()))
+	}
+
+	got, ok := fx.corrector.ResolveNow(context.Background(), testOrgID, testKey, until, domain.ReasonQuotaMonthly, LimitLayerMonthly)
+	if ok || !got.IsZero() {
+		t.Errorf("ResolveNow para quota_monthly = (%v, %v), want (zero, false)", got, ok)
+	}
+	if fx.resolver.callCount() != 0 || len(fx.adjuster.all()) != 0 || len(fx.auditor.events) != 0 {
+		t.Errorf("corretor tocou dependências para quota_monthly: resoluções=%d ajustes=%d eventos=%v",
+			fx.resolver.callCount(), len(fx.adjuster.all()), fx.auditor.events)
+	}
+	if n := strings.Count(fx.logs.String(), "monthly plan quota"); n != 2 {
+		t.Errorf("esperava um log de depuração por chamada (Schedule e ResolveNow); logs:\n%s", fx.logs.String())
+	}
+
+	// O slot não foi tomado pelo motivo pulado: a próxima chamada legítima
+	// passa com slots=1.
+	fx.corrector.Schedule(context.Background(), testOrgID, testKey, until, domain.ReasonQuotaExceeded, LimitLayerWeekly)
+	deadline := time.Now().Add(3 * time.Second)
+	for len(fx.adjuster.all()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if fx.resolver.callCount() != 1 || len(fx.adjuster.all()) != 1 {
+		t.Errorf("resolução legítima = %d/%d, want 1/1 (slot livre)", fx.resolver.callCount(), len(fx.adjuster.all()))
+	}
+}

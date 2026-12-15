@@ -45,6 +45,12 @@ import (
 //	                      (Retry-After: N ou fallback 1h; corrigida em
 //	                      segundo plano pela leitura da cota real, RF-15)
 //	                      EXCETO recusa de concorrência → NÃO muda status (#66)
+//	                      EXCETO cota MENSAL da assinatura (#72, Kimi "monthly
+//	                      usage limit") com data de renovação do plano na chave
+//	                      → quota_monthly + disabled_until = próxima renovação
+//	                      do plano (sem correção pela leitura, que não vê essa
+//	                      janela); sem a data, como hoje, e a dica gravada é o
+//	                      marcador de que falta a renovação (aviso no cartão)
 //	5xx, timeout, rede   → NÃO muda status (infra do provedor, não da chave)
 //	outros 4xx           → NÃO muda status (reporta só)
 //
@@ -96,6 +102,11 @@ const testAllConcurrency = 5
 // Regex simplificada (para uso inline no KeyTester — não substitui o parser
 // completo do routing engine, que tem mais formatos).
 var reRetryAfterInline = regexp.MustCompile(`(?i)retry[-_ ]?after["']?\s*[:=]\s*"?(\d+)`)
+
+// disabledUntilSourcePlanRenewal é o valor de audit_log.metadata.disabled_until_source
+// quando a data de desativação veio da renovação do plano (cota mensal da
+// assinatura, #72) — o mesmo vocabulário do auto-disable do routing.
+const disabledUntilSourcePlanRenewal = "plan_renewal"
 
 // handleAdminTestKey testa UMA chave e atualiza seu status.
 //
@@ -330,7 +341,7 @@ func (kt *keyTesterImpl) testKey(ctx context.Context, orgID domain.OrganizationI
 		ErrorHint:    hint,
 	}
 
-	newStatus, reason, disabledUntil, persist := decideTestAction(providerSlug, resp.StatusCode, resp.Header, respBody)
+	newStatus, reason, disabledUntil, persist := decideTestAction(providerSlug, resp.StatusCode, resp.Header, respBody, k.PlanRenewalDate)
 	// Guarda do plano (#60): a sonda de chat continua como está, mas um
 	// resultado que ATIVARIA a chave (200) exige plano de código ativo. A cota
 	// é lida SÓ nesse caso, com force=true; qualquer outro resultado da
@@ -346,6 +357,14 @@ func (kt *keyTesterImpl) testKey(ctx context.Context, orgID domain.OrganizationI
 	noPlan := action.blocked
 	if noPlan {
 		hint = action.hint // a dica é a falta de plano, não o corpo do chat
+	}
+	layer, _ := routing.ClassifyLimitLayer(providerSlug, resp.StatusCode, string(respBody))
+	// Cota mensal da assinatura sem a data de renovação do plano (#72): a data
+	// gravada é a provisória de sempre (Retry-After/1h) e a dica registra que
+	// falta a âncora — é ela que liga o aviso do cartão no painel. Com a data,
+	// o motivo já é quota_monthly e nada há o que avisar.
+	if monthlyNoRenewal(reason, layer, k.PlanRenewalDate) {
+		hint = domain.HintMonthlyNoRenewal
 	}
 	switch {
 	case !persist:
@@ -385,13 +404,15 @@ func (kt *keyTesterImpl) testKey(ctx context.Context, orgID domain.OrganizationI
 			result.ErrorHint = ""
 		} else {
 			// Auditoria da transição com a camada do limite + mensagem upstream
-			// sanitizada (issue #19, RF-03). Best-effort.
-			layer, _ := routing.ClassifyLimitLayer(providerSlug, resp.StatusCode, string(respBody))
+			// sanitizada (issue #19, RF-03). Best-effort. No mensal ancorado
+			// (#72), o evento leva também o motivo e a fonte da data.
 			kt.auditTestTransition(ctx, orgID, k.ID, actorUserID, "provider_key.test_disable",
-				resp.StatusCode, layer, hint, latency, nil)
+				resp.StatusCode, layer, hint, latency, testDisableAuditExtra(reason, disabledUntil))
 			// Desbloqueio pela leitura (RF-15): no 429 a data recém-gravada é
 			// provisória (Retry-After ou fallback de 1h); a leitura da cota real
 			// pode corrigi-la em segundo plano — mesmo corretor do auto-disable.
+			// O mensal ancorado não passa por aqui (scheduleQuotaUnlock só
+			// agenda quota_exceeded): a leitura não vê a cota mensal.
 			kt.scheduleQuotaUnlock(ctx, orgID, k.ID, reason, disabledUntil, layer)
 			result.Message = formatDisabledMessage(resp.StatusCode, reason, disabledUntil, latency)
 		}
@@ -458,7 +479,9 @@ func (kt *keyTesterImpl) auditTestTransition(
 
 // scheduleQuotaUnlock dispara, sem esperar, a correção da data de desbloqueio
 // pela leitura da cota real (RF-15). Só há o que corrigir numa desativação
-// por cota com data (429 → quota_exceeded); auth (401/403) não tem data.
+// por cota com data (429 → quota_exceeded); auth (401/403) não tem data, e o
+// mensal ancorado (#72, quota_monthly) tem a data certa por construção — a
+// leitura não enxerga essa janela.
 // Nil-safe: sem corretor injetado, nada acontece — a data provisória fica.
 func (kt *keyTesterImpl) scheduleQuotaUnlock(
 	ctx context.Context,
@@ -472,6 +495,29 @@ func (kt *keyTesterImpl) scheduleQuotaUnlock(
 		return
 	}
 	kt.app.quotaUnlock.Schedule(ctx, orgID, keyID, *disabledUntil, reason, layer)
+}
+
+// monthlyNoRenewal diz se a recusa foi a cota MENSAL da assinatura e a chave
+// não tem data de renovação do plano (#72): a data gravada é a provisória de
+// sempre (Retry-After/1h, motivo quota_exceeded) e a dica deve registrar a
+// falta da âncora. Com a data, o motivo é quota_monthly e não há o que avisar.
+func monthlyNoRenewal(reason domain.KeyDisabledReason, layer string, planRenewalDate *time.Time) bool {
+	return reason == domain.ReasonQuotaExceeded && layer == routing.LimitLayerMonthly && planRenewalDate == nil
+}
+
+// testDisableAuditExtra acrescenta ao evento provider_key.test_disable o que
+// só o mensal ancorado (#72) precisa deixar explícito: o motivo novo e a
+// FONTE da data (a renovação do plano — a leitura de cota não a corrige).
+// Os demais casos mantêm o payload de sempre (nil).
+func testDisableAuditExtra(reason domain.KeyDisabledReason, disabledUntil *time.Time) map[string]any {
+	if reason != domain.ReasonQuotaMonthly || disabledUntil == nil {
+		return nil
+	}
+	return map[string]any{
+		"reason":                string(reason),
+		"disabled_until":        disabledUntil.UTC().Format(time.RFC3339),
+		"disabled_until_source": disabledUntilSourcePlanRenewal,
+	}
 }
 
 // firstActiveModelName retorna o nome do primeiro modelo ativo do provider.
@@ -516,11 +562,14 @@ func buildTestChatBody(model string) ([]byte, error) {
 // EXCETO recusa de concorrência (routing.IsConcurrencyRefusal, issue #33/#66)
 // → não altera status, apenas reporta; 429 → quota_exceeded + disabled_until
 // (Retry-After ou fallback 1h) EXCETO recusa de concorrência → não altera
-// status; 5xx e demais 4xx → não persiste.
+// status, e EXCETO cota mensal da assinatura (#72: texto "monthly usage
+// limit") com data de renovação do plano → quota_monthly + próxima renovação;
+// 5xx e demais 4xx → não persiste.
 //
 // providerSlug alimenta o detector (regras por provedor, ex.: código 1302 da
-// Z.ai em 429).
-func decideTestAction(providerSlug string, statusCode int, header http.Header, body []byte) (newStatus string, reason domain.KeyDisabledReason, disabledUntil *time.Time, persist bool) {
+// Z.ai em 429). planRenewalDate é a data de renovação do plano cadastrada na
+// chave (nil = não preenchida) — só usada no 429 mensal.
+func decideTestAction(providerSlug string, statusCode int, header http.Header, body []byte, planRenewalDate *time.Time) (newStatus string, reason domain.KeyDisabledReason, disabledUntil *time.Time, persist bool) {
 	// Limite concorrente transitório (403 ou 429): o provedor pede que as
 	// requisições em curso terminem — isso não diz nada sobre a validade da
 	// chave. Decisão (#33, estendida a 429 na #66): NÃO altera o status.
@@ -537,7 +586,14 @@ func decideTestAction(providerSlug string, statusCode int, header http.Header, b
 		// Auth falhou — não há quando reativar (chave inválida até correção).
 		return string(domain.KeyStatusAutoDisabled), domain.ReasonAuthFailed, nil, true
 	case statusCode == http.StatusTooManyRequests:
-		// 429 = rate limit ou quota excedida.
+		// 429 = rate limit, cota de janela ou cota mensal da assinatura.
+		// Mensal com data de renovação do plano (#72): a leitura de cota não
+		// vê essa janela, então a data de retorno é a próxima renovação do
+		// plano — sem Retry-After (que não diz respeito ao ciclo mensal).
+		if layer, _ := routing.ClassifyLimitLayer(providerSlug, statusCode, string(body)); layer == routing.LimitLayerMonthly && planRenewalDate != nil {
+			until := domain.NextPlanRenewal(*planRenewalDate, time.Now())
+			return string(domain.KeyStatusAutoDisabled), domain.ReasonQuotaMonthly, &until, true
+		}
 		// Tenta Retry-After do header (padrão HTTP); fallback para regex no body.
 		until := parseRetryAfter(header, body)
 		if until == nil {
@@ -622,7 +678,8 @@ func formatTransientLimitMessage(statusCode int, latency time.Duration) string {
 }
 
 // formatDisabledMessage constroi a mensagem exibida quando a chave foi
-// desativada (401/403/429).
+// desativada (401/403/429). No 429, a cota mensal da assinatura (#72) tem
+// cabeçalho próprio — é a única recusa cujo retorno é a renovação do plano.
 func formatDisabledMessage(statusCode int, reason domain.KeyDisabledReason, disabledUntil *time.Time, latency time.Duration) string {
 	var head string
 	switch statusCode {
@@ -632,6 +689,9 @@ func formatDisabledMessage(statusCode int, reason domain.KeyDisabledReason, disa
 		head = "Auth proibida (403)"
 	case http.StatusTooManyRequests:
 		head = "Sem cota / rate limit (429)"
+		if reason == domain.ReasonQuotaMonthly {
+			head = "Cota mensal da assinatura esgotada (429)"
+		}
 	default:
 		head = "HTTP " + strconv.Itoa(statusCode)
 	}

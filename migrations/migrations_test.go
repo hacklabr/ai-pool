@@ -176,3 +176,99 @@ func TestMigrations_WaitCap_DownRemoveColuna(t *testing.T) {
 		t.Errorf("down deveria remover a coluna; down:\n%s", down)
 	}
 }
+
+// =============================================================================
+// Cota mensal da assinatura (#72): o par que amplia o CHECK de disabled_reason
+// para `quota_monthly`, mesmo padrão do no_plan. A aplicação real (up →
+// TransitionToAutoDisabled(quota_monthly) → down → quota_exceeded → up) roda
+// com a build tag `integration`
+// (internal/adapters/postgres/migrate_quota_monthly_integration_test.go).
+// =============================================================================
+
+const (
+	quotaMonthlyUp   = "202612151942_extend_key_disabled_reason_quota_monthly.up.sql"
+	quotaMonthlyDown = "202612151942_extend_key_disabled_reason_quota_monthly.down.sql"
+)
+
+// reasonsBeforeQuotaMonthly é a lista do CHECK deixada pelo par de no_plan:
+// o up tem de conter todos eles mais quota_monthly, e o down restaurá-los.
+var reasonsBeforeQuotaMonthly = append([]string{"no_plan"}, previousReasons...)
+
+// TestMigrations_QuotaMonthly_ParEmbutido: o par up/down está no embed.FS com
+// a convenção de nomes {YYYYMMDDHHMM}_{slug}.{up|down}.sql — e depois do par
+// anterior (202612151844), para o golang-migrate aplicá-lo por último.
+func TestMigrations_QuotaMonthly_ParEmbutido(t *testing.T) {
+	nameRe := regexp.MustCompile(`^\d{12}_[a-z0-9_]+\.(up|down)\.sql$`)
+	for _, name := range []string{quotaMonthlyUp, quotaMonthlyDown} {
+		if !nameRe.MatchString(name) {
+			t.Errorf("nome fora da convenção: %s", name)
+		}
+		if body := readMigration(t, name); strings.TrimSpace(body) == "" {
+			t.Errorf("migration %s vazia", name)
+		}
+	}
+	if quotaMonthlyUp <= waitCapUp {
+		t.Errorf("%s deveria vir depois de %s (ordem de aplicação)", quotaMonthlyUp, waitCapUp)
+	}
+}
+
+// TestMigrations_QuotaMonthly_UpAmpliaOCheck: o up derruba o CHECK nomeado,
+// recria com o mesmo nome e a lista completa — todos os motivos anteriores
+// (inclusive no_plan) mais quota_monthly; sem IF EXISTS, para um nome
+// inesperado falhar alto.
+func TestMigrations_QuotaMonthly_UpAmpliaOCheck(t *testing.T) {
+	up := readMigration(t, quotaMonthlyUp)
+	for _, want := range []string{
+		"ALTER TABLE provider_keys DROP CONSTRAINT provider_keys_disabled_reason_check;",
+		"ADD CONSTRAINT provider_keys_disabled_reason_check CHECK",
+		"'quota_monthly'",
+		"COMMENT ON CONSTRAINT provider_keys_disabled_reason_check",
+	} {
+		if !strings.Contains(up, want) {
+			t.Errorf("up deveria conter %q; up:\n%s", want, up)
+		}
+	}
+	for _, reason := range reasonsBeforeQuotaMonthly {
+		if !strings.Contains(up, "'"+reason+"'") {
+			t.Errorf("up perdeu o motivo anterior %q; up:\n%s", reason, up)
+		}
+	}
+	if strings.Contains(up, "DROP CONSTRAINT IF EXISTS") {
+		t.Error("up não deveria usar DROP CONSTRAINT IF EXISTS")
+	}
+	// Só amplia o CHECK: nenhuma coluna ou tabela é tocada.
+	for _, forbidden := range []string{"ADD COLUMN", "DROP COLUMN", "CREATE TABLE", "UPDATE provider_keys"} {
+		if strings.Contains(up, forbidden) {
+			t.Errorf("up não deveria conter %q", forbidden)
+		}
+	}
+}
+
+// TestMigrations_QuotaMonthly_DownReclassificaERestaura: o down primeiro troca
+// quota_monthly por quota_exceeded e só depois restaura o CHECK anterior
+// (lista do no_plan, sem quota_monthly); referencia o arquivo que reverte.
+func TestMigrations_QuotaMonthly_DownReclassificaERestaura(t *testing.T) {
+	down := readMigration(t, quotaMonthlyDown)
+	if !strings.Contains(down, "Reverte "+quotaMonthlyUp) {
+		t.Errorf("down deveria referenciar %s; down:\n%s", quotaMonthlyUp, down)
+	}
+	update := strings.Index(down, "UPDATE provider_keys SET disabled_reason = 'quota_exceeded' WHERE disabled_reason = 'quota_monthly';")
+	drop := strings.Index(down, "ALTER TABLE provider_keys DROP CONSTRAINT provider_keys_disabled_reason_check;")
+	if update < 0 || drop < 0 {
+		t.Fatalf("down deveria conter o UPDATE de reclassificação e o DROP do CHECK; down:\n%s", down)
+	}
+	if update > drop {
+		t.Errorf("a reclassificação tem de vir ANTES da restauração do CHECK; down:\n%s", down)
+	}
+	if strings.Count(down, "'quota_monthly'") != 1 {
+		t.Errorf("'quota_monthly' deveria aparecer só no WHERE do UPDATE; down:\n%s", down)
+	}
+	for _, reason := range reasonsBeforeQuotaMonthly {
+		if !strings.Contains(down, "'"+reason+"'") {
+			t.Errorf("down deveria restaurar o motivo %q; down:\n%s", reason, down)
+		}
+	}
+	if !strings.Contains(down, "ADD CONSTRAINT provider_keys_disabled_reason_check CHECK") {
+		t.Errorf("down deveria restaurar o CHECK; down:\n%s", down)
+	}
+}

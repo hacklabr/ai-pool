@@ -174,10 +174,16 @@ type keyListItem struct {
 	// Occupancy é o texto do rodapé do cartão ("2 em curso · 1 na fila"),
 	// montado a partir dos campos acima; vazio quando nada em curso.
 	Occupancy string `json:"-"`
-	// Campos somente da página: o desfecho no_plan e a área de retorno já
-	// construída não fazem parte do payload JSON da API de chaves.
-	NoPlan bool          `json:"-"`
-	Return keyReturnView `json:"-"`
+	// Campos somente da página: o desfecho no_plan, o aviso da cota mensal sem
+	// data de renovação e a área de retorno já construída não fazem parte do
+	// payload JSON da API de chaves.
+	NoPlan bool `json:"-"`
+	// MonthlyNoRenewal (#72): a última recusa foi a cota mensal da assinatura
+	// e a chave não tem data de renovação do plano — a data de retorno exibida
+	// é a provisória de sempre, e o cartão avisa que não há como calcular a
+	// renovação mensal. Computado no servidor (keyMonthlyNoRenewal).
+	MonthlyNoRenewal bool          `json:"-"`
+	Return           keyReturnView `json:"-"`
 }
 
 // createKeyRequest payload de POST /api/web/admin/keys.
@@ -226,7 +232,7 @@ func (a *App) listKeyItems(ctx context.Context, orgID domain.OrganizationID) ([]
 		SELECT id, provider_id, label, status, disabled_reason, disabled_until,
 		       error_count, last_used_at, user_agent_override,
 		       plan_name, TO_CHAR(plan_renewal_date, 'YYYY-MM-DD'), plan_quota_tokens,
-		       concurrency_wait_cap_ms, created_at
+		       concurrency_wait_cap_ms, created_at, last_error_hint
 		FROM provider_keys
 		WHERE organization_id = $1
 		ORDER BY provider_id, label`, int64(orgID))
@@ -238,11 +244,11 @@ func (a *App) listKeyItems(ctx context.Context, orgID domain.OrganizationID) ([]
 	out := make([]keyListItem, 0)
 	for rows.Next() {
 		var k keyListItem
-		var disabledReason, uaOverride, planName, planRenewal *string
+		var disabledReason, uaOverride, planName, planRenewal, lastErrorHint *string
 		var planQuota, waitCap *int64
 		if err := rows.Scan(&k.ID, &k.ProviderID, &k.Label, &k.Status, &disabledReason,
 			&k.DisabledUntil, &k.ErrorCount, &k.LastUsedAt, &uaOverride,
-			&planName, &planRenewal, &planQuota, &waitCap, &k.CreatedAt); err != nil {
+			&planName, &planRenewal, &planQuota, &waitCap, &k.CreatedAt, &lastErrorHint); err != nil {
 			return nil, err
 		}
 		k.DisabledReason = disabledReason
@@ -251,6 +257,7 @@ func (a *App) listKeyItems(ctx context.Context, orgID domain.OrganizationID) ([]
 		k.PlanRenewalDate = planRenewal
 		k.PlanQuotaTokens = planQuota
 		k.ConcurrencyWaitCapMS = waitCap
+		k.MonthlyNoRenewal = keyMonthlyNoRenewal(k.Status, lastErrorHint, planRenewal)
 		out = append(out, k)
 	}
 	return out, rows.Err()
@@ -766,6 +773,7 @@ func keyListItemFromDomain(k *domain.ProviderKey) keyListItem {
 		s := k.PlanRenewalDate.UTC().Format("2006-01-02")
 		item.PlanRenewalDate = &s
 	}
+	item.MonthlyNoRenewal = keyMonthlyNoRenewal(string(k.Status), k.LastErrorHint, item.PlanRenewalDate)
 	return item
 }
 

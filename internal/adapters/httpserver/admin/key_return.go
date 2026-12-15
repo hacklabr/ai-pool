@@ -21,7 +21,24 @@ type keyReturnView struct {
 	Status        string
 	DisabledUntil *time.Time
 	NoPlan        bool
-	OutOfBand     bool
+	// MonthlyNoRenewal acende o aviso de cota mensal sem data de renovação
+	// (#72) embaaixo da data provisória — ver keyMonthlyNoRenewal.
+	MonthlyNoRenewal bool
+	OutOfBand        bool
+}
+
+// keyMonthlyNoRenewal diz se o cartão deve avisar que não há como calcular o
+// retorno da cota mensal da assinatura (#72): a chave está auto-desativada, a
+// última recusa foi mensal (dica gravada = marcador do domínio) e a data de
+// renovação do plano não está preenchida. A data persistida nessa chave é a
+// provisória de sempre (Retry-After/1h ou espera progressiva) — a leitura não
+// vê a mensal e, sem a âncora, não há data melhor. Serve ao DTO montado da
+// entidade (keyListItemFromDomain) e ao montado direto do SQL (listKeyItems);
+// planRenewalDate é o "YYYY-MM-DD" da listagem (nil = vazio).
+func keyMonthlyNoRenewal(status string, lastErrorHint, planRenewalDate *string) bool {
+	return status == string(domain.KeyStatusAutoDisabled) &&
+		lastErrorHint != nil && *lastErrorHint == domain.HintMonthlyNoRenewal &&
+		planRenewalDate == nil
 }
 
 // newKeyReturnView monta a área a partir do estado persistido e do desfecho
@@ -29,10 +46,11 @@ type keyReturnView struct {
 // demais classes de erro preservam a apresentação anterior.
 func newKeyReturnView(key keyListItem, outcomes domain.QuotaOutcomeView, outOfBand bool) keyReturnView {
 	vm := keyReturnView{
-		ID:            key.ID,
-		Status:        key.Status,
-		DisabledUntil: key.DisabledUntil,
-		OutOfBand:     outOfBand,
+		ID:               key.ID,
+		Status:           key.Status,
+		DisabledUntil:    key.DisabledUntil,
+		MonthlyNoRenewal: key.MonthlyNoRenewal,
+		OutOfBand:        outOfBand,
 	}
 	if outcomes != nil {
 		outcome, ok := outcomes.LastOutcome(domain.ID(key.ID))
@@ -42,8 +60,9 @@ func newKeyReturnView(key keyListItem, outcomes domain.QuotaOutcomeView, outOfBa
 }
 
 // setKeyReturnViews preenche os campos de apresentação das chaves da página.
-// A flag NoPlan fica também no item da listagem para tornar explícito o estado
-// usado pelo template; Return contém o view-model consumido pelo partial.
+// As flags NoPlan e MonthlyNoRenewal ficam também no item da listagem para
+// tornar explícito o estado usado pelo template; Return contém o view-model
+// consumido pelo partial.
 func (a *App) setKeyReturnViews(keys []keyListItem) {
 	for i := range keys {
 		vm := newKeyReturnView(keys[i], a.quotaOutcomeView, false)

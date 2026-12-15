@@ -417,6 +417,8 @@ func keyDisabledReasonLabel(reason domain.KeyDisabledReason) string {
 		return "nova tentativa agendada"
 	case domain.ReasonNoPlan:
 		return "sem plano de código ativo"
+	case domain.ReasonQuotaMonthly:
+		return "cota mensal da assinatura esgotada"
 	default:
 		return string(reason)
 	}

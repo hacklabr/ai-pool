@@ -187,6 +187,46 @@ func TestClassifyLimitLayer_Kimi(t *testing.T) {
 	}
 }
 
+// Textos REAIS das três janelas do Kimi (capturados no pool em 2026-12-15,
+// issue #72). Antes, semanal e 5h não casavam com nenhuma regra de
+// classifyKimi e viravam other — a semanal passava a ser corrigida pela
+// leitura como se fosse janela desconhecida, e a de 5h perdia a classe
+// "quota" no ClassifyErrorClass.
+const (
+	kimiMonthlyRealBody = `{"error":{"message":"You've reached your monthly usage limit for this billing cycle. Your quota will reset in the next cycle. Please wait for the next billing cycle to continue."}}`
+	kimiWeeklyRealBody  = `{"error":{"message":"You've reached your weekly (7-day) usage limit. Your quota will reset when the current 7-day window ends. You can retry later."}}`
+	kimi5hRealBody      = `{"error":{"message":"You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. You can retry later."}}`
+)
+
+// TestClassifyLimitLayer_Kimi_TextosReaisDasJanelas: os três textos reais
+// do Kimi viram a camada certa — mensal, semanal e 5h —, sem data parseável
+// (a mensagem não traz horário; a data vem da leitura ou da renovação do
+// plano). Vale para os dois slugs.
+func TestClassifyLimitLayer_Kimi_TextosReaisDasJanelas(t *testing.T) {
+	cases := []struct {
+		name      string
+		body      string
+		wantLayer string
+	}{
+		{"mensal (amostra real)", kimiMonthlyRealBody, LimitLayerMonthly},
+		{"semanal (amostra real)", kimiWeeklyRealBody, LimitLayerWeekly},
+		{"5h (amostra real)", kimi5hRealBody, LimitLayerWindow5h},
+	}
+	for _, slug := range []string{"kimi", "moonshot"} {
+		for _, tc := range cases {
+			t.Run(slug+"/"+tc.name, func(t *testing.T) {
+				layer, resetAt := ClassifyLimitLayer(slug, 429, tc.body)
+				if layer != tc.wantLayer {
+					t.Errorf("layer = %q, want %q", layer, tc.wantLayer)
+				}
+				if resetAt != nil {
+					t.Errorf("resetAt = %v, want nil (o texto não traz data)", resetAt)
+				}
+			})
+		}
+	}
+}
+
 func TestClassifyLimitLayer_UnknownProvider(t *testing.T) {
 	layer, resetAt := ClassifyLimitLayer("deepseek", 429, `rate limited, retry at 2026-08-13T19:00:00Z`)
 	if layer != LimitLayerOther {
@@ -268,6 +308,11 @@ func TestClassifyErrorClass(t *testing.T) {
 		{"429 sem corpo → rate_limit", 429, "deepseek", "", strPtr("rate_limit")},
 		{"429 Z.ai 1113 → quota", 429, "zai", `{"error":{"code":"1113"}}`, strPtr("quota")},
 		{"429 Kimi período → quota", 429, "kimi", `You've reached your usage limit for this period.`, strPtr("quota")},
+		// Textos reais das janelas semanal e 5h do Kimi (issue #72): antes
+		// viravam other → rate_limit; agora são janela de plano → quota.
+		{"429 Kimi semanal (texto real) → quota", 429, "kimi", kimiWeeklyRealBody, strPtr("quota")},
+		{"429 Kimi 5h (texto real) → quota", 429, "moonshot", kimi5hRealBody, strPtr("quota")},
+		{"429 Kimi mensal (texto real) → quota", 429, "kimi", kimiMonthlyRealBody, strPtr("quota")},
 		// Recusa de concorrência (issue #66): nunca auth — mesmo em 403.
 		{"403 Kimi concorrência → rate_limit (antes auth)", 403, "kimi", kimiConcurrencyBody, strPtr("rate_limit")},
 		{"429 Kimi concorrência → rate_limit", 429, "kimi", kimiConcurrencyBody, strPtr("rate_limit")},
