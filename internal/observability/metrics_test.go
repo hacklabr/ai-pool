@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/hacklabr/ai-pool/internal/domain"
 )
 
@@ -30,6 +32,9 @@ func TestMetrics_HelpersDoNotPanic(t *testing.T) {
 
 	IncFailoverAttempt("gemini")
 	IncFailoverAttempt("") // → "unknown"
+
+	IncKeyConcurrencyRefusal("kimi")
+	IncKeyConcurrencyRefusal("") // → "unknown"
 
 	AddTokens("deepseek", "deepseek-chat", "prompt", 100)
 	AddTokens("deepseek", "deepseek-chat", "completion", 50)
@@ -159,6 +164,55 @@ func TestMetrics_IncQuotaRead_SeriesFechadas(t *testing.T) {
 	}
 }
 
+// TestMetrics_IncKeyConcurrencyRefusal (RF-20): cada chamada conta UMA recusa
+// na série do provedor — inclusive a repetida dentro do resfriamento (a
+// auditoria é que é de borda); provider vazia vira "unknown". O valor é lido
+// do registry global (o DefaultRegisterer do promauto) — sem o testutil, que
+// adicionaria uma dependência nova ao módulo.
+func TestMetrics_IncKeyConcurrencyRefusal(t *testing.T) {
+	keyConcurrencyRefusalsTotal.Reset()
+	IncKeyConcurrencyRefusal("kimi")
+	IncKeyConcurrencyRefusal("kimi")
+	IncKeyConcurrencyRefusal("zai")
+	IncKeyConcurrencyRefusal("")
+
+	if got := gatherProviderCounter(t, "aipp_key_concurrency_refusals_total", "kimi"); got != 2 {
+		t.Errorf("aipp_key_concurrency_refusals_total{kimi} = %v, want 2 (toda recusa conta)", got)
+	}
+	if got := gatherProviderCounter(t, "aipp_key_concurrency_refusals_total", "zai"); got != 1 {
+		t.Errorf("aipp_key_concurrency_refusals_total{zai} = %v, want 1", got)
+	}
+	if !keyConcurrencyRefusalsTotal.DeleteLabelValues("unknown") {
+		t.Error("provider vazia deveria virar série {unknown}")
+	}
+	if keyConcurrencyRefusalsTotal.DeleteLabelValues("") {
+		t.Error("não deveria existir série com label vazia")
+	}
+}
+
+// gatherProviderCounter lê o valor do contador {provider=...} do registry
+// global. 0 se a série não existe.
+func gatherProviderCounter(t *testing.T, name, provider string) float64 {
+	t.Helper()
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "provider" && lp.GetValue() == provider {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return 0
+}
+
 // TestMetrics_Itoa testa o fallback de statusLabel para inteiros não cobertos
 // pelo switch (garante formato correto incluindo negativos).
 func TestMetrics_Itoa(t *testing.T) {
@@ -190,6 +244,7 @@ func TestMetrics_NamesStable(t *testing.T) {
 		"aipp_key_reactivations_total",
 		"aipp_quota_reads_total",
 		"aipp_quota_poll_disables_total",
+		"aipp_key_concurrency_refusals_total",
 	}
 	for _, name := range expected {
 		// Checa que o descritor foi criado (lookup direto no descritor).
@@ -227,6 +282,10 @@ func TestMetrics_NamesStable(t *testing.T) {
 			if quotaPollDisablesTotal == nil {
 				t.Errorf("metric %s is nil", name)
 			}
+		case "aipp_key_concurrency_refusals_total":
+			if keyConcurrencyRefusalsTotal == nil {
+				t.Errorf("metric %s is nil", name)
+			}
 		default:
 			t.Errorf("unknown metric name in test: %s", name)
 		}
@@ -234,7 +293,7 @@ func TestMetrics_NamesStable(t *testing.T) {
 
 	// Sanity: se este teste quebrar, ABORT — alguém renomeou métrica sem
 	// atualizar dashboards/alertas.
-	if len(expected) != 8 {
+	if len(expected) != 9 {
 		t.Fatalf("expected metric count drift: %d", len(expected))
 	}
 	_ = strings.TrimSpace // keep import (defensive)
