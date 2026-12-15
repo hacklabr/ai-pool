@@ -3,6 +3,7 @@ package domain
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 // =============================================================================
@@ -37,6 +38,17 @@ type KeyResolution struct {
 	// provedor; false = LRU/rotação → cache MISS/frio nesta chave). Usado para
 	// log "CONTEXT CACHE HIT/MISS" e header de resposta X-Context-Cache.
 	ViaAffinity bool
+	// Saturated indica que a chave escolhida está OCUPADA (recusa de
+	// concorrência do provedor ainda valendo — RF-21, issue #67). Em sessão
+	// nova só acontece com TODAS as utilizáveis ocupadas (o motor devolve a
+	// escolha do LRU mesmo assim, para o chain saber o provedor e esperar na
+	// fila "qualquer chave"); com afinidade reflete o estado da chave
+	// lembrada — a afinidade não migra, o chain espera nela.
+	Saturated bool
+	// ConcurrencyWaitCap é o teto de espera por vaga da chave (cópia de
+	// ProviderKey.ConcurrencyWaitCap; nil = teto global do chain). O chain
+	// não consulta o banco para saber quanto esperar.
+	ConcurrencyWaitCap *time.Duration
 }
 
 // KeyResolver escolhe uma chave para atender a requisição.

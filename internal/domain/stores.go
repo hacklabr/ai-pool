@@ -91,6 +91,97 @@ type AffinityStore interface {
 	Invalidate(ctx context.Context, userID ID, conversationKey string) error
 }
 
+// =============================================================================
+// Vaga por chave e fila de espera (RF-21, issue #67, ADR-0020).
+//
+// Os planos Z.ai GLM Coding e Kimi Code limitam quantas requisições ficam em
+// curso ao mesmo tempo na conta. O pool não configura esse número (é
+// desconhecido e volátil): a ocupação é REATIVA — o provedor recusa por
+// concorrência, o pool marca a chave como ocupada e obedece, contando em
+// memória as requisições em curso por chave para saber quando a vaga abre.
+// Requisição com afinidade espera a vaga NA PRÓPRIA chave (não migra: o cache
+// de contexto vale mais); sessão nova escolhe entre chaves não-ocupadas e, com
+// todas ocupadas, espera na fila "qualquer chave" do provedor. A espera tem
+// teto (por chave, default global) e, ao estourar, o cliente recebe a recusa
+// ORIGINAL do provedor. Tudo em memória — nenhuma chamada de rede ou banco
+// entra na escolha, na ocupação nem na espera (ADR-0004).
+// =============================================================================
+
+// SlotLimiter controla a ocupação de cada chave: requisições em curso,
+// saturação reativa e filas de espera. Implementação: routing.KeySlots (em
+// processo, 1 réplica — ADR-0001). Thread-safe.
+type SlotLimiter interface {
+	// Acquire registra a requisição como em curso na chave e devolve a função
+	// de liberação (chamar EXATAMENTE uma vez, em toda saída da tentativa —
+	// sucesso, erro, cancelamento, stream encerrado ou interrompido). Se a
+	// chave está ocupada, bloqueia até: (a) uma vaga abrir (liberação na
+	// chave), (b) a sondagem periódica, (c) o teto de espera waitCap (<= 0:
+	// não espera), ou (d) o contexto acabar. waited é quanto esperou.
+	//
+	// Erros: *WaitExhaustedError (errors.Is ErrKeyWaitExhausted) no teto —
+	// carrega a recusa original guardada da chave; ctx.Err() SEM wrap.
+	Acquire(ctx context.Context, keyID, providerID ID, waitCap time.Duration) (release func(), waited time.Duration, err error)
+
+	// MarkSaturated marca a chave como ocupada a partir de uma recusa de
+	// concorrência do provedor: level é o em-voo no momento da recusa (a
+	// ocupação termina quando cai abaixo dele), statusCode/body é a recusa
+	// ORIGINAL (corpo até 4 KB, guardado para o repasse ao estourar o teto)
+	// e hold é quanto tempo a ocupação vale sem sinal de vaga — também o
+	// intervalo da sondagem (<= 0: não ocupa, só registra). Devolve true
+	// quando a chave ENTROU em ocupação agora (borda, para a auditoria);
+	// recusa repetida dentro da ocupação só a prorroga.
+	MarkSaturated(keyID, providerID ID, level int, statusCode int, body []byte, hold time.Duration) bool
+
+	// IsSaturated reporta se a chave está ocupada agora — leitura para o
+	// motor (sessão nova fica longe dela) e para o painel.
+	IsSaturated(keyID ID) bool
+
+	// Inflight é o número de requisições em curso na chave.
+	Inflight(keyID ID) int
+
+	// Waiters é o número de requisições esperando vaga na fila da chave.
+	Waiters(keyID ID) int
+
+	// WaitAny espera uma vaga em qualquer chave do provedor (fila "qualquer
+	// chave", para sessão nova com todas ocupadas) até uma liberação, a
+	// re-resolução periódica, o teto waitCap (<= 0: não espera) ou o fim do
+	// contexto. Mesmos erros de Acquire (a recusa carregada no teto é a mais
+	// recente do provedor).
+	WaitAny(ctx context.Context, providerID ID, waitCap time.Duration) error
+}
+
+// KeyOccupancyView é a vista SOMENTE-LEITURA da ocupação das chaves, consumida
+// pelo painel admin (selo "ocupada", "N em curso · M na fila"). Satisfeita
+// pelo mesmo KeySlots do SlotLimiter; injetada por setter nil-safe.
+type KeyOccupancyView interface {
+	Inflight(keyID ID) int
+	IsSaturated(keyID ID) bool
+	Waiters(keyID ID) int
+}
+
+// ErrKeyWaitExhausted é devolvido por SlotLimiter.Acquire/WaitAny quando o
+// teto de espera estoura com a chave ainda ocupada. O erro concreto é
+// *WaitExhaustedError, que carrega a recusa original do provedor.
+var ErrKeyWaitExhausted = &sentinelError{"key wait cap exhausted"}
+
+// WaitExhaustedError é o erro do teto de espera: a chave continuou ocupada
+// até o fim do teto. Carrega a recusa ORIGINAL guardada para a chave (status
+// e corpo até 4 KB) para o chain repassá-la ao cliente — nunca um erro
+// inventado pelo pool, nunca migração (ADR-0020). errors.Is(err,
+// ErrKeyWaitExhausted) é true via Unwrap.
+type WaitExhaustedError struct {
+	KeyID      ID
+	StatusCode int
+	Body       []byte
+}
+
+func (e *WaitExhaustedError) Error() string {
+	return ErrKeyWaitExhausted.Error() + " (key still saturated)"
+}
+
+// Unwrap faz errors.Is(err, ErrKeyWaitExhausted) funcionar.
+func (e *WaitExhaustedError) Unwrap() error { return ErrKeyWaitExhausted }
+
 // ConversationKey deriva o conversationKey apropriado para uma requisição.
 // Esta função é utilitária (não interface) usada por quem orquestra afinidade.
 // ConversationID explícito tem prioridade sobre hash de prefixo.

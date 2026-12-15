@@ -143,8 +143,13 @@ type ProviderKey struct {
 	PlanName        *string    // ex.: "GLM Coding Lite"
 	PlanRenewalDate *time.Time // DATE no DB (âncora do ciclo semanal/mensal)
 	PlanQuotaTokens *int64     // denominador configurado pelo admin (tokens/ciclo)
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	// ConcurrencyWaitCap é o teto de espera por vaga DESTA chave (RF-21,
+	// issue #67): quanto tempo uma requisição espera a chave ocupada liberar
+	// antes de receber a recusa original do provedor. Nullable — nil = teto
+	// global (AIPP_KEY_WAIT_CAP, 5 min). Coluna concurrency_wait_cap_ms.
+	ConcurrencyWaitCap *time.Duration
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
 }
 
 // KeyStatus reflete a máquina de estados da chave (spec §3.2.4).

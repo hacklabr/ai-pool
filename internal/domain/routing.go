@@ -16,7 +16,7 @@ import (
 //   - OnKeySucceeded: callback após uso bem-sucedido (atualiza afinidade).
 //   - OnKeyFailed: callback após erro classificado (auto-disable + stores).
 //   - OnKeyConcurrencyRefused: callback após recusa por limite de requisições
-//     simultâneas (resfriamento curto; não é erro da chave).
+//     simultâneas (marca a chave como ocupada; não é erro da chave).
 //
 // O FailoverChain (orquestrador stateful) usa estas portas; o proxy.Server
 // delega para o FailoverChain ao invés de chamar KeyResolver diretamente.
@@ -70,8 +70,9 @@ type RoutingEngine interface {
 	// resposta é uma recusa por limite de requisições simultâneas
 	// (routing.IsConcurrencyRefusal: 403/429 cujo corpo pede que as
 	// requisições em curso terminem). Não é erro da chave: NÃO alimenta o
-	// AutoDisableManager. O engine marca um resfriamento curto — sessões novas
-	// preferem outras chaves até expirar; a afinidade não é afetada.
+	// AutoDisableManager. O engine marca a chave como OCUPADA no SlotLimiter
+	// (RF-21, issue #67; é também o resfriamento curto da #66) — sessões novas
+	// ficam longe dela até a vaga abrir; a afinidade não é afetada.
 	OnKeyConcurrencyRefused(ctx context.Context, orgID OrganizationID, keyID ID, providerID ID, providerSlug string, statusCode int, errBody []byte) error
 }
 
