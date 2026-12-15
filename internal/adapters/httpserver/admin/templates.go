@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -251,6 +252,11 @@ func templateFuncMap() template.FuncMap {
 		},
 		// fmtNumber formata inteiros com separador de milhar (pt-BR usa ponto).
 		"fmtNumber": groupThousands,
+		// msToMinutes exibe um teto de espera por vaga (milissegundos, *int64
+		// ou int) em MINUTOS — a unidade do campo "Espera máxima por vaga" do
+		// painel (RF-21, #67). Arredonda para o minuto mais próximo (mínimo 1);
+		// nil/vazio → "" (o campo fica em branco = padrão).
+		"msToMinutes": msToMinutes,
 		// fmtMTokens exibe uma contagem de tokens em MILHÕES ("MTokens") —
 		// unidade de exibição dos KPIs, tabelas e eixos dos painéis de uso.
 		// O valor exato continua disponível via fmtNumber (atributo title).
@@ -414,6 +420,36 @@ func keyDisabledReasonLabel(reason domain.KeyDisabledReason) string {
 	default:
 		return string(reason)
 	}
+}
+
+// msToMinutes exibe um teto de espera por vaga, dado em milissegundos
+// (*int64 do DTO da lista, int64 ou int), em minutos inteiros — a unidade do
+// campo "Espera máxima por vaga" do painel (RF-21, #67). Arredonda para o
+// minuto mais próximo com mínimo de 1 (um teto de 30 s aparece como 1 min);
+// nil, zero ou negativo → "" (campo em branco = padrão global).
+func msToMinutes(v any) string {
+	var ms int64
+	switch x := v.(type) {
+	case *int64:
+		if x == nil {
+			return ""
+		}
+		ms = *x
+	case int64:
+		ms = x
+	case int:
+		ms = int64(x)
+	default:
+		return ""
+	}
+	if ms <= 0 {
+		return ""
+	}
+	minutes := (ms + 30_000) / 60_000
+	if minutes < 1 {
+		minutes = 1
+	}
+	return strconv.FormatInt(minutes, 10)
 }
 
 // groupThousands formata um inteiro com separador de milhar pt-BR (ponto),

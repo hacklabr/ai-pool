@@ -37,6 +37,8 @@
       <span class="c-key-legend__item"><span class="c-status-badge c-status-badge--success">Ativa</span><span>no pool, candidata a LRU.</span></span>
       <span class="c-key-legend__item"><span class="c-status-badge c-status-badge--neutral">Manual</span><span>admin desativou; só admin reativa.</span></span>
       <span class="c-key-legend__item"><span class="c-status-badge c-status-badge--warning">Auto-desativada</span><span>sistema desativou; reativa na data agendada — ou o admin desativa de vez.</span></span>
+      {{/* Ocupada (RF-21): não é um status — é a chave no limite de requisições simultâneas do provedor, com fila de espera por vaga. */}}
+      <span class="c-key-legend__item"><span class="c-status-badge c-status-badge--warning">Ocupada</span><span>no limite de requisições simultâneas do provedor; quem chega espera numa fila por vaga.</span></span>
     </div>
   </div>
 
@@ -48,6 +50,8 @@
                auto-desativada — a data de retorno em destaque. */}}
           <div class="c-key-row__head">
             <span class="c-key-row__label">{{$k.Label}}</span>
+            {{/* Selo "ocupada" (RF-21): recusa de concorrência do provedor valendo — tom de alerta, como "subutilizada". */}}
+            {{if $k.Saturated}}<span class="c-status-badge c-status-badge--warning">ocupada</span>{{end}}
             <span class="c-key-row__provider">{{providerSlug $k.ProviderID $c.Providers}} · created {{fmtTimeRel $k.CreatedAt}}</span>
           </div>
           {{template "partials/key_return.html" $k.Return}}
@@ -86,6 +90,10 @@
           <div class="c-key-row__foot">
             {{if $k.DisabledReason}}
               <div class="c-key-row__meta u-text-muted">motivo: {{keyDisabledReasonLabel $k.DisabledReason}}{{if gt $k.ErrorCount 0}} · {{$k.ErrorCount}} erros{{end}}</div>{{/* (#60 B) */}}
+            {{end}}
+            {{/* Ocupação (RF-21): "N em curso · M na fila" quando há algo em curso ou esperando vaga. */}}
+            {{if $k.Occupancy}}
+              <div class="c-key-row__meta u-text-muted">{{$k.Occupancy}}</div>
             {{end}}
             <div class="c-key-row__actions">
               <button class="c-button c-button--ghost c-button--sm"
@@ -292,6 +300,15 @@
         <label for="edit-key-plan-quota-{{$k.ID}}">Cota do plano em tokens (opcional)</label>
         <input id="edit-key-plan-quota-{{$k.ID}}" name="plan_quota_tokens" type="number" min="1" step="1"
                value="{{if $k.PlanQuotaTokens}}{{$k.PlanQuotaTokens}}{{end}}">
+      </div>
+      {{/* Teto de espera por vaga (RF-21, #67): em minutos; vazio = padrão global
+           (AIPP_KEY_WAIT_CAP). O form envia concurrency_wait_cap_min; a API também
+           aceita concurrency_wait_cap_ms. */}}
+      <div class="c-form-field">
+        <label for="edit-key-wait-cap-{{$k.ID}}">Espera máxima por vaga (minutos, opcional)</label>
+        <input id="edit-key-wait-cap-{{$k.ID}}" name="concurrency_wait_cap_min" type="number" min="1" step="1"
+               value="{{msToMinutes $k.ConcurrencyWaitCapMS}}">
+        <p class="c-form-field__hint">Quanto tempo uma requisição espera esta chave liberar vaga quando o provedor recusa por limite de requisições simultâneas. Vazio = padrão do pool.</p>
       </div>
       <div class="c-modal__footer">
         <button type="button" class="c-button c-button--ghost" @click="$store.modals.close()">Cancelar</button>

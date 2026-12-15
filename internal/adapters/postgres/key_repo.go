@@ -65,7 +65,7 @@ func (r *KeyRepo) GetByID(ctx context.Context, orgID domain.OrganizationID, id d
 		       status, disabled_reason, disabled_at, disabled_until, error_count,
 		       consecutive_errors, last_error_at, last_error_hint, last_used_at,
 		       user_agent_override, plan_name, plan_renewal_date, plan_quota_tokens,
-		       created_at, updated_at
+		       concurrency_wait_cap_ms, created_at, updated_at
 		FROM provider_keys
 		WHERE organization_id = $1 AND id = $2`
 	row := r.pool.QueryRow(ctx, q, int64(orgID), int64(id))
@@ -95,7 +95,7 @@ func (r *KeyRepo) ListUsableByProvider(ctx context.Context, orgID domain.Organiz
 		       status, disabled_reason, disabled_at, disabled_until, error_count,
 		       consecutive_errors, last_error_at, last_error_hint, last_used_at,
 		       user_agent_override, plan_name, plan_renewal_date, plan_quota_tokens,
-		       created_at, updated_at
+		       concurrency_wait_cap_ms, created_at, updated_at
 		FROM provider_keys
 		WHERE organization_id = $1 AND provider_id = $2 AND status = 'enabled'
 		ORDER BY last_used_at NULLS FIRST`
@@ -433,7 +433,7 @@ func (r *KeyRepo) ListAll(ctx context.Context, orgID domain.OrganizationID) ([]d
 		       status, disabled_reason, disabled_at, disabled_until, error_count,
 		       consecutive_errors, last_error_at, last_error_hint, last_used_at,
 		       user_agent_override, plan_name, plan_renewal_date, plan_quota_tokens,
-		       created_at, updated_at
+		       concurrency_wait_cap_ms, created_at, updated_at
 		FROM provider_keys
 		WHERE organization_id = $1
 		ORDER BY provider_id, label`
@@ -455,8 +455,8 @@ func (r *KeyRepo) ListAll(ctx context.Context, orgID domain.OrganizationID) ([]d
 }
 
 // UpdateMetadata altera os metadados editáveis de uma chave: rótulo,
-// user_agent_override e os campos de plano (issue #19). O valor cifrado NÃO é
-// alterado por este método.
+// user_agent_override, os campos de plano (issue #19) e o teto de espera por
+// vaga (issue #67). O valor cifrado NÃO é alterado por este método.
 //
 // Semântica dos campos opcionais: nil/zero significam NULL (o form admin
 // envia todos os campos; vazio → limpa o campo no DB).
@@ -469,6 +469,7 @@ func (r *KeyRepo) UpdateMetadata(
 	planName *string,
 	planRenewalDate *time.Time,
 	planQuotaTokens *int64,
+	concurrencyWaitCap *time.Duration,
 ) error {
 	const q = `
 		UPDATE provider_keys
@@ -477,12 +478,14 @@ func (r *KeyRepo) UpdateMetadata(
 		    plan_name = $5,
 		    plan_renewal_date = $6,
 		    plan_quota_tokens = $7,
+		    concurrency_wait_cap_ms = $8,
 		    updated_at = now()
 		WHERE organization_id = $1 AND id = $2`
 	tag, err := r.pool.Exec(ctx, q,
 		int64(orgID), int64(keyID), label,
 		ptrToText(uaOverride),
 		ptrToText(planName), ptrToDate(planRenewalDate), ptrToInt8(planQuotaTokens),
+		waitCapToInt4(concurrencyWaitCap),
 	)
 	if err != nil {
 		return fmt.Errorf("KeyRepo.UpdateMetadata: %w", err)
@@ -524,12 +527,13 @@ func scanKey(row pgx.Row) (*domain.ProviderKey, error) {
 		planName        pgtype.Text
 		planRenewalDate pgtype.Date
 		planQuotaTokens pgtype.Int8
+		waitCapMs       pgtype.Int4
 	)
 	err := row.Scan(
 		&k.ID, &providerID, &orgID, &k.Label, &encValue, &k.EncryptionKeyID,
 		&status, &disabledReason, &disabledAtT, &disabledUntilT, &k.ErrorCount,
 		&k.ConsecutiveErrors, &lastErrorAtT, &lastErrorHint, &lastUsedT,
-		&uaOverride, &planName, &planRenewalDate, &planQuotaTokens,
+		&uaOverride, &planName, &planRenewalDate, &planQuotaTokens, &waitCapMs,
 		&k.CreatedAt, &k.UpdatedAt,
 	)
 	if err != nil {
@@ -555,7 +559,27 @@ func scanKey(row pgx.Row) (*domain.ProviderKey, error) {
 		v := planQuotaTokens.Int64
 		k.PlanQuotaTokens = &v
 	}
+	// Teto de espera por vaga (issue #67): INTEGER em milissegundos.
+	if waitCapMs.Valid && waitCapMs.Int32 > 0 {
+		v := time.Duration(waitCapMs.Int32) * time.Millisecond
+		k.ConcurrencyWaitCap = &v
+	}
 	return &k, nil
+}
+
+// waitCapToInt4 converte o teto de espera por vaga (*time.Duration) para a
+// coluna em milissegundos (pgtype.Int4; Valid=false se nil ou não positivo —
+// NULL = teto global). Arredonda para cima para nunca encurtar a espera
+// configurada; clamp em 2^31-1 ms (~24 dias) previne overflow (gosec G115).
+func waitCapToInt4(d *time.Duration) pgtype.Int4 {
+	if d == nil || *d <= 0 {
+		return pgtype.Int4{Valid: false}
+	}
+	ms := (*d + time.Millisecond - 1) / time.Millisecond
+	if ms > 1<<31-1 {
+		ms = 1<<31 - 1
+	}
+	return pgtype.Int4{Int32: int32(ms), Valid: true}
 }
 
 // TouchLastUsedBatch atualiza last_used_at para um conjunto de chaves em UMA

@@ -157,10 +157,23 @@ type keyListItem struct {
 	LastUsedAt        *time.Time `json:"last_used_at,omitempty"`
 	UserAgentOverride *string    `json:"user_agent_override,omitempty"`
 	// Campos de plano (issue #19, RF-01). PlanRenewalDate é YYYY-MM-DD (DATE).
-	PlanName        *string   `json:"plan_name,omitempty"`
-	PlanRenewalDate *string   `json:"plan_renewal_date,omitempty"`
-	PlanQuotaTokens *int64    `json:"plan_quota_tokens,omitempty"`
-	CreatedAt       time.Time `json:"created_at"`
+	PlanName        *string `json:"plan_name,omitempty"`
+	PlanRenewalDate *string `json:"plan_renewal_date,omitempty"`
+	PlanQuotaTokens *int64  `json:"plan_quota_tokens,omitempty"`
+	// ConcurrencyWaitCapMS é o teto de espera por vaga da chave em
+	// milissegundos (issue #67); NULL no DB = teto global = ausente aqui.
+	ConcurrencyWaitCapMS *int64 `json:"concurrency_wait_cap_ms,omitempty"`
+	// Ocupação da chave (RF-21, #67), lida da KeyOccupancyView: requisições
+	// em curso, se está ocupada (recusa de concorrência valendo) e quantas
+	// esperam vaga. Sem a view injetada ficam em zero — e, com omitempty,
+	// ausentes do JSON (nunca 500).
+	Inflight  int       `json:"inflight,omitempty"`
+	Saturated bool      `json:"saturated,omitempty"`
+	Waiters   int       `json:"waiters,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	// Occupancy é o texto do rodapé do cartão ("2 em curso · 1 na fila"),
+	// montado a partir dos campos acima; vazio quando nada em curso.
+	Occupancy string `json:"-"`
 	// Campos somente da página: o desfecho no_plan e a área de retorno já
 	// construída não fazem parte do payload JSON da API de chaves.
 	NoPlan bool          `json:"-"`
@@ -194,17 +207,31 @@ func (a *App) handleAdminListKeys(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusUnauthorized, "unauthenticated", "session required")
 		return
 	}
-	rows, err := a.pool.Query(r.Context(), `
-		SELECT id, provider_id, label, status, disabled_reason, disabled_until,
-		       error_count, last_used_at, user_agent_override,
-		       plan_name, TO_CHAR(plan_renewal_date, 'YYYY-MM-DD'), plan_quota_tokens,
-		       created_at
-		FROM provider_keys
-		WHERE organization_id = $1
-		ORDER BY provider_id, label`, sess.OrgID)
+	out, err := a.listKeyItems(r.Context(), domain.OrganizationID(sess.OrgID))
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "internal", "could not list keys")
 		return
+	}
+	// Ocupação (RF-21): em curso, ocupada e fila por chave — só com a view
+	// injetada; sem ela os campos ficam ausentes, nunca 500.
+	a.applyKeyOccupancy(out)
+	writeJSON(w, http.StatusOK, map[string]any{"keys": out})
+}
+
+// listKeyItems carrega a lista de chaves da organização (todas, inclusive as
+// desabilitadas) no DTO da API e da página — a MESMA consulta nos dois
+// lugares, para o teto de espera por vaga (#67) não divergir entre eles.
+func (a *App) listKeyItems(ctx context.Context, orgID domain.OrganizationID) ([]keyListItem, error) {
+	rows, err := a.pool.Query(ctx, `
+		SELECT id, provider_id, label, status, disabled_reason, disabled_until,
+		       error_count, last_used_at, user_agent_override,
+		       plan_name, TO_CHAR(plan_renewal_date, 'YYYY-MM-DD'), plan_quota_tokens,
+		       concurrency_wait_cap_ms, created_at
+		FROM provider_keys
+		WHERE organization_id = $1
+		ORDER BY provider_id, label`, int64(orgID))
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -212,21 +239,21 @@ func (a *App) handleAdminListKeys(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var k keyListItem
 		var disabledReason, uaOverride, planName, planRenewal *string
-		var planQuota *int64
+		var planQuota, waitCap *int64
 		if err := rows.Scan(&k.ID, &k.ProviderID, &k.Label, &k.Status, &disabledReason,
 			&k.DisabledUntil, &k.ErrorCount, &k.LastUsedAt, &uaOverride,
-			&planName, &planRenewal, &planQuota, &k.CreatedAt); err != nil {
-			writeAPIError(w, http.StatusInternalServerError, "internal", "scan error")
-			return
+			&planName, &planRenewal, &planQuota, &waitCap, &k.CreatedAt); err != nil {
+			return nil, err
 		}
 		k.DisabledReason = disabledReason
 		k.UserAgentOverride = uaOverride
 		k.PlanName = planName
 		k.PlanRenewalDate = planRenewal
 		k.PlanQuotaTokens = planQuota
+		k.ConcurrencyWaitCapMS = waitCap
 		out = append(out, k)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"keys": out})
+	return out, rows.Err()
 }
 
 // parsePlanFields valida e converte os campos de plano do payload admin
@@ -675,6 +702,13 @@ type updateKeyRequest struct {
 	PlanName        string  `json:"plan_name"`
 	PlanRenewalDate *string `json:"plan_renewal_date,omitempty"` // YYYY-MM-DD
 	PlanQuotaTokens *int64  `json:"plan_quota_tokens,omitempty"`
+	// Teto de espera por vaga (issue #67). ConcurrencyWaitCapMS é o campo da
+	// API (milissegundos); ConcurrencyWaitCapMin é o do formulário HTMX do
+	// painel ("Espera máxima por vaga (minutos)") — o form só envia strings, e
+	// minutos é a unidade que o admin enxerga. Presente, o minutos vence.
+	// Ausente/vazio/0 → NULL (teto global).
+	ConcurrencyWaitCapMS  *int64 `json:"concurrency_wait_cap_ms,omitempty"`
+	ConcurrencyWaitCapMin *int64 `json:"concurrency_wait_cap_min,omitempty"`
 }
 
 func keyFromPath(r *http.Request) (int64, bool) {
@@ -724,6 +758,10 @@ func keyListItemFromDomain(k *domain.ProviderKey) keyListItem {
 		PlanQuotaTokens:   k.PlanQuotaTokens,
 		CreatedAt:         k.CreatedAt,
 	}
+	if k.ConcurrencyWaitCap != nil && *k.ConcurrencyWaitCap > 0 {
+		ms := int64((*k.ConcurrencyWaitCap + time.Millisecond - 1) / time.Millisecond)
+		item.ConcurrencyWaitCapMS = &ms
+	}
 	if k.PlanRenewalDate != nil {
 		s := k.PlanRenewalDate.UTC().Format("2006-01-02")
 		item.PlanRenewalDate = &s
@@ -761,8 +799,13 @@ func (a *App) handleAdminUpdateKey(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "bad_request", planErr)
 		return
 	}
+	waitCap, waitCapErr := parseConcurrencyWaitCap(req.ConcurrencyWaitCapMS, req.ConcurrencyWaitCapMin)
+	if waitCapErr != "" {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", waitCapErr)
+		return
+	}
 	if err := a.keyRepo.UpdateMetadata(r.Context(), domain.OrganizationID(sess.OrgID), domain.ID(id),
-		label, req.UserAgentOverride, planName, planRenewal, planQuota); err != nil {
+		label, req.UserAgentOverride, planName, planRenewal, planQuota, waitCap); err != nil {
 		if errors.Is(err, postgres.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "not_found", "key not found")
 			return

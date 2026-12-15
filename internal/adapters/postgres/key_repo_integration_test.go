@@ -291,3 +291,128 @@ func TestKeyRepo_ListToReactivate_SkipsManualDisabled(t *testing.T) {
 		t.Errorf("auto-futura = %+v, want auto_disabled com a data futura preservada", r)
 	}
 }
+
+// TestKeyRepo_ConcurrencyWaitCap (RF-21, #67): o teto de espera por vaga por
+// chave grava em concurrency_wait_cap_ms (arredondado para cima em
+// milissegundos; nil → NULL = teto global) e volta em GetByID,
+// ListUsableByProvider e ListAll como *time.Duration; o CHECK da coluna
+// recusa valor não positivo direto em SQL. Mesmo padrão dos testes de
+// integração: requer AIPP_TEST_DB apontando para um PostgreSQL descartável.
+func TestKeyRepo_ConcurrencyWaitCap(t *testing.T) {
+	dsn := os.Getenv("AIPP_TEST_DB")
+	if dsn == "" {
+		t.Skip("AIPP_TEST_DB não definido; pulando teste de integração")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if err := execRaw(ctx, dsn, `DROP SCHEMA public CASCADE; CREATE SCHEMA public;`); err != nil {
+		t.Fatalf("setup drop: %v", err)
+	}
+	if err := RunMigrations(ctx, dsn, migrations.FS); err != nil {
+		t.Fatalf("run migrations: %v", err)
+	}
+
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool: %v", err)
+	}
+	defer pool.Close()
+
+	const orgID = domain.OrganizationID(1)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO providers (organization_id, name, slug, base_url)
+		VALUES ($1, 'Kimi', 'kimi', 'https://api.moonshot.cn/v1')`, int64(orgID)); err != nil {
+		t.Fatalf("insert provider: %v", err)
+	}
+	var provID int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM providers WHERE slug = 'kimi'`).Scan(&provID); err != nil {
+		t.Fatalf("select provider: %v", err)
+	}
+
+	repo := NewKeyRepo(pool)
+	id, err := repo.Create(ctx, &domain.ProviderKey{
+		ProviderID: domain.ID(provID), OrgID: orgID, Label: "com teto",
+		EncryptedValue: []byte("cifrado"), Status: domain.KeyStatusEnabled,
+	})
+	if err != nil {
+		t.Fatalf("create key: %v", err)
+	}
+
+	// As três leituras que carregam a coluna.
+	loads := map[string]func() (*domain.ProviderKey, error){
+		"GetByID": func() (*domain.ProviderKey, error) { return repo.GetByID(ctx, orgID, id) },
+		"ListUsableByProvider": func() (*domain.ProviderKey, error) {
+			keys, err := repo.ListUsableByProvider(ctx, orgID, domain.ID(provID))
+			return firstKey(t, keys, err)
+		},
+		"ListAll": func() (*domain.ProviderKey, error) {
+			keys, err := repo.ListAll(ctx, orgID)
+			return firstKey(t, keys, err)
+		},
+	}
+
+	// Sem teto gravado (update completo com nil): NULL nas três leituras.
+	if err := repo.UpdateMetadata(ctx, orgID, id, "com teto", nil, nil, nil, nil, nil); err != nil {
+		t.Fatalf("UpdateMetadata (nil): %v", err)
+	}
+	for name, load := range loads {
+		k, err := load()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if k.ConcurrencyWaitCap != nil {
+			t.Errorf("%s: ConcurrencyWaitCap = %v, want nil (NULL = teto global)", name, *k.ConcurrencyWaitCap)
+		}
+	}
+
+	// Teto de 90 s: 90000 ms na coluna; 90 s nas três leituras.
+	cap := 90 * time.Second
+	if err := repo.UpdateMetadata(ctx, orgID, id, "com teto", nil, nil, nil, nil, &cap); err != nil {
+		t.Fatalf("UpdateMetadata (90s): %v", err)
+	}
+	var rawMS int64
+	var isNull bool
+	if err := pool.QueryRow(ctx, `SELECT concurrency_wait_cap_ms, concurrency_wait_cap_ms IS NULL FROM provider_keys WHERE id = $1`, int64(id)).
+		Scan(&rawMS, &isNull); err != nil {
+		t.Fatalf("select column: %v", err)
+	}
+	if isNull || rawMS != 90000 {
+		t.Errorf("coluna = %d (null=%v), want 90000", rawMS, isNull)
+	}
+	for name, load := range loads {
+		k, err := load()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if k.ConcurrencyWaitCap == nil || *k.ConcurrencyWaitCap != 90*time.Second {
+			t.Errorf("%s: ConcurrencyWaitCap = %v, want 90s", name, k.ConcurrencyWaitCap)
+		}
+	}
+
+	// Limpa de volta para NULL (update completo com nil).
+	if err := repo.UpdateMetadata(ctx, orgID, id, "com teto", nil, nil, nil, nil, nil); err != nil {
+		t.Fatalf("UpdateMetadata (limpa): %v", err)
+	}
+	if k, err := repo.GetByID(ctx, orgID, id); err != nil || k.ConcurrencyWaitCap != nil {
+		t.Errorf("GetByID após limpar = (%v, %v), want teto nil", k, err)
+	}
+
+	// O CHECK recusa valor não positivo direto em SQL.
+	if _, err := pool.Exec(ctx, `UPDATE provider_keys SET concurrency_wait_cap_ms = 0 WHERE id = $1`, int64(id)); err == nil {
+		t.Error("UPDATE com concurrency_wait_cap_ms = 0 deveria violar o CHECK (> 0)")
+	}
+}
+
+// firstKey devolve a primeira chave da lista (ou erro se vazia).
+func firstKey(t *testing.T, keys []domain.ProviderKey, err error) (*domain.ProviderKey, error) {
+	t.Helper()
+	if err != nil {
+		return nil, err
+	}
+	if len(keys) == 0 {
+		return nil, errors.New("lista de chaves vazia")
+	}
+	return &keys[0], nil
+}

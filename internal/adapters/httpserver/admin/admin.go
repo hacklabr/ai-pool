@@ -41,7 +41,7 @@ type keyStore interface {
 	Create(ctx context.Context, k *domain.ProviderKey) (domain.ID, error)
 	GetByID(ctx context.Context, orgID domain.OrganizationID, id domain.ID) (*domain.ProviderKey, error)
 	ListAll(ctx context.Context, orgID domain.OrganizationID) ([]domain.ProviderKey, error)
-	UpdateMetadata(ctx context.Context, orgID domain.OrganizationID, keyID domain.ID, label string, uaOverride, planName *string, planRenewalDate *time.Time, planQuotaTokens *int64) error
+	UpdateMetadata(ctx context.Context, orgID domain.OrganizationID, keyID domain.ID, label string, uaOverride, planName *string, planRenewalDate *time.Time, planQuotaTokens *int64, concurrencyWaitCap *time.Duration) error
 	Delete(ctx context.Context, orgID domain.OrganizationID, keyID domain.ID) error
 	TransitionToManualDisabled(ctx context.Context, orgID domain.OrganizationID, keyID domain.ID) error
 }
@@ -141,6 +141,12 @@ type App struct {
 	// a transição segue sem notificar, como antes — a chave sai do pool só
 	// na próxima reconstrução. Injetado via SetKeyPoolNotifier.
 	keyPoolNotifier keyPoolNotifier
+	// keyOccupancyView lê a ocupação de cada chave (em curso, ocupada, na
+	// fila) para o selo "ocupada" e o rodapé do cartão (RF-21, #67). Deve
+	// ser a MESMA instância do KeySlots do routing. nil-safe: sem a view, os
+	// campos ficam ausentes da lista e o cartão não mostra ocupação — nunca
+	// 500. Injetada via SetKeyOccupancyView.
+	keyOccupancyView domain.KeyOccupancyView
 	// logger registra avisos best-effort dos handlers (ex.: falha ao
 	// notificar o LRU). nil-safe: sem logger, nada é registrado — nunca cai
 	// para slog.Default(), que não passa pelo SanitizingHandler do main.
@@ -267,6 +273,14 @@ func (a *App) SetQuotaOutcomeView(v domain.QuotaOutcomeView) {
 // desativa a chave sem notificar — nada quebra.
 func (a *App) SetKeyPoolNotifier(n keyPoolNotifier) {
 	a.keyPoolNotifier = n
+}
+
+// SetKeyOccupancyView injeta a vista de ocupação das chaves (RF-21, #67):
+// em-voo, ocupação e fila, lidos do MESMO KeySlots do routing engine. Nil-
+// safe: sem a view, a lista de chaves omite inflight/saturated/waiters e o
+// painel não mostra o selo "ocupada" — nada quebra.
+func (a *App) SetKeyOccupancyView(v domain.KeyOccupancyView) {
+	a.keyOccupancyView = v
 }
 
 // SetLogger injeta o logger do main para os avisos best-effort dos handlers

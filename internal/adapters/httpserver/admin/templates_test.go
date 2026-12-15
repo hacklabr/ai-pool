@@ -368,7 +368,9 @@ func keyRowHTML(t *testing.T, out string, keyID int64) string {
 		t.Fatalf("cartão da chave %d ausente no HTML", keyID)
 	}
 	rest := out[start+len(marker):]
-	end := strings.Index(rest, `id="key-row-"`)
+	// O marcador do próximo cartão é `id="key-row-<id>"`: casa pelo prefixo
+	// sem a fecha, senão o ID nunca casa e o cartão vira a página inteira.
+	end := strings.Index(rest, `id="key-row-`)
 	if i := strings.Index(rest, `<div class="c-modal"`); i >= 0 && (end < 0 || i < end) {
 		end = i
 	}
