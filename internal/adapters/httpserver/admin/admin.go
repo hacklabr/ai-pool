@@ -19,13 +19,54 @@
 package admin
 
 import (
+	"context"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/hacklabr/ai-pool/internal/adapters/postgres"
 	"github.com/hacklabr/ai-pool/internal/domain"
 	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// keyStore é a porta de persistência de chaves consumida pelos handlers admin
+// (cadastro, edição, teste e transições de estado). Satisfeita por
+// *postgres.KeyRepo; os handlers dependem só desta interface, o que permite
+// testá-los com fakes, sem banco.
+type keyStore interface {
+	keyReactivator
+	keyTestStatusWriter
+	Create(ctx context.Context, k *domain.ProviderKey) (domain.ID, error)
+	GetByID(ctx context.Context, orgID domain.OrganizationID, id domain.ID) (*domain.ProviderKey, error)
+	ListAll(ctx context.Context, orgID domain.OrganizationID) ([]domain.ProviderKey, error)
+	UpdateMetadata(ctx context.Context, orgID domain.OrganizationID, keyID domain.ID, label string, uaOverride, planName *string, planRenewalDate *time.Time, planQuotaTokens *int64) error
+	Delete(ctx context.Context, orgID domain.OrganizationID, keyID domain.ID) error
+	TransitionToManualDisabled(ctx context.Context, orgID domain.OrganizationID, keyID domain.ID) error
+}
+
+// auditStore é a porta de auditoria consumida pelos handlers admin: append
+// best-effort dos eventos e listagem paginada da tela de auditoria.
+// Satisfeita por *postgres.AuditRepo.
+type auditStore interface {
+	Append(ctx context.Context, e postgres.AuditEntry) error
+	List(ctx context.Context, orgID int64, filter postgres.AuditFilter, limit, offset int) ([]postgres.AuditLogEntry, int, error)
+}
+
+// keyPoolNotifier é a porta mínima para tirar uma chave das candidatas do LRU
+// quando ela sai do pool por decisão do admin (RF-22). Satisfeita pelo LRU em
+// memória do routing engine — toda domain.LRUStore serve; o main injeta a
+// MESMA instância do engine via SetKeyPoolNotifier.
+type keyPoolNotifier interface {
+	OnKeyDisabled(ctx context.Context, keyID domain.ID) error
+}
+
+// Compile-time: os adapters concretos satisfazem as ports do App.
+var (
+	_ keyStore        = (*postgres.KeyRepo)(nil)
+	_ auditStore      = (*postgres.AuditRepo)(nil)
+	_ keyPoolNotifier = (domain.LRUStore)(nil)
 )
 
 // App carrega todas as dependências da admin/UI via struct (DI explícita).
@@ -38,12 +79,12 @@ type App struct {
 	userRepo     *postgres.UserRepo
 	tokenRepo    *postgres.TokenRepo
 	providerRepo *postgres.ProviderRepo
-	keyRepo      *postgres.KeyRepo
+	keyRepo      keyStore
 	// usageRepo e auditRepo expõem leituras para o Dashboard e a tela de
 	// Auditoria. São nil-safe: se não inicializados (ex.: testes sem DB),
 	// os handlers retornam 503 graceful em vez de nil-panic.
 	usageRepo *postgres.UsageLogRepo
-	auditRepo *postgres.AuditRepo
+	auditRepo auditStore
 	// renderer renderiza templates HTML. Inicializado em SetTemplates().
 	// Se nil (ex.: testes), handlers HTML respondem 503.
 	renderer *templateRenderer
@@ -89,6 +130,15 @@ type App struct {
 	// injetados via SetUnderutilizationThresholds a partir da config.
 	underutilizationThresholdPct float64
 	underutilizationDays         int
+	// keyPoolNotifier tira uma chave das candidatas do LRU quando o admin a
+	// desativa manualmente (RF-22, #68). nil-safe: sem notificador injetado,
+	// a transição segue sem notificar, como antes — a chave sai do pool só
+	// na próxima reconstrução. Injetado via SetKeyPoolNotifier.
+	keyPoolNotifier keyPoolNotifier
+	// logger registra avisos best-effort dos handlers (ex.: falha ao
+	// notificar o LRU). nil-safe: sem logger, nada é registrado — nunca cai
+	// para slog.Default(), que não passa pelo SanitizingHandler do main.
+	logger *slog.Logger
 }
 
 // cookieConfig parametriza flags dos cookies de sessão/CSRF.
@@ -196,6 +246,21 @@ func (a *App) SetModelSyncRunner(r ModelSyncRunner) {
 // trecho exibe "leitura de cota não configurada".
 func (a *App) SetKeyQuotaService(s KeyQuotaService) {
 	a.keyQuotaService = s
+}
+
+// SetKeyPoolNotifier injeta o notificador que tira uma chave das candidatas
+// do LRU no disable manual (RF-22, #68). Deve ser a MESMA store em memória do
+// routing engine (domain.LRUStore). Nil-safe: sem notificador, o handler
+// desativa a chave sem notificar — nada quebra.
+func (a *App) SetKeyPoolNotifier(n keyPoolNotifier) {
+	a.keyPoolNotifier = n
+}
+
+// SetLogger injeta o logger do main para os avisos best-effort dos handlers
+// (ex.: falha ao notificar o LRU). Nil-safe: sem logger, nada é registrado —
+// o pacote nunca recorre ao slog.Default() (fora do SanitizingHandler).
+func (a *App) SetLogger(l *slog.Logger) {
+	a.logger = l
 }
 
 // SetTemplates injeta o renderizador de templates HTML (F8). Sem isto, os

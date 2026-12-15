@@ -345,8 +345,11 @@ func (a *App) handleAdminCreateKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, resp)
 }
 
-// handleAdminForceDisableKey aplica disable manual (admin override).
-// Ignora disabled_until (manual não tem reativação automática).
+// handleAdminForceDisableKey aplica disable manual (admin override). Funciona
+// a partir de qualquer status — inclusive auto_disabled (RF-22, #68): é como o
+// admin tira do pool de vez uma chave que o sistema desativou, sem esperar a
+// data agendada. A transição grava motivo manual e zera disabled_until (manual
+// não tem reativação automática), então o agendador nunca a devolve.
 func (a *App) handleAdminForceDisableKey(w http.ResponseWriter, r *http.Request) {
 	sess := sessionFromContext(r.Context())
 	if sess == nil {
@@ -358,7 +361,12 @@ func (a *App) handleAdminForceDisableKey(w http.ResponseWriter, r *http.Request)
 		writeAPIError(w, http.StatusBadRequest, "bad_request", "invalid key id")
 		return
 	}
-	if err := a.keyRepo.TransitionToManualDisabled(r.Context(), domain.OrganizationID(sess.OrgID), domain.ID(id)); err != nil {
+	orgID, keyID := domain.OrganizationID(sess.OrgID), domain.ID(id)
+	// Estado anterior (status, motivo e data que valiam) lido ANTES da
+	// transição para a auditoria. Mesmo mapeamento de erro da transição: chave
+	// inexistente → 404; qualquer outra falha → 500, sem tocar a chave.
+	k, err := a.keyRepo.GetByID(r.Context(), orgID, keyID)
+	if err != nil {
 		if errors.Is(err, postgres.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "not_found", "key not found")
 			return
@@ -366,13 +374,70 @@ func (a *App) handleAdminForceDisableKey(w http.ResponseWriter, r *http.Request)
 		writeAPIError(w, http.StatusInternalServerError, "internal", "could not disable key")
 		return
 	}
-	// Auditoria (issue #19, RF-03): transição manual com o ator admin.
-	// Best-effort — falha de audit não reverte a transição.
-	a.auditKeyTransition(r, sess, id, "provider_key.manual_disable",
-		map[string]any{"status": "manual_disabled"})
+	prev := keyPreviousState{
+		status:        k.Status,
+		reason:        k.DisabledReason,
+		disabledUntil: k.DisabledUntil,
+	}
+	if err := a.keyRepo.TransitionToManualDisabled(r.Context(), orgID, keyID); err != nil {
+		if errors.Is(err, postgres.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "not_found", "key not found")
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, "internal", "could not disable key")
+		return
+	}
+	// LRU: a chave sai das candidatas já (RF-22). Best-effort — erro não
+	// reverte a transição nem falha o request; sem notificador, nada acontece.
+	a.notifyKeyDisabled(r.Context(), keyID)
+	// Auditoria (issue #19, RF-03; #68: estado anterior): transição manual com
+	// o ator admin. Best-effort — falha de audit não reverte a transição.
+	a.auditKeyTransition(r, sess, id, "provider_key.manual_disable", prev.auditMetadata())
 	// Métrica Prometheus (F11): disable manual pelo admin.
 	observability.IncKeyDisabled("manual")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "manual_disabled"})
+}
+
+// keyPreviousState é o estado de uma chave ANTES de o admin desativá-la
+// manualmente — status, motivo e data de retorno que valiam (#68). Alimenta a
+// metadata da auditoria provider_key.manual_disable.
+type keyPreviousState struct {
+	status        domain.KeyStatus
+	reason        *domain.KeyDisabledReason
+	disabledUntil *time.Time
+}
+
+// auditMetadata monta a metadata de provider_key.manual_disable: o status
+// resultante e o estado anterior. A data vai em RFC3339 UTC; motivo e data
+// ausentes viram null (JSON), nunca string vazia.
+func (p keyPreviousState) auditMetadata() map[string]any {
+	md := map[string]any{
+		"status":                  string(domain.KeyStatusManualDisabled),
+		"previous_status":         string(p.status),
+		"previous_reason":         nil,
+		"previous_disabled_until": nil,
+	}
+	if p.reason != nil {
+		md["previous_reason"] = string(*p.reason)
+	}
+	if p.disabledUntil != nil {
+		md["previous_disabled_until"] = p.disabledUntil.UTC().Format(time.RFC3339)
+	}
+	return md
+}
+
+// notifyKeyDisabled tira a chave das candidatas do LRU depois de uma saída
+// persistida por decisão do admin (disable manual, RF-22). Nil-safe: sem
+// notificador injetado, nada acontece. Best-effort: o erro só vira aviso no
+// log (key_id e err — nunca segredo) e nunca falha o request.
+func (a *App) notifyKeyDisabled(ctx context.Context, keyID domain.ID) {
+	if a.keyPoolNotifier == nil {
+		return
+	}
+	if err := a.keyPoolNotifier.OnKeyDisabled(ctx, keyID); err != nil && a.logger != nil {
+		a.logger.Warn("admin: LRU notification on manual disable failed",
+			"key_id", keyID, "err", err)
+	}
 }
 
 // handleAdminForceEnableKey reativa manualmente uma key.
