@@ -24,6 +24,29 @@ adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   o teto com a chave ainda recusando, o cliente recebe o **429/403 original do provedor**
   (status e corpo); com a fila desligada (`AIPP_KEY_WAIT_ENABLED=false`) vale o
   resfriamento curto + failover da #66 (ADR-0020) (#67)
+- Chave desativada por **cota mensal da assinatura** (motivo `quota_monthly`, #72) não é
+  devolvida antes da hora: a leitura periódica (RF-17) não ajusta a data nem para agora
+  nem para uma renovação lida (a API de uso só expõe 5h/7d), e a correção de data pela
+  leitura (RF-15) não a agenda — vale a data de renovação do plano, e o agendador a
+  reativa nela; a conversão para `no_plan` (RF-18) continua valendo também para ela (#72)
+- Cartão da chave avisa **"sem data de renovação do plano — não é possível calcular o
+  retorno da cota mensal"** quando a última recusa foi mensal e `plan_renewal_date` está
+  vazia (ao lado da data provisória); motivo `quota_monthly` com o rótulo "cota mensal da
+  assinatura esgotada" e a data de retorno no cabeçalho (#72)
+
+### Fixed
+- Kimi: a recusa 429 **"monthly usage limit for this billing cycle"** (cota mensal do
+  plano, que a API de uso não expõe) era tratada às cegas — 1 h no teste de chaves, espera
+  progressiva no roteamento, e poller/correção devolvendo a chave a cada ciclo. Agora, com
+  a data de renovação do plano cadastrada, o teste de chaves e o auto-disable desativam
+  com motivo próprio `quota_monthly` e `disabled_until` = próxima renovação do plano
+  (auditoria com `limit_layer: monthly` e `disabled_until_source: plan_renewal`); sem a
+  data, o comportamento anterior vale e a chave recebe a dica de que falta a renovação
+  (migration `202612151942`) (#72)
+- Kimi: os textos reais das janelas **semanal** ("weekly (7-day) usage limit") e **5h**
+  ("5-hour usage limit") não casavam com o classificador de camada e viravam `other` —
+  passam a ser `weekly`/`window_5h`, com a classe de erro `quota` e a correção de data
+  pela leitura (#72)
 
 ## [0.15.1] - 2026-12-15
 
