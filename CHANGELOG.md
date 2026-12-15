@@ -7,6 +7,8 @@ adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-15
+
 ### Added
 - Fila de espera por vaga com prioridade para a afinidade (ADR-0020): o pool conta
   em memória as requisições em curso por chave e marca como **ocupada** a chave que o
@@ -290,7 +292,8 @@ adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   chaves, painel admin, Helm chart com PostgreSQL incluído por padrão (subchart
   opcional), `INSTALL.md` e `README.md`
 
-[Unreleased]: https://github.com/hacklabr/ai-pool/compare/v0.15.1...HEAD
+[Unreleased]: https://github.com/hacklabr/ai-pool/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/hacklabr/ai-pool/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/hacklabr/ai-pool/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/hacklabr/ai-pool/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/hacklabr/ai-pool/compare/v0.13.0...v0.14.0
