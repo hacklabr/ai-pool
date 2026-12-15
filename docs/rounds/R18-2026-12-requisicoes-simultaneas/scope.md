@@ -26,9 +26,13 @@ também a lacuna do painel: o botão "Desativar" em chave auto-desativada.
   conta para o limiar de auto-desativação nem dispara a espera progressiva; a
   chave entra em resfriamento curto (configurável, default 5 s), durante o
   qual sessões novas preferem outras chaves; a requisição recusada segue pelo
-  failover como hoje (até a fila da RF-21). A classe do erro nos registros de
-  uso é `rate_limit` (não `auth` nem `quota`); a entrada em resfriamento é
-  auditada (`provider_key.cooldown`, motivo `rate_limited`). Um único detector
+  failover como hoje (até a fila da RF-21). O classificador de erro marca a
+  recusa como `rate_limit` (não `auth` nem `quota`) e a camada do limite como
+  `concurrency`; tentativas recusadas não geram linha em `usage_logs` (só a
+  resposta entregue é registrada — invariante da #43), então a visibilidade é
+  pela auditoria (`provider_key.cooldown`, motivo `rate_limited`, na entrada em
+  resfriamento), pela métrica `aipp_key_concurrency_refusals_total{provider}` e
+  pelo log. Um único detector
   no pacote de roteamento serve ao roteamento e ao teste de chaves (regra da
   #33 passa a valer também para 429). (#66)
 - RF-21 — **Vaga por chave e fila de espera.** O pool conta, em memória, as
