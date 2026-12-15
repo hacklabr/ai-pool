@@ -2,6 +2,7 @@ package routing
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -23,7 +24,15 @@ type fakeKeyRepoPort struct {
 	lastReason        domain.KeyDisabledReason
 	lastDisabledUntil time.Time
 	lastErrorCount    int
+	lastHint          *string
 	returnErr         error
+	// planRenewal é o que GetPlanRenewalDate devolve (nil = sem data de
+	// renovação); renewalErr simula falha nessa leitura; renewalCalls conta as
+	// consultas — os testes provam que elas só acontecem no limiar de uma
+	// recusa mensal (#72), nunca abaixo dele nem nas demais recusas.
+	planRenewal  *time.Time
+	renewalErr   error
+	renewalCalls int
 }
 
 func (f *fakeKeyRepoPort) TransitionToAutoDisabled(
@@ -34,7 +43,7 @@ func (f *fakeKeyRepoPort) TransitionToAutoDisabled(
 	disabledUntil time.Time,
 	errorCount int,
 	_ int,
-	_ *string,
+	hint *string,
 ) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -45,7 +54,24 @@ func (f *fakeKeyRepoPort) TransitionToAutoDisabled(
 	f.lastReason = reason
 	f.lastDisabledUntil = disabledUntil
 	f.lastErrorCount = errorCount
+	f.lastHint = hint
 	return nil
+}
+
+func (f *fakeKeyRepoPort) GetPlanRenewalDate(_ context.Context, _ domain.OrganizationID, _ domain.ID) (*time.Time, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.renewalCalls++
+	if f.renewalErr != nil {
+		return nil, f.renewalErr
+	}
+	return f.planRenewal, nil
+}
+
+func (f *fakeKeyRepoPort) renewalCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.renewalCalls
 }
 
 // fakeLRUStore captura chamadas OnKeyDisabled/OnKeyReenabled para asserção.
@@ -369,5 +395,188 @@ func TestAutoDisable_AuditFailureDoesNotBreakTransition(t *testing.T) {
 	}
 	if fakeRepo.transitions != 1 {
 		t.Errorf("transitions = %d, want 1 (audit failure não pode afetar a transição)", fakeRepo.transitions)
+	}
+}
+
+// =============================================================================
+// Cota mensal da assinatura (#72): recusa "monthly usage limit" do Kimi com
+// data de renovação do plano → motivo quota_monthly ancorado na próxima
+// renovação; sem a data → caminho de antes (espera progressiva) com a dica
+// marcadora; demais recusas → a âncora nunca é lida.
+// =============================================================================
+
+// kimiMonthlyBody é o texto real da recusa de cota mensal do Kimi (#72): sem
+// data parseável — a janela não aparece na API de uso, só no erro.
+var kimiMonthlyBody = []byte(`{"error":{"message":"You've reached your monthly usage limit for this billing cycle. Your quota will reset in the next cycle."}}`)
+
+// TestAutoDisable_MonthlyQuota_AnchorsToPlanRenewal: no limiar, com data de
+// renovação cadastrada, a transição leva quota_monthly e a próxima renovação
+// (futura, 00:00 UTC); a auditoria registra limit_layer monthly e
+// disabled_until_source plan_renewal; o corretor pela leitura não é agendado;
+// e a âncora só é lida nesse instante — nunca abaixo do limiar.
+func TestAutoDisable_MonthlyQuota_AnchorsToPlanRenewal(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	m, fakeRepo, fakeLRU := newAutoDisableManagerForTest(t, now)
+	renewal := time.Date(2026, 1, 20, 0, 0, 0, 0, time.UTC)
+	fakeRepo.planRenewal = &renewal
+	aud := &fakeAuditor{}
+	m.SetTransitionAuditor(aud)
+	resolver := &fakeQuotaResolver{reset: now.Add(2 * time.Hour), ok: true}
+	adjuster := &fakeQuotaAdjuster{}
+	m.SetQuotaUnlockCorrector(NewQuotaUnlockCorrector(resolver, adjuster, aud, discardLogger(),
+		WithQuotaUnlockClock(func() time.Time { return now })))
+	ctx := context.Background()
+
+	// Abaixo do limiar nada acontece com a chave — e a âncora não é consultada.
+	for i := 0; i < 4; i++ {
+		_ = m.RecordError(ctx, testOrgID, testKey, 1, "kimi", 429, kimiMonthlyBody)
+	}
+	if n := fakeRepo.renewalCallCount(); n != 0 {
+		t.Fatalf("âncora lida %d vez(es) abaixo do limiar, want 0", n)
+	}
+
+	_ = m.RecordError(ctx, testOrgID, testKey, 1, "kimi", 429, kimiMonthlyBody)
+
+	if fakeRepo.transitions != 1 {
+		t.Fatalf("transições = %d, want 1", fakeRepo.transitions)
+	}
+	if n := fakeRepo.renewalCallCount(); n != 1 {
+		t.Errorf("âncora lida %d vez(es) no limiar, want exatamente 1", n)
+	}
+	if fakeRepo.lastReason != domain.ReasonQuotaMonthly {
+		t.Errorf("reason = %q, want %q", fakeRepo.lastReason, domain.ReasonQuotaMonthly)
+	}
+	want := domain.NextPlanRenewal(renewal, now) // 20/12/2026 00:00 UTC
+	if !fakeRepo.lastDisabledUntil.Equal(want) {
+		t.Errorf("disabledUntil = %v, want a próxima renovação %v", fakeRepo.lastDisabledUntil, want)
+	}
+	if !fakeRepo.lastDisabledUntil.After(now) {
+		t.Errorf("disabledUntil %v não é futura", fakeRepo.lastDisabledUntil)
+	}
+	if fakeRepo.lastHint == nil || *fakeRepo.lastHint != want.Format(time.RFC3339) {
+		t.Errorf("hint = %v, want a data RFC3339 %q", fakeRepo.lastHint, want.Format(time.RFC3339))
+	}
+	if fakeRepo.lastErrorCount != 5 {
+		t.Errorf("errorCount = %d, want 5", fakeRepo.lastErrorCount)
+	}
+	if !fakeLRU.disabled[testKey] {
+		t.Error("LRU deveria ser notificado do disable")
+	}
+
+	if len(aud.events) != 1 || aud.events[0] != AuditActionAutoDisable {
+		t.Fatalf("eventos = %v, want [%s]", aud.events, AuditActionAutoDisable)
+	}
+	for k, want := range map[string]any{
+		"reason":                string(domain.ReasonQuotaMonthly),
+		"limit_layer":           LimitLayerMonthly,
+		"disabled_until_source": "plan_renewal",
+		"disabled_until":        domain.NextPlanRenewal(renewal, now).Format(time.RFC3339),
+		"trigger":               "auto_disable",
+	} {
+		if aud.metas[0][k] != want {
+			t.Errorf("meta[%q] = %v, want %v", k, aud.metas[0][k], want)
+		}
+	}
+	// A correção pela leitura (RF-15) não é agendada: a leitura não vê a
+	// cota mensal — só o evento da desativação existe.
+	time.Sleep(20 * time.Millisecond)
+	if resolver.callCount() != 0 || len(adjuster.all()) != 0 {
+		t.Errorf("corretor acionado para quota_monthly: resoluções=%d ajustes=%d, want 0/0", resolver.callCount(), len(adjuster.all()))
+	}
+	events, _ := auditorSnapshot(aud)
+	if len(events) != 1 {
+		t.Errorf("eventos de auditoria = %v, want só a desativação", events)
+	}
+}
+
+// TestAutoDisable_MonthlyQuota_NoRenewalDate_KeepsBackoffWithHint: sem a data
+// de renovação — vazia ou com falha na leitura — vale o caminho de antes
+// (parse_failed_retry + espera progressiva de 1 min), a dica vira o marcador
+// de que falta a âncora, e a correção pela leitura segue agendada como sempre.
+func TestAutoDisable_MonthlyQuota_NoRenewalDate_KeepsBackoffWithHint(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(*fakeKeyRepoPort)
+	}{
+		{"sem data", func(*fakeKeyRepoPort) {}},
+		{"leitura da data falha", func(r *fakeKeyRepoPort) { r.renewalErr = errors.New("db down") }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			m, fakeRepo, _ := newAutoDisableManagerForTest(t, now)
+			tc.setup(fakeRepo)
+			aud := &fakeAuditor{}
+			m.SetTransitionAuditor(aud)
+			resolver := &fakeQuotaResolver{ok: false}
+			m.SetQuotaUnlockCorrector(NewQuotaUnlockCorrector(resolver, &fakeQuotaAdjuster{}, aud, discardLogger()))
+
+			for i := 0; i < 5; i++ {
+				_ = m.RecordError(context.Background(), testOrgID, testKey, 1, "kimi", 429, kimiMonthlyBody)
+			}
+			if fakeRepo.transitions != 1 || fakeRepo.renewalCallCount() != 1 {
+				t.Fatalf("transições/leituras da âncora = %d/%d, want 1/1", fakeRepo.transitions, fakeRepo.renewalCallCount())
+			}
+			if fakeRepo.lastReason != domain.ReasonParseFailedRetry {
+				t.Errorf("reason = %q, want parse_failed_retry", fakeRepo.lastReason)
+			}
+			if d := fakeRepo.lastDisabledUntil.Sub(now); d < 50*time.Second || d > 70*time.Second {
+				t.Errorf("espera progressiva = %v, want ~1min (BackoffSteps[0])", d)
+			}
+			if fakeRepo.lastHint == nil || *fakeRepo.lastHint != domain.HintMonthlyNoRenewal {
+				t.Errorf("hint = %v, want o marcador %q", fakeRepo.lastHint, domain.HintMonthlyNoRenewal)
+			}
+			_, metas := auditorSnapshot(aud)
+			if len(metas) != 1 {
+				t.Fatalf("eventos = %d, want 1", len(metas))
+			}
+			if metas[0]["disabled_until_source"] != "backoff" || metas[0]["limit_layer"] != LimitLayerMonthly {
+				t.Errorf("disabled_until_source/limit_layer = %v/%v, want backoff/%s", metas[0]["disabled_until_source"], metas[0]["limit_layer"], LimitLayerMonthly)
+			}
+			// O corretor pela leitura segue no caminho de sempre.
+			deadline := time.Now().Add(time.Second)
+			for resolver.callCount() == 0 && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if resolver.callCount() != 1 {
+				t.Errorf("resolvedor chamado %d vez(es), want 1 (caminho de antes)", resolver.callCount())
+			}
+		})
+	}
+}
+
+// TestAutoDisable_NonMonthly_NeverReadsPlanRenewal: a leitura da âncora é
+// exclusiva da recusa mensal — um 429 sem texto de janela (espera
+// progressiva) e um 1308 da Z.ai (data do texto do erro) seguem como antes e
+// não tocam o repositório além da transição.
+func TestAutoDisable_NonMonthly_NeverReadsPlanRenewal(t *testing.T) {
+	now := time.Now()
+	renewal := now.AddDate(0, 0, 5)
+	cases := []struct {
+		name       string
+		slug       string
+		body       []byte
+		wantReason domain.KeyDisabledReason
+	}{
+		{"sem texto de janela → espera progressiva", "deepseek", []byte(`something went wrong`), domain.ReasonParseFailedRetry},
+		{"Kimi 429 sem texto de janela → espera progressiva", "kimi", []byte(`something went wrong`), domain.ReasonParseFailedRetry},
+		{"Z.ai 1308 com data no texto → quota_exceeded", "zai",
+			[]byte(`{"error":{"code":"1308","message":"limit will be reset at ` + now.Add(time.Hour).UTC().Format(time.RFC3339) + `"}}`),
+			domain.ReasonQuotaExceeded},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, fakeRepo, _ := newAutoDisableManagerForTest(t, now)
+			fakeRepo.planRenewal = &renewal
+			for i := 0; i < 5; i++ {
+				_ = m.RecordError(context.Background(), testOrgID, testKey, 1, tc.slug, 429, tc.body)
+			}
+			if fakeRepo.lastReason != tc.wantReason {
+				t.Errorf("reason = %q, want %q", fakeRepo.lastReason, tc.wantReason)
+			}
+			if n := fakeRepo.renewalCallCount(); n != 0 {
+				t.Errorf("âncora lida %d vez(es) numa recusa não mensal, want 0", n)
+			}
+		})
 	}
 }

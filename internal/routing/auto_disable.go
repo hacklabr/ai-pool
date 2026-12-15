@@ -99,6 +99,10 @@ type AutoDisableManager struct {
 const (
 	disabledUntilSourceErrorText = "error_text"
 	disabledUntilSourceBackoff   = "backoff"
+	// disabledUntilSourcePlanRenewal: cota mensal da assinatura esgotada
+	// (#72) — a data é a próxima renovação do plano (plan_renewal_date), não
+	// há o que corrigir pela leitura. Mesmo vocabulário no teste de chaves.
+	disabledUntilSourcePlanRenewal = "plan_renewal"
 )
 
 // KeyRepoPort é a porta mínima do KeyRepo necessária ao manager.
@@ -114,6 +118,11 @@ type KeyRepoPort interface {
 		consecutiveErrors int,
 		lastErrorHint *string,
 	) error
+	// GetPlanRenewalDate devolve a data de renovação do plano cadastrada na
+	// chave (#72); nil quando não preenchida. O manager só a consulta quando o
+	// limiar é atingido com uma recusa de cota mensal — caminho de falha,
+	// nunca a escolha de chave.
+	GetPlanRenewalDate(ctx context.Context, orgID domain.OrganizationID, keyID domain.ID) (*time.Time, error)
 }
 
 // NewAutoDisableManager cria o manager.
@@ -166,9 +175,18 @@ func (m *AutoDisableManager) SetQuotaUnlockCorrector(c *QuotaUnlockCorrector) {
 //     usa backoff crescente; persiste via KeyRepo.TransitionToAutoDisabled
 //     (write-through CAS); notifica LRUStore.OnKeyDisabled; incrementa
 //     consecutiveDisableCount.
+//   - Recusa de cota MENSAL da assinatura (#72, Kimi "monthly usage limit") é
+//     tratada antes do parser: com data de renovação do plano cadastrada, a
+//     chave vai para auto_disabled com motivo quota_monthly e disabled_until =
+//     próxima renovação do plano — sem espera progressiva e sem correção pela
+//     leitura (a API de uso não expõe essa janela). A data vem do repositório
+//     SÓ nesse caminho de falha, nunca na escolha de chave. Sem a data (ou se
+//     a leitura dela falhar), vale o caminho de sempre (texto do erro ou
+//     espera progressiva) e a dica recebe o marcador de que falta a âncora.
 //   - Transition venceu o CAS → dispara, SEM esperar, a correção da data de
 //     desbloqueio pela leitura da cota real (RF-15), quando o corretor está
-//     injetado. A data provisória gravada fica valendo até a correção chegar.
+//     injetado. A data provisória gravada fica valendo até a correção chegar
+//     — exceto no caso mensal ancorado, que não tem o que corrigir.
 //
 // Após disable, o contador da janela é RESETADO (a chave está desabilitada,
 // não receberá mais erros até ser reativada).
@@ -214,40 +232,65 @@ func (m *AutoDisableManager) RecordError(
 	}
 
 	// Atingiu threshold → desabilitar.
-	// 1. Tenta parsear data de reativação da mensagem de erro.
-	resetAt, parseOK := m.parsers.ParseResetDate(providerSlug, statusCode, errBody)
+	layer, _ := ClassifyLimitLayer(providerSlug, statusCode, string(errBody))
 
 	var (
 		disabledUntil time.Time
 		reason        domain.KeyDisabledReason
 		hint          *string
-		untilSource   string // de onde veio a data: texto do erro ou espera
+		untilSource   string // de onde veio a data: renovação do plano, texto do erro ou espera
 	)
-	if parseOK && resetAt.After(now) {
-		// Parser achou data futura → usa ela.
-		disabledUntil = resetAt
-		reason = domain.ReasonQuotaExceeded
-		untilSource = disabledUntilSourceErrorText
-		// Hint legível (não logar o body cru, só a data detectada).
-		h := resetAt.UTC().Format(time.RFC3339)
+	if renewal, ok := m.monthlyPlanRenewal(ctx, orgID, keyID, layer, now); ok {
+		// Cota mensal da assinatura (#72) com data de renovação do plano: a
+		// leitura de cota não vê essa janela, então a renovação É a data de
+		// retorno — sem espera progressiva e sem correção pela leitura.
+		disabledUntil = renewal
+		reason = domain.ReasonQuotaMonthly
+		untilSource = disabledUntilSourcePlanRenewal
+		h := renewal.UTC().Format(time.RFC3339)
 		hint = &h
-		m.logger.Info("auto-disable: parsed reset date",
+		m.logger.Info("auto-disable: monthly plan quota exhausted; anchored to plan renewal",
 			"key_id", keyID,
-			"reset_at", disabledUntil,
+			"disabled_until", disabledUntil,
 			"reason", string(reason),
 		)
 	} else {
-		// Parser falhou → backoff crescente.
-		idx := st.consecutiveDisableCount % len(m.cfg.BackoffSteps)
-		disabledUntil = now.Add(m.cfg.BackoffSteps[idx])
-		reason = domain.ReasonParseFailedRetry
-		untilSource = disabledUntilSourceBackoff
-		m.logger.Info("auto-disable: parse failed, using growing backoff",
-			"key_id", keyID,
-			"disabled_until", disabledUntil,
-			"backoff_step", m.cfg.BackoffSteps[idx],
-			"consecutive_disables", st.consecutiveDisableCount,
-		)
+		// 1. Tenta parsear data de reativação da mensagem de erro.
+		resetAt, parseOK := m.parsers.ParseResetDate(providerSlug, statusCode, errBody)
+
+		if parseOK && resetAt.After(now) {
+			// Parser achou data futura → usa ela.
+			disabledUntil = resetAt
+			reason = domain.ReasonQuotaExceeded
+			untilSource = disabledUntilSourceErrorText
+			// Hint legível (não logar o body cru, só a data detectada).
+			h := resetAt.UTC().Format(time.RFC3339)
+			hint = &h
+			m.logger.Info("auto-disable: parsed reset date",
+				"key_id", keyID,
+				"reset_at", disabledUntil,
+				"reason", string(reason),
+			)
+		} else {
+			// Parser falhou → backoff crescente.
+			idx := st.consecutiveDisableCount % len(m.cfg.BackoffSteps)
+			disabledUntil = now.Add(m.cfg.BackoffSteps[idx])
+			reason = domain.ReasonParseFailedRetry
+			untilSource = disabledUntilSourceBackoff
+			// Mensal sem âncora (#72): a data é provisória como sempre, e a
+			// dica registra que falta a data de renovação do plano — é ela
+			// que liga o aviso do cartão no painel.
+			if layer == LimitLayerMonthly {
+				h := domain.HintMonthlyNoRenewal
+				hint = &h
+			}
+			m.logger.Info("auto-disable: parse failed, using growing backoff",
+				"key_id", keyID,
+				"disabled_until", disabledUntil,
+				"backoff_step", m.cfg.BackoffSteps[idx],
+				"consecutive_disables", st.consecutiveDisableCount,
+			)
+		}
 	}
 	// 2. Write-through CAS atômico no DB. Se CAS perdido (outro worker já
 	// desabilitou), não é erro — apenas loga e segue.
@@ -272,9 +315,10 @@ func (m *AutoDisableManager) RecordError(
 		// Desbloqueio pela leitura (RF-15): a data recém-gravada é provisória
 		// (texto do erro ou espera). A leitura da cota real pode corrigi-la
 		// em segundo plano — nunca espera o request nem propaga erro; a
-		// decisão provisória fica valendo até a correção chegar.
-		if m.quotaUnlock != nil {
-			layer, _ := ClassifyLimitLayer(providerSlug, statusCode, string(errBody))
+		// decisão provisória fica valendo até a correção chegar. O mensal
+		// ancorado (#72) fica fora: a leitura não vê essa janela, e a data
+		// já é a renovação do plano.
+		if m.quotaUnlock != nil && reason != domain.ReasonQuotaMonthly {
 			m.quotaUnlock.Schedule(ctx, orgID, keyID, disabledUntil, reason, layer)
 		}
 	}
@@ -294,10 +338,42 @@ func (m *AutoDisableManager) RecordError(
 	return nil
 }
 
+// monthlyPlanRenewal resolve a data de retorno de uma recusa de cota MENSAL
+// da assinatura (#72): com data de renovação do plano cadastrada na chave,
+// devolve a próxima renovação e ok=true. Não é mensal, a âncora vem vazia ou
+// a leitura dela falha → ok=false, e o caminho de sempre decide (texto do
+// erro ou espera progressiva). A consulta ao repositório acontece SÓ aqui —
+// chamado ao atingir o limiar, nunca na escolha de chave.
+func (m *AutoDisableManager) monthlyPlanRenewal(
+	ctx context.Context,
+	orgID domain.OrganizationID,
+	keyID domain.ID,
+	layer string,
+	now time.Time,
+) (time.Time, bool) {
+	if layer != LimitLayerMonthly || m.keyRepo == nil {
+		return time.Time{}, false
+	}
+	renewal, err := m.keyRepo.GetPlanRenewalDate(ctx, orgID, keyID)
+	if err != nil {
+		// Falha na leitura da âncora não pode piorar o fallback: segue como
+		// "sem data" (o caminho de sempre grava a data provisória).
+		m.logger.Warn("auto-disable: plan renewal date lookup failed; monthly quota handled without anchor",
+			"key_id", keyID,
+			"err", err)
+		return time.Time{}, false
+	}
+	if renewal == nil || renewal.IsZero() {
+		return time.Time{}, false
+	}
+	return domain.NextPlanRenewal(*renewal, now), true
+}
+
 // auditAutoDisable registra o evento de auto-disable no audit_log com a
 // camada do limite (ClassifyLimitLayer), a mensagem upstream sanitizada
 // (SanitizeUpstreamMessage — nunca a chave de API) e a FONTE da data de
-// desbloqueio gravada (untilSource: error_text | backoff). Best-effort.
+// desbloqueio gravada (untilSource: error_text | backoff | plan_renewal).
+// Best-effort.
 //
 // Também dispara a calibração empírica da cota (issue #20, RF-05) quando a
 // camada é um teto de janela do plano (window_5h/weekly/monthly).

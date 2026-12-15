@@ -200,3 +200,103 @@ func TestIsUnderutilized(t *testing.T) {
 		})
 	}
 }
+
+// =============================================================================
+// Próxima renovação do plano (issue #72): data de retorno da chave desativada
+// por cota mensal da assinatura — próxima ocorrência do dia da âncora, à
+// meia-noite UTC, estritamente futura.
+// =============================================================================
+
+func TestNextPlanRenewal(t *testing.T) {
+	at := func(y int, m time.Month, day, hour int, loc *time.Location) time.Time {
+		return time.Date(y, m, day, hour, 30, 0, 0, loc)
+	}
+	cases := []struct {
+		name     string
+		renewal  time.Time
+		now      time.Time
+		want     time.Time
+		wantZero bool
+	}{
+		{
+			name:    "ainda este mês (âncora dia 20, hoje 15)",
+			renewal: d(2026, 1, 20), now: at(2026, 12, 15, 10, time.UTC),
+			want: d(2026, 12, 20),
+		},
+		{
+			name:    "hoje à meia-noite já passou → mês que vem",
+			renewal: d(2026, 1, 15), now: at(2026, 12, 15, 0, time.UTC),
+			want: d(2027, 1, 15),
+		},
+		{
+			name:    "um segundo antes da meia-noite de hoje ainda é hoje",
+			renewal: d(2026, 1, 15), now: d(2026, 12, 15).Add(-time.Second),
+			want: d(2026, 12, 15),
+		},
+		{
+			name:    "dia do mês já passou → mês que vem, virando o ano",
+			renewal: d(2026, 1, 10), now: at(2026, 12, 15, 10, time.UTC),
+			want: d(2027, 1, 10),
+		},
+		{
+			name:    "clamp: âncora dia 31, mês corrente com 30 dias",
+			renewal: d(2026, 1, 31), now: at(2026, 4, 10, 10, time.UTC),
+			want: d(2026, 4, 30),
+		},
+		{
+			name:    "clamp + já passou: âncora dia 31, hoje 30 de abril → 31 de maio",
+			renewal: d(2026, 1, 31), now: at(2026, 4, 30, 10, time.UTC),
+			want: d(2026, 5, 31),
+		},
+		{
+			name:    "fevereiro não bissexto: dia 29 → 28",
+			renewal: d(2026, 1, 29), now: at(2027, 2, 1, 10, time.UTC),
+			want: d(2027, 2, 28),
+		},
+		{
+			name:    "ano bissexto: dia 29 → 29",
+			renewal: d(2026, 1, 29), now: at(2028, 2, 1, 10, time.UTC),
+			want: d(2028, 2, 29),
+		},
+		{
+			name:    "dia 31 em fevereiro → 28 (2027) e 29 (2028)",
+			renewal: d(2026, 1, 31), now: at(2027, 2, 1, 10, time.UTC),
+			want: d(2027, 2, 28),
+		},
+		{
+			name:    "hora e fuso da âncora são ignorados (DATE)",
+			renewal: time.Date(2026, 1, 20, 23, 0, 0, 0, time.FixedZone("local", -3*3600)), now: at(2026, 12, 15, 10, time.UTC),
+			want: d(2026, 12, 20),
+		},
+		{
+			name:    "now noutro fuso conta pela data UTC",
+			renewal: d(2026, 1, 20), now: time.Date(2026, 12, 20, 1, 0, 0, 0, time.FixedZone("brt", -3*3600)), // 04:00 UTC do dia 20
+			want: d(2027, 1, 20),
+		},
+		{
+			name:    "âncora zero → zero",
+			renewal: time.Time{}, now: at(2026, 12, 15, 10, time.UTC),
+			wantZero: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NextPlanRenewal(tc.renewal, tc.now)
+			if tc.wantZero {
+				if !got.IsZero() {
+					t.Fatalf("NextPlanRenewal = %v, want zero", got)
+				}
+				return
+			}
+			if !got.Equal(tc.want) {
+				t.Fatalf("NextPlanRenewal = %v, want %v", got, tc.want)
+			}
+			if got.Location() != time.UTC || got.Hour() != 0 || got.Minute() != 0 || got.Second() != 0 {
+				t.Errorf("data deveria ser meia-noite UTC, got %v (%s)", got, got.Location())
+			}
+			if !got.After(tc.now) {
+				t.Errorf("data %v não é estritamente futura em relação a %v", got, tc.now)
+			}
+		})
+	}
+}

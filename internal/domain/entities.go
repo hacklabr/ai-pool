@@ -182,7 +182,23 @@ const (
 	// leitura normal do plano chega (o poller libera a data) ou por reativação
 	// manual/teste, ambos protegidos pela mesma leitura.
 	ReasonNoPlan KeyDisabledReason = "no_plan"
+	// ReasonQuotaMonthly: a cota MENSAL da assinatura do provedor está
+	// esgotada (Kimi: 429 "monthly usage limit for this billing cycle"). Essa
+	// janela não aparece na API de uso — só no texto do erro —, então a data
+	// de retorno não vem da leitura e sim da data de renovação do plano
+	// (PlanRenewalDate): disabled_until = próxima renovação. Por isso o
+	// poller (RF-17) e a correção pela leitura (RF-15) NÃO mexem nessa data; o
+	// agendador a devolve quando ela chega, como em qualquer auto_disabled com
+	// data. A conversão para no_plan (RF-18) continua valendo para ela.
+	ReasonQuotaMonthly KeyDisabledReason = "quota_monthly"
 )
+
+// HintMonthlyNoRenewal é a dica (last_error_hint) gravada numa desativação
+// cuja recusa foi a cota mensal da assinatura (#72) mas a chave NÃO tem data
+// de renovação do plano: sem âncora, vale a data provisória de sempre
+// (Retry-After/1h no teste de chaves, espera progressiva no roteamento) e a
+// dica registra a causa — é ela que liga o aviso do cartão no painel.
+const HintMonthlyNoRenewal = "cota mensal sem data de renovação do plano"
 
 // IsUsable indica se a chave está elegível para seleção (LRU/afinidade/failover).
 // Considera reativação lazy: se disabled_until já passou, trata como reativável.

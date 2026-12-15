@@ -227,7 +227,7 @@ func TestDecideTestAction(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			newStatus, reason, until, persist := decideTestAction(tc.slug, tc.statusCode, tc.header, tc.body)
+			newStatus, reason, until, persist := decideTestAction(tc.slug, tc.statusCode, tc.header, tc.body, nil)
 			if newStatus != tc.wantNewStatus {
 				t.Errorf("newStatus = %q, want %q", newStatus, tc.wantNewStatus)
 			}
@@ -464,7 +464,7 @@ func TestRetryAfterHeaderNaResposta(t *testing.T) {
 	}
 	defer resp.Body.Close()
 
-	newStatus, reason, until, persist := decideTestAction("kimi", resp.StatusCode, resp.Header, nil)
+	newStatus, reason, until, persist := decideTestAction("kimi", resp.StatusCode, resp.Header, nil, nil)
 	if newStatus != string(domain.KeyStatusAutoDisabled) {
 		t.Errorf("newStatus = %q, want auto_disabled", newStatus)
 	}

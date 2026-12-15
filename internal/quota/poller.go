@@ -31,17 +31,21 @@ import (
 //     quota_exceeded); leitura sem janela esgotada e motivo quota_exceeded →
 //     a data vira agora (só se a chave ainda estiver bloqueada), e o
 //     agendador de reativação existente devolve a chave no próximo tick.
+//     EXCEÇÃO (#72): a desativada por quota_monthly (cota mensal da
+//     assinatura) não tem data ajustada — nem para agora, nem para uma
+//     renovação lida: a leitura só expõe 5h e 7d, e a data gravada já é a
+//     renovação do plano. O agendador a devolve nessa data.
 //   - Chave ATIVA cuja conta NÃO tem plano de código (#60, leitura no_plan):
 //     na SEGUNDA leitura consecutiva sai do pool sem retorno agendado —
 //     ApplyTestStatus(ok=false, até nil) grava auto_disabled + no_plan +
 //     disabled_until NULL, então nem o agendador nem a reativação lazy a
 //     devolvem. A MESMA regra converte a chave já auto-desativada por
-//     quota_exceeded ou parse_failed_retry com retorno agendado: sem a
-//     conversão, o agendador a devolvia ao pool sem plano na data e só duas
-//     rodadas depois ela sairia de novo. A chave desativada por no_plan cuja
-//     leitura volta ao normal (o plano foi contratado) tem a data ajustada
-//     para agora e volta pelo agendador; com a janela esgotada, vira
-//     quota_exceeded com a renovação real. O interruptor
+//     quota_exceeded, parse_failed_retry ou quota_monthly com retorno
+//     agendado: sem a conversão, o agendador a devolvia ao pool sem plano na
+//     data e só duas rodadas depois ela sairia de novo. A chave desativada
+//     por no_plan cuja leitura volta ao normal (o plano foi contratado) tem a
+//     data ajustada para agora e volta pelo agendador; com a janela esgotada,
+//     vira quota_exceeded com a renovação real. O interruptor
 //     AIPP_QUOTA_NO_PLAN_DISABLE desliga a desativação e a conversão
 //     (WithPollerNoPlanDisable).
 //   - Qualquer outra razão de desativação (auth_failed, rate_limited,
@@ -108,7 +112,7 @@ type PollerDeps interface {
 // cuja gravação de estado falhou depois da leitura.
 type PollReport struct {
 	Read     int // leituras tentadas (sucessos e falhas)
-	Disabled int // chaves desativadas por janela esgotada ou sem plano de código, incluindo a conversão de quota_exceeded/parse_failed_retry para no_plan
+	Disabled int // chaves desativadas por janela esgotada ou sem plano de código, incluindo a conversão de quota_exceeded/parse_failed_retry/quota_monthly para no_plan
 	Adjusted int // chaves auto-desativadas com data/motivo corrigidos ou devolvidas (plano de volta)
 	Skipped  int // chaves sem leitura: manual_disabled, provedor inativo ou sem leitor
 	Failed   int // chaves com erro: leitura, provedor ou gravação do estado
@@ -482,6 +486,12 @@ func (p *Poller) processKey(ctx context.Context, key *domain.ProviderKey, prov *
 			return p.adjust(ctx, key, host, snap, now, true, domain.ReasonQuotaExceeded)
 		}
 	}
+	// quota_monthly (#72) e os demais motivos caem aqui: a leitura não diz
+	// nada sobre a cota mensal da assinatura, então nenhuma data muda.
+	if key.Status == domain.KeyStatusAutoDisabled && isMonthlyQuotaReason(key.DisabledReason) {
+		p.logger.Debug("quota poll: monthly plan quota; disabled_until is the plan renewal and is left as is",
+			"key_id", key.ID, "host", host)
+	}
 	return outcomeRead
 }
 
@@ -491,12 +501,12 @@ func (p *Poller) processKey(ctx context.Context, key *domain.ProviderKey, prov *
 
 // noPlanRead trata a leitura "conta sem plano de código" de uma chave. Só
 // contam as chaves elegíveis (noPlanCountable): a ATIVA, que sai do pool na
-// segunda leitura CONSECUTIVA, e a auto-desativada por cota/espera de parse,
-// que na mesma contagem é CONVERTIDA antes do retorno agendado — o agendador
-// não a devolve mais ao pool sem plano. Qualquer outro caso (chave já
-// no_plan, outros motivos, uma leitura só, interruptor desligado) não muda
-// nada e conta como falha de leitura — não há fotografia, como nas demais
-// classes de erro.
+// segunda leitura CONSECUTIVA, e a auto-desativada por cota/espera de parse
+// (ou cota mensal, #72), que na mesma contagem é CONVERTIDA antes do retorno
+// agendado — o agendador não a devolve mais ao pool sem plano. Qualquer outro
+// caso (chave já no_plan, outros motivos, uma leitura só, interruptor
+// desligado) não muda nada e conta como falha de leitura — não há fotografia,
+// como nas demais classes de erro.
 func (p *Poller) noPlanRead(ctx context.Context, key *domain.ProviderKey, host string, now time.Time, qe *domain.QuotaError) keyOutcome {
 	if !p.noPlanDisable || !noPlanCountable(key) {
 		p.logger.Debug("quota poll: read says no coding plan; key unchanged",
@@ -514,25 +524,34 @@ func (p *Poller) noPlanRead(ctx context.Context, key *domain.ProviderKey, host s
 
 // noPlanCountable diz se a chave acumula leituras no_plan consecutivas: ativa
 // (desativação) ou auto-desativada por cota/espera de parse (conversão antes
-// do retorno agendado). Chave já no_plan, manual_disabled e os demais motivos
-// (auth_failed, rate_limited, error_threshold) nunca entram na regra.
+// do retorno agendado) — inclusive a cota mensal da assinatura (#72): sem a
+// conversão, o agendador a devolvia ao pool sem plano na renovação. Chave já
+// no_plan, manual_disabled e os demais motivos (auth_failed, rate_limited,
+// error_threshold) nunca entram na regra.
 func noPlanCountable(key *domain.ProviderKey) bool {
 	if key.Status == domain.KeyStatusEnabled {
 		return true
 	}
-	return key.Status == domain.KeyStatusAutoDisabled && isQuotaReason(key.DisabledReason)
+	return key.Status == domain.KeyStatusAutoDisabled && noPlanConvertibleReason(key.DisabledReason)
 }
 
 // noPlanTargetState diz se a chave, NO ESTADO ATUAL (recarregado), pode ser
-// gravada como no_plan: ativa, ou auto-desativada por cota/espera de parse.
-// Qualquer outro estado — manual_disabled, auth_failed, rate_limited,
-// error_threshold — é respeitado: a guarda não sobrescreve a decisão de outro
-// caminho tomada durante a rodada.
+// gravada como no_plan: ativa, ou auto-desativada por cota/espera de parse
+// (ou cota mensal, #72). Qualquer outro estado — manual_disabled,
+// auth_failed, rate_limited, error_threshold — é respeitado: a guarda não
+// sobrescreve a decisão de outro caminho tomada durante a rodada.
 func noPlanTargetState(key *domain.ProviderKey) bool {
 	if key.Status == domain.KeyStatusEnabled {
 		return true
 	}
-	return key.Status == domain.KeyStatusAutoDisabled && isQuotaReason(key.DisabledReason)
+	return key.Status == domain.KeyStatusAutoDisabled && noPlanConvertibleReason(key.DisabledReason)
+}
+
+// noPlanConvertibleReason reúne os motivos cuja chave com retorno agendado
+// vira no_plan quando a conta fica sem plano de código: os que a leitura
+// corrige (isQuotaReason) e a cota mensal da assinatura (isMonthlyQuotaReason).
+func noPlanConvertibleReason(reason *domain.KeyDisabledReason) bool {
+	return isQuotaReason(reason) || isMonthlyQuotaReason(reason)
 }
 
 // disableNoPlan grava a chave como auto_disabled + no_plan, SEM retorno
@@ -646,13 +665,23 @@ func (p *Poller) forgetNoPlan(keyID domain.ID) {
 // isQuotaReason diz se a chave auto-desativada está sob uma razão que a
 // leitura da cota pode corrigir: cota esgotada (data a refinar ou revogar) ou
 // espera progressiva após falha de parse (a leitura pode revelar a janela
-// esgotada). no_plan tem a entrada própria ao lado (isNoPlanReason); as
+// esgotada). no_plan tem a entrada própria ao lado (isNoPlanReason), a cota
+// mensal da assinatura fica fora de propósito (isMonthlyQuotaReason), e as
 // demais razões nunca são tocadas pelo poller.
 func isQuotaReason(reason *domain.KeyDisabledReason) bool {
 	if reason == nil {
 		return false
 	}
 	return *reason == domain.ReasonQuotaExceeded || *reason == domain.ReasonParseFailedRetry
+}
+
+// isMonthlyQuotaReason diz se a chave está desativada por cota mensal da
+// assinatura (#72). A data gravada é a renovação do plano — a leitura não a
+// enxerga, então o poller não a ajusta (fica fora de isQuotaReason, nem para
+// agora nem para uma renovação lida); mas a conta ficar sem plano de código
+// continua valendo para ela (conversão para no_plan).
+func isMonthlyQuotaReason(reason *domain.KeyDisabledReason) bool {
+	return reason != nil && *reason == domain.ReasonQuotaMonthly
 }
 
 // isNoPlanReason diz se a chave está fora do pool por não ter plano de código

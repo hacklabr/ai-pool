@@ -191,6 +191,7 @@ func TestKeyDisabledReasonLabel(t *testing.T) {
 		domain.ReasonAuthFailed:       "autenticação recusada",
 		domain.ReasonParseFailedRetry: "nova tentativa agendada",
 		domain.ReasonNoPlan:           "sem plano de código ativo",
+		domain.ReasonQuotaMonthly:     "cota mensal da assinatura esgotada",
 		"motivo_do_futuro":            "motivo_do_futuro",
 		"":                            "",
 	}
@@ -203,7 +204,7 @@ func TestKeyDisabledReasonLabel(t *testing.T) {
 	for _, reason := range []domain.KeyDisabledReason{
 		domain.ReasonManual, domain.ReasonQuotaExceeded, domain.ReasonRateLimited,
 		domain.ReasonErrorThreshold, domain.ReasonAuthFailed, domain.ReasonParseFailedRetry,
-		domain.ReasonNoPlan,
+		domain.ReasonNoPlan, domain.ReasonQuotaMonthly,
 	} {
 		if got := keyDisabledReasonLabel(reason); got == string(reason) {
 			t.Errorf("Reason %q sem rótulo (devolveu o valor cru)", reason)
@@ -217,6 +218,7 @@ func TestKeyDisabledReasonLabel(t *testing.T) {
 		want string
 	}{
 		{"*string", ptrS("no_plan"), "sem plano de código ativo"},
+		{"*string quota_monthly (#72)", ptrS("quota_monthly"), "cota mensal da assinatura esgotada"},
 		{"*string nil", (*string)(nil), ""},
 		{"string", "auth_failed", "autenticação recusada"},
 		{"domínio", domain.ReasonErrorThreshold, "erros consecutivos"},
