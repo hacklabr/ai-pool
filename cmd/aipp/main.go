@@ -331,6 +331,11 @@ func main() {
 		// mesma instância do serviço (mesma view em memória).
 		if quotaService != nil {
 			adminApp.SetKeyQuotaService(quotaService)
+			// RF-18: a MESMA view informa ao cartão quando a última leitura foi
+			// no_plan, para nenhuma data antiga do banco prometer reativação.
+			if outcomeView, ok := quotaView.(domain.QuotaOutcomeView); ok {
+				adminApp.SetQuotaOutcomeView(outcomeView)
+			}
 			// (#40) desbloqueio pela leitura no teste de chaves (429) — mesmo
 			// corretor do auto-disable.
 			if quotaUnlock != nil {

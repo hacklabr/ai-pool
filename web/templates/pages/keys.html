@@ -50,20 +50,7 @@
             <span class="c-key-row__label">{{$k.Label}}</span>
             <span class="c-key-row__provider">{{providerSlug $k.ProviderID $c.Providers}} · created {{fmtTimeRel $k.CreatedAt}}</span>
           </div>
-          <div class="c-key-row__status">
-            <span class="c-status-badge {{keyStatusClass $k.Status}}">{{keyStatusLabel $k.Status}}</span>
-            {{if eq $k.Status "auto_disabled"}}
-              {{if $k.DisabledUntil}}
-                {{$rel := fmtTimeUntil $k.DisabledUntil}}
-                <p class="c-key-row__return">
-                  <span class="c-key-row__return-in">{{if eq $rel "vencido"}}↻ reativação pendente{{else}}↻ volta {{$rel}}{{end}}</span>
-                  <time class="c-key-row__return-at" datetime="{{$k.DisabledUntil.UTC.Format "2006-01-02T15:04:05Z"}}">{{fmtTime $k.DisabledUntil}}</time>
-                </p>
-              {{else}}
-                <div class="c-key-row__meta">⚠ sem data de reativação agendada</div>
-              {{end}}
-            {{end}}
-          </div>
+          {{template "partials/key_return.html" $k.Return}}
           {{/* Grupo de meta: uso 7d, user agent, plano e uso estimado do ciclo. */}}
           <div class="c-key-row__meta-group">
             {{$u := index $c.KeyUsage $k.ID}}

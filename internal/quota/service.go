@@ -163,6 +163,7 @@ func (s *Service) ReadForKey(ctx context.Context, orgID domain.OrganizationID, k
 	if s.view != nil {
 		s.view.Put(*snap)
 	}
+	s.recordOutcome(key.ID, "")
 	s.count(snap.Source, resultOK)
 	s.logger.Debug("quota read ok",
 		"key_id", key.ID, "host", host, "source", snap.Source,
@@ -201,6 +202,17 @@ func (s *Service) Reader() domain.QuotaReader {
 // valor de domain.QuotaErrorKind).
 const resultOK = "ok"
 
+// recordOutcome guarda o desfecho de uma chamada ao provedor quando a view
+// oferece a extensão opcional. Falhas locais anteriores à chamada não passam
+// por aqui e, portanto, não apagam nem substituem o último desfecho conhecido.
+func (s *Service) recordOutcome(keyID domain.ID, kind domain.QuotaErrorKind) {
+	outcomes, ok := s.view.(domain.QuotaOutcomeView)
+	if !ok || outcomes == nil {
+		return
+	}
+	outcomes.PutOutcome(keyID, domain.QuotaOutcome{Kind: kind, At: s.now()})
+}
+
 // errNilSnapshot marca um leitor que devolveu (nil, nil) — violação do
 // contrato; tratada como resposta não reconhecida.
 var errNilSnapshot = &domain.QuotaError{
@@ -228,6 +240,7 @@ func (s *Service) fail(keyID domain.ID, host string, took time.Duration, err err
 			"key_id", keyID, "host", host, "source", qe.Source, "kind", kind,
 			"status", qe.Status, "duration_ms", took.Milliseconds())
 	}
+	s.recordOutcome(keyID, kind)
 	s.count(quotaErrorSource(err), string(kind))
 	return err
 }

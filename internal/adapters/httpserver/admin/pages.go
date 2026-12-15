@@ -488,6 +488,10 @@ func (a *App) handlePageAdminKeys(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// O desfecho da última leitura decide se a área de status pode prometer
+	// uma data. Sem a dependência opcional, todos os campos ficam no estado antigo.
+	a.setKeyReturnViews(content.Keys)
+
 	// Uso do plano por ciclo (issue #20, RF-02): janelas semanal/mensal
 	// ancoradas em plan_renewal_date. Cada chave pode ter âncora distinta,
 	// então agrupamos as chaves por JANELA DISTINTA e fazemos UMA query por

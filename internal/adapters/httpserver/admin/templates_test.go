@@ -250,6 +250,11 @@ func TestTemplateRenderer_Keys_MotivoTraduzido(t *testing.T) {
 		KeyUsage:  map[int64]postgres.KeyUsageRow{},
 		PlanUsage: map[int64]keyPlanUsage{},
 	}}
+	content := data.Content.(keysContent)
+	for i := range content.Keys {
+		content.Keys[i].Return = newKeyReturnView(content.Keys[i], nil, false)
+	}
+	data.Content = content
 
 	var buf strings.Builder
 	if err := r.pages["pages/keys.html"].ExecuteTemplate(&buf, "layouts/base.html", data); err != nil {

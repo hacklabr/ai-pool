@@ -40,6 +40,7 @@ type keyQuotaView struct {
 	PlanLabel  string
 	ReadAtText string // "HH:MM" no fuso local
 	Windows    []keyQuotaWindowView
+	Return     *keyReturnView // área OOB do cartão; nil mantém resposta antiga
 }
 
 // keyQuotaWindowView é uma janela de cota já formatada para exibição.
@@ -104,11 +105,16 @@ func (a *App) handleAdminKeyQuota(w http.ResponseWriter, r *http.Request) {
 
 	force := r.URL.Query().Get("refresh") == "1"
 	snap, err := a.keyQuotaService.GetKeyQuota(r.Context(), domain.OrganizationID(sess.OrgID), domain.ID(id), force)
+	var vm keyQuotaView
 	if err != nil {
-		a.renderKeyQuota(w, newKeyQuotaErrorView(id, err))
-		return
+		vm = newKeyQuotaErrorView(id, err)
+	} else {
+		vm = newKeyQuotaView(id, snap)
 	}
-	a.renderKeyQuota(w, newKeyQuotaView(id, snap))
+	// O serviço já registrou o desfecho desta leitura; a área OOB usa esse
+	// estado e o DisabledUntil atual para manter o topo do cartão coerente.
+	a.attachKeyReturnOOB(r, &vm)
+	a.renderKeyQuota(w, vm)
 }
 
 // renderKeyQuota escreve o partial como fragmento HTML.

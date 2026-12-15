@@ -161,6 +161,10 @@ type keyListItem struct {
 	PlanRenewalDate *string   `json:"plan_renewal_date,omitempty"`
 	PlanQuotaTokens *int64    `json:"plan_quota_tokens,omitempty"`
 	CreatedAt       time.Time `json:"created_at"`
+	// Campos somente da página: o desfecho no_plan e a área de retorno já
+	// construída não fazem parte do payload JSON da API de chaves.
+	NoPlan bool          `json:"-"`
+	Return keyReturnView `json:"-"`
 }
 
 // createKeyRequest payload de POST /api/web/admin/keys.
