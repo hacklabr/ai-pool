@@ -11,6 +11,16 @@ adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Painel admin: botão "Desativar" também em chave auto-desativada (ao lado de "Forçar
   reativação"); o disable manual tira a chave do LRU na hora e registra na auditoria o
   estado anterior (status, motivo e data) (#68)
+- Resfriamento curto para chave recusada por limite de requisições simultâneas —
+  `AIPP_CONCURRENCY_COOLDOWN` (5s; 0 desliga) — e ação de auditoria
+  `provider_key.cooldown` na entrada em resfriamento (#66)
+
+### Fixed
+- Chave não é mais auto-desativada por recusa de limite de concorrência do
+  provedor (Kimi 403/429 "concurrent request limit", Z.ai 429 código 1302/3009):
+  a recusa não conta como erro, a classe em `usage_logs` passa a ser `rate_limit`
+  e a requisição segue por outra chave; no teste de chaves, 403 e 429 de
+  concorrência não alteram o status (#66)
 
 ## [0.14.0] - 2026-12-14
 
