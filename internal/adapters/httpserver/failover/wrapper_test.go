@@ -112,6 +112,13 @@ func (e *seqRoutingEngine) snapshot() (failed []domain.ID, succeeded domain.ID) 
 	return append([]domain.ID{}, e.failed...), e.succeeded
 }
 
+// refusedSnapshot devolve as chaves que passaram por OnKeyConcurrencyRefused.
+func (e *seqRoutingEngine) refusedSnapshot() []domain.ID {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]domain.ID{}, e.refused...)
+}
+
 // hungSSEHandler responde 200 + headers SSE e NUNCA envia byte do corpo
 // (reproduz o first-byte timeout: o provedor aceitou e travou).
 func hungSSEHandler(w http.ResponseWriter, r *http.Request) {
@@ -319,5 +326,190 @@ func TestChainWrapper_ClientCancelBeforeFirstChunkDoesNotPenalizeKey(t *testing.
 	}
 	if events := usage.snapshot(); len(events) != 0 {
 		t.Errorf("registros de uso = %d, want 0 (nada foi entregue ao cliente); got %+v", len(events), events)
+	}
+}
+
+// =============================================================================
+// Fila de espera por vaga (RF-21, #67, ADR-0020) no caminho REAL: proxy +
+// ChainWrapper + FailoverChain + KeySlots contra um upstream httptest.
+// =============================================================================
+
+// stickyRoutingEngine devolve a mesma chave de afinidade a cada resolução e
+// marca a ocupação no KeySlots na recusa de concorrência, como o motor real.
+type stickyRoutingEngine struct {
+	seqRoutingEngine
+	slots *routing.KeySlots
+	hold  time.Duration
+	res   *domain.KeyResolution
+}
+
+func (e *stickyRoutingEngine) ResolveKeyWithAffinity(
+	_ context.Context, _ domain.OrganizationID, _ domain.ID, _ string, _ string, _ []domain.ID,
+) (*domain.KeyResolution, error) {
+	return e.res, nil
+}
+
+func (e *stickyRoutingEngine) OnKeyConcurrencyRefused(_ context.Context, _ domain.OrganizationID, keyID domain.ID, providerID domain.ID, _ string, statusCode int, body []byte) error {
+	e.seqRoutingEngine.OnKeyConcurrencyRefused(context.Background(), 0, keyID, providerID, "", statusCode, body)
+	e.slots.MarkSaturated(keyID, providerID, e.slots.Inflight(keyID), statusCode, body, e.hold)
+	return nil
+}
+
+// nonStreamRequest é um chat completion não-streaming válido.
+func nonStreamRequest(ctx context.Context) *http.Request {
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer sk-aipp-TESTTEST-"+strings.Repeat("x", domain.SecretLength))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Conversation-ID", "conv-1")
+	return req
+}
+
+// kimiRefusedThenOK é um upstream que recusa por concorrência nas primeiras
+// `refusals` requisições e responde 200 com uso depois; registra o
+// Authorization de cada hit para provar que a chave foi a mesma.
+func kimiRefusedThenOK(t *testing.T, refusals int32) (*httptest.Server, *atomic.Int32, func() []string) {
+	t.Helper()
+	var hits atomic.Int32
+	var mu sync.Mutex
+	var auths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auths = append(auths, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if hits.Add(1) <= refusals {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"You've reached your concurrent request limit. Please retry later.","type":"rate_limit_error"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"olá"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), auths...)
+	}
+}
+
+// newProxyWithWaitingChain monta o caminho real com a fila de espera ligada
+// sobre um KeySlots compartilhado e o engine de afinidade fixa na chave 1.
+func newProxyWithWaitingChain(t *testing.T, upstreamURL string, waitCap, hold time.Duration) (*proxy.Server, *stickyRoutingEngine, *routing.KeySlots, *countingUsageCollector) {
+	t.Helper()
+	cfg := &config.Config{
+		DevMode:                       true,
+		UpstreamOverallTimeout:        5 * time.Second,
+		UpstreamFirstByteTimeout:      2 * time.Second,
+		UpstreamIdleChunkTimeout:      2 * time.Second,
+		UpstreamResponseHeaderTimeout: 2 * time.Second,
+		RequestBodyMaxBytes:           1 << 20,
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	server := proxy.NewServer(cfg, logger, acceptAllValidator{}, unusedKeyResolver{}, http.DefaultClient)
+	usage := &countingUsageCollector{}
+	server.SetUsageCollector(usage)
+
+	slots := routing.NewKeySlots(routing.WithSlotsLogger(logger))
+	engine := &stickyRoutingEngine{slots: slots, hold: hold, res: &domain.KeyResolution{
+		Provider:       domain.Provider{ID: 1, Slug: "kimi", BaseURL: upstreamURL, APISpec: "openai"},
+		Key:            domain.ProviderKey{ID: 1, ProviderID: 1, Status: domain.KeyStatusEnabled},
+		DecryptedValue: []byte("secret"),
+		ViaAffinity:    true,
+	}}
+	backoff := routing.BackoffConfig{Base: time.Millisecond, Cap: 5 * time.Millisecond}
+	server.SetFailoverChain(NewChainWrapper(engine, server, http.DefaultClient, backoff, logger,
+		routing.WithKeyWait(routing.KeyWaitConfig{Slots: slots, Enabled: true, WaitCap: waitCap, Hold: hold})))
+	return server, engine, slots, usage
+}
+
+// TestChainWrapper_AffinityWaitsForSlotAndStaysOnSameKey (critério de
+// aceite, #67): a chave de afinidade é recusada por concorrência; o proxy
+// espera a vaga (sondagem) e reenvia na MESMA chave — o Authorization dos
+// dois hits é o mesmo —, o cliente recebe o 200, a chave não é penalizada e
+// o em-voo termina em zero. Uso: só a resposta entregue vira linha.
+func TestChainWrapper_AffinityWaitsForSlotAndStaysOnSameKey(t *testing.T) {
+	upstream, hits, auths := kimiRefusedThenOK(t, 1)
+	server, engine, slots, usage := newProxyWithWaitingChain(t, upstream.URL, 2*time.Second, 40*time.Millisecond)
+	rec := httptest.NewRecorder()
+
+	start := time.Now()
+	server.Handler().ServeHTTP(rec, nonStreamRequest(context.Background()))
+	elapsed := time.Since(start)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 na mesma chave; body = %q", rec.Code, rec.Body.String())
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("upstream atingido %d vezes, want 2 (recusa + reenvio após a vaga)", got)
+	}
+	if a := auths(); len(a) != 2 || a[0] == "" || a[0] != a[1] {
+		t.Errorf("Authorization dos hits = %q, want o mesmo segredo da chave 1 nos dois", a)
+	}
+	if elapsed < 30*time.Millisecond {
+		t.Errorf("levou %v, want ≥ hold (a espera aconteceu antes do reenvio)", elapsed)
+	}
+	failed, succeeded := engine.snapshot()
+	if len(failed) != 0 {
+		t.Errorf("OnKeyFailed = %v, want vazio (recusa de concorrência não penaliza)", failed)
+	}
+	if succeeded != 1 {
+		t.Errorf("OnKeySucceeded = %v, want chave 1", succeeded)
+	}
+	if r := engine.refusedSnapshot(); len(r) != 1 || r[0] != 1 {
+		t.Errorf("OnKeyConcurrencyRefused = %v, want [1]", r)
+	}
+	if n := slots.Inflight(1); n != 0 {
+		t.Errorf("Inflight final = %d, want 0", n)
+	}
+	events := usage.snapshot()
+	if len(events) != 1 {
+		t.Fatalf("registros de uso = %d, want 1 (só a resposta entregue); got %+v", len(events), events)
+	}
+	if sc := events[0].StatusCode; sc == nil || *sc != http.StatusOK {
+		t.Errorf("status_code do registro = %v, want 200", sc)
+	}
+}
+
+// TestChainWrapper_WaitCapRelaysOriginalRefusalToClient (critério de aceite,
+// #67): a chave segue recusando até o teto — o cliente recebe o 429 ORIGINAL
+// do provedor (status e corpo), nunca um 502 do pool, e a resposta entregue é
+// a única linha de uso.
+func TestChainWrapper_WaitCapRelaysOriginalRefusalToClient(t *testing.T) {
+	const body = `{"error":{"message":"You've reached your concurrent request limit. Please retry later.","type":"rate_limit_error"}}`
+	upstream, hits, _ := kimiRefusedThenOK(t, 1<<30)
+	server, engine, slots, usage := newProxyWithWaitingChain(t, upstream.URL, 120*time.Millisecond, 30*time.Millisecond)
+	rec := httptest.NewRecorder()
+
+	start := time.Now()
+	server.Handler().ServeHTTP(rec, nonStreamRequest(context.Background()))
+	elapsed := time.Since(start)
+
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429 (a recusa original do provedor); body = %q", rec.Code, rec.Body.String())
+	}
+	if rec.Body.String() != body {
+		t.Errorf("body = %q, want o corpo ORIGINAL %q", rec.Body.String(), body)
+	}
+	if elapsed < 100*time.Millisecond || elapsed > 2*time.Second {
+		t.Errorf("levou %v, want ≈ teto (120ms)", elapsed)
+	}
+	if got := hits.Load(); got < 2 || got > 8 {
+		t.Errorf("upstream atingido %d vezes, want entre 2 e 8 (sondagens por hold até o teto)", got)
+	}
+	failed, succeeded := engine.snapshot()
+	if len(failed) != 0 || succeeded != 0 {
+		t.Errorf("OnKeyFailed = %v OnKeySucceeded = %v, want nada (a recusa não é erro da chave)", failed, succeeded)
+	}
+	if n := slots.Inflight(1) + slots.Waiters(1); n != 0 {
+		t.Errorf("Inflight+Waiters final = %d, want 0", n)
+	}
+	events := usage.snapshot()
+	if len(events) != 1 {
+		t.Fatalf("registros de uso = %d, want 1 (a recusa entregue); got %+v", len(events), events)
+	}
+	if sc := events[0].StatusCode; sc == nil || *sc != http.StatusTooManyRequests {
+		t.Errorf("status_code do registro = %v, want 429", sc)
 	}
 }

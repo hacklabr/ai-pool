@@ -41,16 +41,20 @@ type ChainWrapper struct {
 // upstreamClient:   http.Client com pooling (proxy.NewUpstreamClient).
 // backoff:          configuração de backoff entre tentativas.
 // logger:           logger estruturado.
+// opts:             opções do chain (routing.WithKeyWait habilita a fila de
+//
+//	espera por vaga, RF-21 — mesmo KeySlots do motor).
 func NewChainWrapper(
 	engine domain.RoutingEngine,
 	server *proxy.Server,
 	upstreamClient *http.Client,
 	backoff routing.BackoffConfig,
 	logger *slog.Logger,
+	opts ...routing.ChainOption,
 ) *ChainWrapper {
 	return &ChainWrapper{
 		engine:         engine,
-		chain:          routing.NewFailoverChain(engine, backoff, logger),
+		chain:          routing.NewFailoverChain(engine, backoff, logger, opts...),
 		server:         server,
 		upstreamClient: upstreamClient,
 	}
