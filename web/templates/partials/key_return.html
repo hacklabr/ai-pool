@@ -20,5 +20,14 @@
     {{else}}
       <p class="c-key-row__meta">⚠ sem data de reativação agendada</p>
     {{end}}
+    {{/* (#72) A data acima é a provisória de sempre (Retry-After/1h ou espera
+         progressiva): a última recusa foi a cota mensal da assinatura, que a
+         leitura não vê, e sem a data de renovação do plano não há como
+         calcular o retorno real. */}}
+    {{if .MonthlyNoRenewal}}
+      <p class="c-key-row__return" role="status">
+        <span class="c-key-row__return-in">⚠ sem data de renovação do plano — não é possível calcular o retorno da cota mensal</span>
+      </p>
+    {{end}}
   {{end}}
 </div>{{end}}
