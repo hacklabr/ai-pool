@@ -1,6 +1,6 @@
 # PRD — AI Provider Pool (documento vivo)
 
-> Criado em: 2026-08-13 · Última revisão: 2026-12-14 (round R12 — cota real dos planos, RF-14 a RF-17)
+> Criado em: 2026-08-13 · Última revisão: 2026-12-15 (round R18 — requisições simultâneas, RF-20 a RF-22)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo de referência: descreve **como o produto é hoje**, derivado do código.
 > Fontes: `README.md`, `DECISIONS.md`, `ROADMAP.md`, `internal/`, `web/`, `migrations/`.
@@ -44,6 +44,10 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
 - **Failover transparente** entre chaves do mesmo provedor em 401/403/429/5xx/
   erro de rede/timeout; **não** faz failover em 400/404/413 nem após o primeiro
   chunk útil do stream. Backoff 200 ms–5 s com full jitter (`crypto/rand`).
+  **Exceção — recusa de concorrência** (RF-20/RF-21): quando o corpo da recusa
+  indica limite de requisições simultâneas, a chave não é penalizada e a
+  requisição **espera a vaga em vez de migrar** — na própria chave, se tem
+  afinidade; na fila do provedor, se é sessão nova e todas estão ocupadas.
 - Resposta inclui header `X-Context-Cache: HIT|MISS`.
 
 ### RF-02 — Proxy OpenAI-compatible
@@ -61,6 +65,10 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   configuráveis), com motivo classificado (`quota_exceeded`, `rate_limited`,
   `error_threshold`, `auth_failed`, `parse_failed_retry`; `no_plan` vem da
   leitura da cota — RF-18).
+- **Recusa por limite de requisições simultâneas não conta** para o limiar nem
+  dispara a espera progressiva (RF-20): a chave fica alguns segundos em
+  resfriamento e, com a fila de espera ligada, marcada como ocupada até a vaga
+  abrir (RF-21).
 - **Parse da mensagem de erro do provedor** (registry de parsers por provedor)
   para extrair a data de liberação de cota → `disabled_until`. Essa data é
   **provisória** (auditoria `disabled_until_source: error_text`).
@@ -82,7 +90,9 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   (provedor aplica o default); 200 reabilita, 401 marca `auth_failed`; 403
   marca `auth_failed` EXCETO quando o corpo indica limite concorrente
   transitório (ex.: "concurrent request limit") — não altera o status, apenas
-  reporta; 429 marca `quota_exceeded` com `Retry-After` (ou 1 h como fallback),
+  reporta; o mesmo vale para 429 de concorrência, pelo detector compartilhado
+  com o roteamento (RF-20); 429 de cota marca `quota_exceeded` com
+  `Retry-After` (ou 1 h como fallback),
   data também corrigível pela leitura da cota (RF-15).
 
 ### RF-04 — Tokens de API para usuários (`sk-aipp-...`)
@@ -96,10 +106,12 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
 
 ### RF-05 — Painel admin (server-rendered)
 - Telas: login (multi-step com slots MFA/OAuth reservados), dashboard, usuários,
-  detalhe de usuário, provedores, modelos, chaves (4 estados visuais +
-  force enable/disable + o bloco **"cota no provedor"** por chave, com barras de
-  medição, faixas de cor e motivo em PT-BR, carregado sob demanda — RF-14),
-  tokens, meus tokens, meu uso, auditoria.
+  detalhe de usuário, provedores, modelos, chaves (4 estados visuais + selo
+  **"ocupada"** com requisições em curso e na fila + campo **"espera máxima por
+  vaga"** por chave, RF-21 + "Desativar" também em chave auto-desativada,
+  RF-22 + force enable/disable + o bloco **"cota no provedor"** por chave, com
+  barras de medição, faixas de cor e motivo em PT-BR, carregado sob demanda —
+  RF-14), tokens, meus tokens, meu uso, auditoria.
 - RBAC `admin`/`user`: `/web/admin/*` e `/api/web/admin/*` exigem role admin;
   `/web/me/*` e `/web/dashboard` para qualquer role (user vê só o próprio uso).
 - Sessão cookie `aipp_sess` HttpOnly + SameSite=Lax + Secure (prod), TTL 12 h;
@@ -485,6 +497,75 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   Usuário A→Z. Cabeçalho com `aria-sort` e indicador ▲/▼ (`aria-hidden`) só
   na coluna ativa; Ações não é ordenável.
 
+### RF-20 — Recusa por limite de requisições simultâneas nunca bloqueia a chave
+- **Sinal de concorrência:** HTTP 403 ou 429 cujo corpo indica limite
+  simultâneo — Kimi: texto "concurrent request limit" (em 403, como na
+  produção, ou em 429, como na documentação oficial); Z.ai: 429 com código
+  `1302` ou `3009` (ou texto de concorrência). Um único detector
+  (`routing.IsConcurrencyRefusal`, função pura) serve ao roteamento e ao teste
+  de chaves — a regra da #33 passa a valer também para 429.
+- Recusa assim identificada **não conta** para o limiar de 5 erros em 2 min,
+  **não dispara** a espera progressiva e **não** grava `auth`: a classe do erro
+  em `usage_logs.error_class` é `rate_limit`; a camada do limite na auditoria é
+  `concurrency`.
+- No lugar, **resfriamento curto** da chave (`AIPP_CONCURRENCY_COOLDOWN`,
+  5 s; 0 desliga): sessões novas preferem outras chaves até expirar; expirado,
+  a chave volta a ser candidata normalmente. Afinidade não olha o resfriamento.
+- A entrada em resfriamento é auditada **na borda** (só quando a chave entra;
+  repetição dentro do resfriamento não gera nova linha): ação
+  `provider_key.cooldown`, metadata `reason: rate_limited`, `trigger:
+  concurrency_limit`, `status_code`, `provider_slug`, `limit_layer:
+  concurrency` e a mensagem upstream sanitizada.
+- Com a fila de espera desligada (`AIPP_KEY_WAIT_ENABLED=false`), a requisição
+  recusada segue para a próxima chave como antes; ligada, vale a RF-21.
+- Métrica `aipp_key_concurrency_refusals_total{provider}`.
+
+### RF-21 — Vaga por chave e fila de espera, com prioridade para a afinidade
+- **Saturação reativa, sem número configurado.** O pool conta, em memória, as
+  requisições em curso por chave (`KeySlots`: do envio ao fim do stream) e
+  marca como **ocupada** a chave que o provedor recusou por concorrência,
+  guardando a recusa original (status e corpo). A vaga abre quando uma
+  requisição em curso na chave termina (em-voo abaixo do nível da recusa) ou
+  por sondagem a cada `AIPP_CONCURRENCY_COOLDOWN` (cliente externo usando a
+  mesma chave).
+- **Afinidade espera e não migra:** requisição com afinidade cuja chave está
+  ocupada espera a vaga nela, sem migrar enquanto durar a recusa de
+  concorrência (ADR-0020). **Sessão nova** escolhe entre chaves não-ocupadas;
+  com todas ocupadas, espera na fila "qualquer chave" do provedor e re-resolve
+  quando uma vaga abre.
+- **Teto de espera por chave**, campo "espera máxima por vaga" no painel
+  (coluna `provider_keys.concurrency_wait_cap_ms`, NULL = default global
+  `AIPP_KEY_WAIT_CAP`, 5 min), sempre limitado pelo tempo total do request
+  (RF-02: 10 min). A espera acontece **antes do envio** ao provedor, sob o
+  contexto do request — o cliente que desistir cancela a espera e o pool
+  limpa a fila.
+- **Ao estourar o teto** com a chave ainda recusando: o cliente recebe o
+  **429 original do provedor**, no formato original (o SDK retenta) — nunca um
+  erro inventado pelo pool, nunca migração.
+- Nenhuma chamada de rede ou banco entra na escolha nem na espera; o em-voo
+  nunca vaza: `release` em toda saída da tentativa (sucesso, erro, erro do
+  cliente, cancelamento, stream encerrado ou interrompido).
+- **Visibilidade:** selo **"ocupada"** no cartão da chave com "N em curso · M
+  na fila"; métricas `aipp_key_inflight{provider}`, `aipp_key_waiters{provider}`,
+  `aipp_key_wait_duration_seconds{provider}` e
+  `aipp_key_wait_exhausted_total{provider}`.
+- Interruptor `AIPP_KEY_WAIT_ENABLED` (ligado; desligado = só a RF-20).
+- Não coberto: a Z.ai, em alguns casos, derruba a conexão em vez de responder —
+  sem corpo para classificar, segue o caminho de hoje.
+
+### RF-22 — Admin pode desativar manualmente chave auto-desativada
+- O cartão de chave `auto_disabled` oferece **"Desativar"** ao lado de "Forçar
+  reativação"; em chave ativa, "Desativar" continua como hoje; em chave
+  desativada manualmente, só "Forçar reativação".
+- A transição `auto_disabled → manual_disabled` zera a data agendada
+  (`disabled_until` NULL), grava motivo `manual`, tira a chave das candidatas
+  do LRU (notificação explícita pelo handler) e registra na auditoria
+  (`provider_key.manual_disable`) o estado anterior — status, motivo e data
+  que valiam.
+- O agendador de reativação (30 s) e a reativação lazy **nunca** devolvem uma
+  chave `manual_disabled`: a lista só pega `auto_disabled` com data.
+- "Forçar reativação" continua disponível e sujeito à guarda da RF-18.
+
 ## 3. Requisitos não-funcionais
 
 ### RNF-S — Segurança
@@ -517,9 +598,12 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   correção da data de desbloqueio (RF-15) roda fora do request.
 
 ### RNF-O — Observabilidade
-- Logs JSON com níveis; logs CONTEXT CACHE HIT/MISS; 8 métricas Prometheus no
-  código (endpoint gated), entre elas `aipp_quota_reads_total{source,result}` e
-  `aipp_quota_poll_disables_total`; preparado para OpenTelemetry (request_id/trace_id);
+- Logs JSON com níveis; logs CONTEXT CACHE HIT/MISS; 13 métricas Prometheus no
+  código (endpoint gated), entre elas `aipp_quota_reads_total{source,result}`,
+  `aipp_quota_poll_disables_total`, `aipp_key_concurrency_refusals_total{provider}`,
+  `aipp_key_inflight{provider}`, `aipp_key_waiters{provider}`,
+  `aipp_key_wait_duration_seconds{provider}` e
+  `aipp_key_wait_exhausted_total{provider}`; preparado para OpenTelemetry (request_id/trace_id);
   stack recomendada Loki + Fluent-bit + Grafana.
 
 ### RNF-R — Confiabilidade e retenção

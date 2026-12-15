@@ -1,6 +1,6 @@
 # Arquitetura — AI Provider Pool
 
-> Criado em: 2026-08-13 · Última revisão: 2026-12-14 (subsistema de cota real dos planos, §4)
+> Criado em: 2026-08-13 · Última revisão: 2026-12-15 (concorrência por chave, §4b)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo de referência: descreve **como o produto é hoje**. Decisões e seus
 > motivos vivem em `decisions/` (ADRs).
@@ -9,7 +9,9 @@
 de provedores (Gemini, Mistral, DeepSeek, Z.ai, Kimi…) e distribui requisições entre elas com
 balanceamento LRU, failover transparente, afinidade de cache de contexto, auto-disable/reativação
 de chaves, leitura da cota real do plano por chave (painel, desbloqueio, escolha de chave e
-desativação antecipada — §4), governança (usuários, tokens `sk-aipp-...`, RBAC) e auditoria.
+desativação antecipada — §4), controle de concorrência por chave (recusa de simultâneas espera a
+vaga em vez de penalizar a chave — §4b), governança (usuários, tokens `sk-aipp-...`, RBAC) e
+auditoria.
 Interface admin server-rendered (Go `html/template` + HTMX + Alpine.js + ECharts).
 
 **Stack:** Go 1.26 (`net/http` puro no hot path; Beego apenas como placeholder residual),
@@ -80,19 +82,19 @@ Pontos estruturais:
 | `cmd/aipp` | Entrypoint: config, composição de adapters, subcomandos CLI (`--migrate-only`, `--bootstrap-admin-username`), graceful shutdown, background jobs (scheduler de reativação, rollup, model sync, poller de cota) | todos os `internal/*` |
 | `internal/config` | Config 12-factor via env vars; validação dev/prod (prod exige `DATABASE_URL`, `KEK_PATH`, pepper, `SSRF_ALLOW_HTTP=false`) | stdlib |
 | `internal/domain` | Entidades (User, APIToken, Provider, ProviderKey, Model), portas (stores, validators, engine, crypto), erros sentinelas, SSRF guard, Argon2id, tokens `sk-aipp-`, convites, sessões; cota real por chave (`quota.go`: fotografia `QuotaSnapshot`, janelas normalizadas, classificação de falhas `QuotaError` — inclui `no_plan` —, portas `QuotaReader`/`QuotaView`), motivos de desativação (`ReasonNoPlan`, sem data) | stdlib + argon2id |
-| `internal/routing` | RoutingEngine (afinidade → escolha por folga na cota → LRU), FailoverChain (stateful, backoff exponencial com full jitter via crypto/rand), AutoDisableManager (threshold 5 erros/2min, backoff crescente), ParserRegistry (extrai data de liberação de cota), QuotaUnlockCorrector (corrige a data de desbloqueio pela leitura, fora do request), ReactivationScheduler (tick 30s) | domain, observability |
+| `internal/routing` | RoutingEngine (afinidade → escolha por folga na cota → LRU; chaves ocupadas fora da escolha de sessão nova), FailoverChain (stateful, backoff exponencial com full jitter via crypto/rand; recusa de concorrência espera a vaga em vez de fazer failover), KeySlots (em-voo por chave, saturação reativa, filas de espera — §4b), detector de concorrência `IsConcurrencyRefusal`, AutoDisableManager (threshold 5 erros/2min, backoff crescente; recusa de concorrência não conta), ParserRegistry (extrai data de liberação de cota), QuotaUnlockCorrector (corrige a data de desbloqueio pela leitura, fora do request), ReactivationScheduler (tick 30s) | domain, observability |
 | `internal/usage` | Collector assíncrono (canal 10k, batch 100, flush 1s, dead-letter), parser de `usage` do provedor (non-stream + SSE), RollupJob (agrega última hora a cada 1min) | domain, postgres |
 | `internal/quota` | Leitura da cota real: `Service` (carrega chave → provedor → há leitor? → decifra → lê com timeout → carimba a fotografia → view → métrica), `Resolver` (adapter para `routing.QuotaResetResolver`), `Poller` (rodada periódica: desativa chave ativa com janela esgotada, corrige data de chave auto-desativada) | domain, routing (portas e constantes de auditoria), observability |
 | `internal/observability` | Métricas Prometheus (`aipp_*`), helpers únicos com sanitizers de label | prometheus/client_golang |
 | `internal/adapters/httpserver/proxy` | Proxy Core: auth middleware (DB hit), parse parcial do body, forwarder (bytes originais, allowlist de headers, strip de prefixo `/v1`/`/api`), streaming SSE com 3 timeouts, erros formato OpenAI, registro de uso | domain, config, observability |
 | `internal/adapters/httpserver/failover` | ChainWrapper: integra routing.FailoverChain ao proxy.Server sem import cíclico; computa conversationKey (X-Session-Id/X-Conversation-ID ou hash SHA-256 do prefixo) | proxy, routing |
-| `internal/adapters/httpserver/admin` | UI + API admin: sessões (cookie httpOnly + CSRF double-submit), RBAC (role admin/user), CRUD completo, convites, teste de chaves (429 dispara a correção da data pela leitura; 200 só ativa com plano, #60), guardas `no_plan` (force-enable 409, cadastro nasce desativado), dashboard/auditoria JSON, bloco "cota no provedor" por chave (faixas, medidores, motivo do provedor), helper de template `keyDisabledReasonLabel`, templates | postgres, domain |
+| `internal/adapters/httpserver/admin` | UI + API admin: sessões (cookie httpOnly + CSRF double-submit), RBAC (role admin/user), CRUD completo, convites, teste de chaves (429 de cota dispara a correção da data pela leitura; 403/429 de concorrência não altera status; 200 só ativa com plano, #60), guardas `no_plan` (force-enable 409, cadastro nasce desativado), "Desativar" também em chave auto-desativada (audita o estado anterior, notifica o LRU), dashboard/auditoria JSON, bloco "cota no provedor" por chave (faixas, medidores, motivo do provedor), selo "ocupada" e campo "espera máxima por vaga" por chave, helper de template `keyDisabledReasonLabel`, templates | postgres, domain |
 | `internal/adapters/postgres` | Pool pgx, migrations (golang-migrate + embed.FS), 10 repositórios (`*_repo.go`), TokenValidator (HMAC+pepper, constant-time), KeyResolver, adapters de portas do routing (`routing_adapters.go`), `KeyRepo.AdjustAutoDisabled`, `KeyRepo.ApplyTestStatus` (única escrita `auto_disabled` sem data, usada pelo `no_plan`) | pgx/v5, golang-migrate |
 | `internal/adapters/store` | Implementações in-memory: LRU (com dirty-tracking + flush debounce 60s), afinidade (TTL 30min, LRU eviction), sessões (12h), rate-limit (x/time/rate), `MemoryQuotaView` (última leitura de cota por chave), IdentityDecryptor (dev) | domain, x/time |
 | `internal/adapters/providerquota` | Leitores HTTP da API de uso por host (`Registry` implementa `domain.QuotaReader`; tabela fixa `api.z.ai` → Z.ai, `api.kimi.com` → Kimi; `parse.go` decodificação defensiva: percentual, epoch/RFC3339, duração → janela normalizada; resposta real híbrida da Kimi; payload vazio e "no coding plan" classificados como `no_plan`) | domain, routing (`SanitizeUpstreamMessage`) |
 | `internal/adapters/crypto` | Envelope encryption AES-256-GCM: map KEK por `encryption_key_id` (rotação), formato `nonce‖ciphertext‖tag`, `LoadKEKFromFile` (32 bytes raw) | stdlib crypto |
 | `internal/adapters/security` | `SanitizingHandler` (slog): redação por nome de atributo + regexes de secrets (tokens sk-aipp, Bearer, AWS/Google keys, Authorization) | stdlib slog |
-| `migrations/` | Fonte de verdade do schema (8 pares up/down), embed.FS | golang-migrate |
+| `migrations/` | Fonte de verdade do schema (9 pares up/down), embed.FS | golang-migrate |
 | `web/` | Templates (8+ telas) + CSS ITCSS/BEM via embed.FS; JS libs via CDN com SRI | html/template |
 | `deploy/helm/ai-pool` | Chart completo: app Deployment, PostgreSQL StatefulSet nativo, migration Job hook, ESO, Ingress (annotations SSE), NetworkPolicy | Helm v3 |
 
@@ -108,6 +110,7 @@ sequenceDiagram
     participant FW as failover.ChainWrapper
     participant FC as routing.FailoverChain
     participant E as RoutingEngine
+    participant KS as routing.KeySlots (mem)
     participant U as Upstream (provedor)
     participant UC as usage.Collector
     participant DB as PostgreSQL
@@ -119,10 +122,11 @@ sequenceDiagram
     P->>RL: Allow("token:<id>") — 429 + Retry-After se excedido<br/>(registrado no usage_log com error_class=rate_limit)
     P->>FW: ExecuteProxyRequest(ctx c/ overall timeout)
     FW->>FW: conversationKey = X-Session-Id | X-Conversation-ID<br/>| hash SHA-256 do prefixo das mensagens
-    loop até sucesso ou esgotamento
+    loop até sucesso, esgotamento ou teto de espera
         FC->>E: ResolveKeyWithAffinity(model, convKey, exclude=triedKeys)
         E->>DB: reativação lazy de chaves expiradas +<br/>provider por model + chaves usable
-        E->>E: afinidade? → senão folga da cota em memória (RF-16) → LRU (PickLeastUsed) → decrypt AES-GCM
+        E->>E: afinidade? → senão folga da cota em memória (RF-16) → LRU (PickLeastUsed) → decrypt AES-GCM<br/>chaves ocupadas ficam fora da escolha de sessão nova (§4b)
+        FC->>KS: Acquire: conta em-voo e ESPERA enquanto a chave está ocupada<br/>(afinidade espera na própria chave; sessão nova espera a fila do provedor; teto por chave, RF-21)
         FC->>U: request (auth trocada, body ORIGINAL, UA override)
         alt 2xx
             U-->>C: resposta (copy ou streaming SSE; commit)
@@ -130,12 +134,16 @@ sequenceDiagram
             FC->>UC: RecordProxyUsage(tokens, latência, provider/key)
         else 400/404/413 (erro do cliente)
             U-->>C: repassado sem failover
+        else 403/429 de CONCORRÊNCIA (corpo identifica limite simultâneo, RF-20)
+            FC->>KS: MarkSaturated (chave ocupada; NÃO penaliza) — auditoria de borda provider_key.cooldown
+            Note over FC: sem OnKeyFailed, sem triedKeys, sem backoff; teto estourado →<br/>repassa ao cliente o 429 ORIGINAL do provedor (ADR-0020)
         else 401/403/429/5xx/rede (retryable)
             FC->>E: OnKeyFailed → AutoDisableManager.RecordError
             Note over E,DB: ≥5 erros/2min → CAS status=auto_disabled<br/>disabled_until = data parseada do erro<br/>ou backoff crescente (1m→24h)
             Note over E: após o CAS vencer: leitura da cota em segundo plano (§4)<br/>troca a data provisória pela renovação real (RF-15)
             FC->>FC: triedKeys += key; backoff full-jitter; próxima chave
         end
+        FC->>KS: release (fim da tentativa: stream encerrado, erro ou cancelamento)
     end
     UC-->>DB: batch insert usage_logs (async; falha → dead-letter)
     Note over DB: RollupJob (1min) agrega usage_logs → usage_rollups<br/>ReactivationScheduler (30s) reativa chaves cujo disabled_until passou<br/>Quota Poller (AIPP_QUOTA_POLL_INTERVAL, 5m) relê a cota de cada chave,<br/>alimenta a view e desativa a chave com janela esgotada (§4)
@@ -153,6 +161,9 @@ Invariantes importantes:
   faz seed do LRU a partir do DB — o ranking LRU sobrevive a restarts (main.go:699-728).
 - A escolha por folga não adiciona I/O ao hot path: é uma consulta a mapa em memória
   (`MemoryQuotaView`); a leitura no provedor acontece só fora do request (§4).
+- **Recusa de concorrência não penaliza e não migra** (RF-20/RF-21, ADR-0020): a chave fica
+  ocupada em memória (`KeySlots`, §4b) e a requisição espera a vaga; o em-voo por chave nunca
+  vaza — `release` em toda saída da tentativa.
 
 ## 4. Subsistema de cota real dos planos (RF-14 a RF-18, ADR-0019)
 
@@ -264,9 +275,35 @@ ou a classe do erro — `not_supported`, `auth_failed`, `provider_error`, `malfo
 a desativação por `no_plan` conta só nesta última). Logs só
 com `key_id`, host, tipo de erro e duração — nunca a chave, a URL ou o corpo.
 
+## 4b. Concorrência por chave (RF-20/RF-21, ADR-0020)
+
+Os planos limitam quantas requisições ficam em curso ao mesmo tempo na conta, e o pool não sabe
+o número (não publicado; muda sem aviso). Em vez de configurar um limite, o pool **obedece ao
+sinal do provedor**: a recusa de concorrência identificada no corpo da resposta (texto
+"concurrent request limit"/"concurrency limit" em 403 ou 429 — o Kimi responde 403 na prática e
+429 na documentação; código `1302`/`3009` na Z.ai) **não penaliza a chave** (não conta para o
+limiar de 5 erros/2 min, não dispara a espera progressiva, não grava `auth`) e marca a chave
+como **ocupada**. Tudo em memória, sem I/O no hot path.
+
+| Componente | Papel | Porta que satisfaz / consome |
+|---|---|---|
+| `internal/routing/concurrency.go` | `IsConcurrencyRefusal(slug, status, corpo)` — detector PURO, único para roteamento e teste de chaves (a regra da #33 passa a valer também para 429); `ClassifyLimitLayer` ganha o valor `concurrency`; `ClassifyErrorClass` devolve `rate_limit` | — |
+| `internal/routing/slots.go` | `KeySlots`: por chave, `inflight` (do envio ao fim do stream), ocupação (`saturated`, nível de em-voo na recusa, status + corpo ORIGINAIS da recusa), fila FIFO por chave e fila "qualquer chave" por provedor. Vaga = `release` que baixa o em-voo abaixo do nível da recusa, ou sondagem a cada `AIPP_CONCURRENCY_COOLDOWN` (cliente externo usando a mesma chave) | implementa `domain.SlotLimiter`; leitura pelo painel via `domain.KeyOccupancyView` (setter nil-safe no App admin) |
+| `internal/routing/failover.go` | Ciclo por tentativa: `Acquire` (espera) → envio → `release` em toda saída. Recusa de concorrência: `MarkSaturated` e **sem** `OnKeyFailed`/`triedKeys`/backoff — a re-resolução manda a afinidade para a mesma chave e a sessão nova para outra não-ocupada; `ErrKeyWaitExhausted` → repassa ao cliente a recusa original guardada | consome `domain.SlotLimiter` |
+| `internal/routing/engine.go` | Chave ocupada fica fora da escolha de sessão nova (como as cheias da RF-16); com todas ocupadas, devolve a escolhida com `Saturated=true` para o chain esperar na fila do provedor; afinidade ignora ocupação (vence) | consome `domain.SlotLimiter` (nil-safe) |
+| `provider_keys.concurrency_wait_cap_ms` | Teto de espera por chave (NULL = default `AIPP_KEY_WAIT_CAP`, 5 min); migration `add_key_concurrency_wait_cap`; editável no modal da chave | — |
+
+Interruptores: `AIPP_KEY_WAIT_ENABLED` (ligado; desligado = só a não-penalização, com
+resfriamento curto e failover como antes) e `AIPP_CONCURRENCY_COOLDOWN` (5 s; 0 = sem
+resfriamento). A espera acontece antes do envio, sob o contexto do request (tempo total 10 min);
+o teto efetivo é `min(cap da chave, prazo do contexto)`. Métricas por provedor:
+`aipp_key_concurrency_refusals_total`, `aipp_key_inflight`, `aipp_key_waiters`,
+`aipp_key_wait_duration_seconds`, `aipp_key_wait_exhausted_total`. Limitação conhecida: §8,
+item 14.
+
 ## 5. Persistência
 
-Tabelas (migrations `202606252100` + 7 incrementais):
+Tabelas (migrations `202606252100` + 8 incrementais):
 
 | Tabela | Papel | Notas |
 |---|---|---|
@@ -274,7 +311,7 @@ Tabelas (migrations `202606252100` + 7 incrementais):
 | `users` | usuários admin/user | Argon2id; soft-disable (`status`+`disabled_at`); sem DELETE físico |
 | `api_tokens` | tokens `sk-aipp-[key_id8]-[secret48]` | só `key_id` + `token_hmac` (HMAC-SHA256+pepper); partial unique index por `key_id` entre ativos |
 | `providers` | provedores LLM | `base_url` validada por SSRF guard; `api_spec` pavimenta parsers |
-| `provider_keys` | chaves de provedores (ativo mais sensível) | `encrypted_value` AES-256-GCM; máquina de estados `enabled/auto_disabled/manual_disabled`; `disabled_until` (NULL quando não há retorno agendado: manual, `auth_failed`, `no_plan`), contadores de erro, `version` (lock otimista); CHECK `disabled_reason` inclui `no_plan` (migration 202612141400) |
+| `provider_keys` | chaves de provedores (ativo mais sensível) | `encrypted_value` AES-256-GCM; máquina de estados `enabled/auto_disabled/manual_disabled`; `disabled_until` (NULL quando não há retorno agendado: manual, `auth_failed`, `no_plan`); contadores de erro; `version` (lock otimista); CHECK `disabled_reason` inclui `no_plan` (migration 202612141400); `concurrency_wait_cap_ms` (NULL = default; teto de espera por vaga, §4b) |
 | `models` | modelos por provedor | `context_window`, `output_limit`, `modalities`, `model_aliases`/`model_pricing` JSONB |
 | `rate_limits` | **configuração** de rate limit | contagem fica em memória (x/time/rate), nunca no DB por request |
 | `usage_logs` | log por requisição | **PARTITION BY RANGE (created_at)**, mensal |
@@ -388,10 +425,15 @@ dashboard/"meu uso" ver dados recentes).
 11. **Perda silenciosa aceita em dead-letter.** Se o InsertDeadLetter também falha, o erro é
     descartado (`_ = dlErr`, usage/collector.go:179-183).
 12. **Estado volátil por design (single-réplica).** LRU, afinidade, sessões, rate-limits, a
-    view de cota e a contagem de leituras `no_plan` do poller se perdem em restart (LRU mitigado
+    view de cota, a contagem de leituras `no_plan` do poller e o em-voo/ocupação do `KeySlots`
+    (§4b — a primeira rajada após o restart reaprende o limite) se perdem em restart (LRU mitigado
     por seed/flusher; sessões exigem re-login; contadores do auto-disable zeram; a view de cota
     nasce vazia e é populada na primeira rodada do poller, imediata após o boot — até lá o painel
     lê sob demanda e a escolha de chave cai no LRU; a chave sem plano precisa de mais duas
     rodadas para sair do pool). ROADMAP prevê Redis (Opção B) para ≥2 réplicas.
 13. **Comentários mistos em chinês** em `cmd/aipp/main.go:337` e
     `internal/routing/auto_disable.go:36` — resíduo de geração, fora do padrão PT-BR.
+14. **Z.ai pode derrubar a conexão em vez de responder** ao bater no limite de concorrência
+    (relatos de clientes no endpoint Anthropic): chega ao pool como erro de rede, sem corpo para
+    o detector da §4b classificar, e segue o caminho de hoje (conta para o limiar). Fora do
+    escopo da R18; cobrir exige amostras reais do endpoint OpenAI-compatível.

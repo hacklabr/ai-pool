@@ -1,6 +1,6 @@
 # Jornadas dos usuários — AI Provider Pool (documento vivo)
 
-> Criado em: 2026-08-13 · Última revisão: 2026-12-14 (jornadas 1c, 2.2, 2.5 e 2.7 — cota real dos planos, RF-14 a RF-18)
+> Criado em: 2026-08-13 · Última revisão: 2026-12-15 (jornadas 1c e 2 — requisições simultâneas, RF-20 a RF-22)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo: descreve as jornadas **como existem hoje** no produto.
 > Atores: **Consumidor da API** (role `user`), **Administrador** (role `admin`),
@@ -49,9 +49,19 @@ uma chave de provedor.
    - sem conversa em andamento (sessão nova), o pool prefere a chave com mais
      folga na leitura da cota real do plano, quando há leitura fresca, e evita
      a que consta com a janela estourada; a menos usada recentemente (LRU)
-     desempata e é o plano B. Nada disso atrasa o request (RF-16).
+     desempata e é o plano B. Nada disso atrasa o request (RF-16). Chaves
+     **ocupadas** (limite de simultâneas do provedor) também ficam fora dessa
+     escolha (RF-21).
 3. Se uma chave falha (quota, auth, 5xx), o failover tenta a próxima
    **transparentemente**, antes de qualquer byte chegar ao cliente.
+   - **Exceção — limite de requisições simultâneas** (RF-20/RF-21): quando o
+     provedor recusa por concorrência (403/429 com "concurrent request limit"
+     no Kimi, código 1302 na Z.ai), a chave **não é penalizada** e a conversa
+     em andamento **espera a vaga na própria chave** (não migra, preserva o
+     cache); sessão nova vai para outra chave não-ocupada e, com todas
+     ocupadas, espera na fila. A espera tem teto (5 min por padrão, ajustável
+     por chave); ao estourar, o cliente recebe o 429 original do provedor e o
+     SDK retenta.
 4. Erros legítimos do provedor chegam no formato original — o SDK retenta 429
    sozinho, como faria direto no provedor.
 5. O usuário acompanha o próprio consumo em **Meu Uso** (`/web/me/usage`) e pode
@@ -80,7 +90,8 @@ visibilidade de uso.
      mais exibido.
    - **Testar**: botão "testar" (uma chave ou todas) faz chamada real
      `max_tokens=1` e atualiza status (200 reabilita; 401 → `auth_failed`;
-     429 → `quota_exceeded` com reativação agendada — em provedor com leitor
+     403/429 de concorrência → não altera o status, só reporta, RF-20; 429 de
+     cota → `quota_exceeded` com reativação agendada — em provedor com leitor
      de cota, a data é corrigida em segundo plano pela renovação real, RF-15).
      O 200 **não reativa** quando a leitura da cota diz que a conta não tem
      plano de código ativo: a chave fica desativada, motivo `no_plan`, sem
@@ -99,7 +110,14 @@ visibilidade de uso.
    plano esgotada", "sem plano de código ativo"), contadores de erro e, para
    `auto_disabled`, a data de retorno em destaque no cabeçalho ("↻ volta …",
    "↻ reativação pendente", ou "sem data de reativação agendada"); a legenda
-   "Estados" ocupa uma linha única quebrável; pode forçar disable/enable. O
+   "Estados" ocupa uma linha única quebrável; pode forçar disable/enable —
+   **"Desativar"** aparece tanto em chave ativa quanto em auto-desativada (que
+   passa a "desativada manualmente", sem data de retorno, e não volta sozinha;
+   RF-22), e "Forçar reativação" nas duas formas de desativada. Chave que o
+   provedor recusou por **limite de simultâneas** ganha o selo **"ocupada"**,
+   com "N em curso · M na fila" — não é desativada, só espera a vaga (RF-21);
+   o modal de edição tem o campo "Espera máxima por vaga" (vazio = padrão de
+   5 min). O
    bloco **"cota no provedor"** de cada chave mostra as
    janelas que o provedor informar — nos planos do pool, 5h e semanal — em
    **uma linha compacta por janela**: rótulo, barra curta (até 12 rem) com
@@ -128,9 +146,11 @@ visibilidade de uso.
    breakdowns por usuário/chave/modelo. Janela limitada à retenção dos logs
    (90 dias); visões de longo prazo usam o Dashboard (rollups).
 7. **Auditoria:** tela append-only com filtros — cobre ações de convites e as
-   transições de chave (`provider_key.auto_disable`, `.manual_disable`,
-   `.manual_enable`, `.reactivate`, `.test_disable`, `.test_enable`,
-   `.quota_adjust`; a leitura da cota real marca a origem com
+   transições de chave (`provider_key.auto_disable`, `.manual_disable` (com o
+   estado anterior quando parte de auto-desativada, RF-22), `.manual_enable`,
+   `.reactivate`, `.test_disable`, `.test_enable`, `.quota_adjust`,
+   `.cooldown` — entrada em resfriamento por recusa de concorrência, com
+   `trigger: concurrency_limit`, RF-20; a leitura da cota real marca a origem com
    `trigger: quota_api | quota_poll | quota_read | key_create`); CRUDs
    ainda não auditam (cobertura parcial é dívida conhecida).
 
