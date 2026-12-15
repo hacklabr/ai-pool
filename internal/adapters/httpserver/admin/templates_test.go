@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -270,6 +271,106 @@ func TestTemplateRenderer_Keys_MotivoTraduzido(t *testing.T) {
 	if got := strings.Count(out, "motivo: "); got != 2 {
 		t.Errorf("esperava 2 linhas de motivo (chaves 5 e 6); saída tem %d", got)
 	}
+}
+
+// TestTemplateRenderer_Keys_ActionButtonsByStatus (RF-22, #68): "Desativar"
+// aparece na chave ativa E na auto-desativada (mesmo markup e confirm); "Forçar
+// reativação" aparece na auto-desativada (lado a lado com "Desativar") e na
+// desativada manualmente — e só nelas. A legenda de "Auto-desativada" avisa
+// que o admin pode desativá-la de vez.
+func TestTemplateRenderer_Keys_ActionButtonsByStatus(t *testing.T) {
+	r, err := NewTemplateRenderer(webassets.TemplatesFS())
+	if err != nil {
+		t.Fatalf("NewTemplateRenderer failed: %v", err)
+	}
+	sess := &sessionContext{UserID: 1, OrgID: 1, Username: "admin", Role: "admin", CSRFToken: "csrf"}
+	data := pageData{Title: "Chaves", ActiveNav: "keys", User: sess, CSRFToken: "csrf", Content: keysContent{
+		Keys: []keyListItem{
+			{ID: 5, ProviderID: 3, Label: "ativa", Status: "enabled"},
+			{ID: 6, ProviderID: 3, Label: "auto", Status: "auto_disabled", DisabledReason: ptrS("quota_exceeded"), DisabledUntil: ptrT(time.Now().Add(time.Hour))},
+			{ID: 7, ProviderID: 3, Label: "manual", Status: "manual_disabled", DisabledReason: ptrS("manual")},
+		},
+		Providers: map[int64]string{3: "zai"},
+		KeyUsage:  map[int64]postgres.KeyUsageRow{},
+		PlanUsage: map[int64]keyPlanUsage{},
+	}}
+
+	var buf strings.Builder
+	if err := r.pages["pages/keys.html"].ExecuteTemplate(&buf, "layouts/base.html", data); err != nil {
+		t.Fatalf("render keys failed: %v", err)
+	}
+	out := buf.String()
+
+	if !strings.Contains(out, "reativa na data agendada — ou o admin desativa de vez.") {
+		t.Error("legenda de Auto-desativada deveria mencionar que o admin pode desativá-la de vez")
+	}
+
+	// Botões por status: (chave, tem Desativar, tem Forçar reativação).
+	cases := []struct {
+		id            int64
+		wantDisable   bool
+		wantForceEnbl bool
+	}{
+		{5, true, false}, // ativa: só Desativar, como hoje
+		{6, true, true},  // auto-desativada: os dois, lado a lado
+		{7, false, true}, // manual: só Forçar reativação
+	}
+	for _, c := range cases {
+		row := keyRowHTML(t, out, c.id)
+		if got := strings.Contains(row, fmt.Sprintf("/keys/%d/force-disable", c.id)); got != c.wantDisable {
+			t.Errorf("chave %d: botão Desativar presente = %v, want %v", c.id, got, c.wantDisable)
+		}
+		if got := strings.Contains(row, fmt.Sprintf("/keys/%d/force-enable", c.id)); got != c.wantForceEnbl {
+			t.Errorf("chave %d: botão Forçar reativação presente = %v, want %v", c.id, got, c.wantForceEnbl)
+		}
+	}
+
+	// Na auto-desativada o "Desativar" é o mesmo da chave ativa (endpoint,
+	// confirm e CSRF idênticos), e o "Forçar reativação" mantém o seu.
+	auto := keyRowHTML(t, out, 6)
+	for _, want := range []string{
+		`hx-post="/api/web/admin/keys/6/force-disable"`,
+		`hx-confirm="Desativar manualmente a chave 'auto'?"`,
+		`hx-post="/api/web/admin/keys/6/force-enable"`,
+		`hx-confirm="Forçar reativação da chave 'auto'? Erros serão zerados."`,
+	} {
+		if !strings.Contains(auto, want) {
+			t.Errorf("cartão auto-desativado: ausente %q", want)
+		}
+	}
+	// Desativar vem antes de Forçar reativação (lado a lado, na ordem do
+	// template).
+	if i, j := strings.Index(auto, "/force-disable"), strings.Index(auto, "/force-enable"); i > j {
+		t.Errorf("cartão auto-desativado: Desativar deveria vir antes de Forçar reativação")
+	}
+
+	// Totais na página: 2 Desativar (5 e 6) e 2 Forçar reativação (6 e 7).
+	if got := strings.Count(out, "/force-disable"); got != 2 {
+		t.Errorf("botões Desativar = %d, want 2", got)
+	}
+	if got := strings.Count(out, "/force-enable"); got != 2 {
+		t.Errorf("botões Forçar reativação = %d, want 2", got)
+	}
+}
+
+// keyRowHTML devolve o HTML do cartão de uma chave: da âncora id="key-row-<id>"
+// até o início do próximo cartão ou, na última, do primeiro modal.
+func keyRowHTML(t *testing.T, out string, keyID int64) string {
+	t.Helper()
+	marker := fmt.Sprintf(`id="key-row-%d"`, keyID)
+	start := strings.Index(out, marker)
+	if start < 0 {
+		t.Fatalf("cartão da chave %d ausente no HTML", keyID)
+	}
+	rest := out[start+len(marker):]
+	end := strings.Index(rest, `id="key-row-"`)
+	if i := strings.Index(rest, `<div class="c-modal"`); i >= 0 && (end < 0 || i < end) {
+		end = i
+	}
+	if end < 0 {
+		end = len(rest)
+	}
+	return rest[:end]
 }
 
 func ptrT(t time.Time) *time.Time { return &t }

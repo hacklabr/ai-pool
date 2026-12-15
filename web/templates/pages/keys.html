@@ -36,7 +36,7 @@
       <strong>Estados:</strong>
       <span class="c-key-legend__item"><span class="c-status-badge c-status-badge--success">Ativa</span><span>no pool, candidata a LRU.</span></span>
       <span class="c-key-legend__item"><span class="c-status-badge c-status-badge--neutral">Manual</span><span>admin desativou; só admin reativa.</span></span>
-      <span class="c-key-legend__item"><span class="c-status-badge c-status-badge--warning">Auto-desativada</span><span>sistema desativou; reativa na data agendada.</span></span>
+      <span class="c-key-legend__item"><span class="c-status-badge c-status-badge--warning">Auto-desativada</span><span>sistema desativou; reativa na data agendada — ou o admin desativa de vez.</span></span>
     </div>
   </div>
 
@@ -109,7 +109,10 @@
                       hx-on::after-request="if(event.detail.successful){try{const d=JSON.parse(event.detail.xhr.responseText);alert(d.message||'Teste concluído.');location.reload()}catch(e){alert('Teste concluído.');location.reload()}}else{const s=event.detail.xhr.status;let m='Falha no teste (HTTP '+s+')';try{const d=JSON.parse(event.detail.xhr.responseText);if(d.error&&d.error.message){m=d.error.message}}catch(e){}alert(m)}">
                 Testar
               </button>
-              {{if eq $k.Status "enabled"}}
+              {{/* "Desativar" vale para a chave ativa e também para a
+                   auto-desativada (RF-22, #68): o admin tira do pool de vez uma
+                   chave que o sistema desativou, sem esperar a data agendada. */}}
+              {{if or (eq $k.Status "enabled") (eq $k.Status "auto_disabled")}}
                 <button class="c-button c-button--ghost c-button--sm"
                         hx-post="/api/web/admin/keys/{{$k.ID}}/force-disable"
                         hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
@@ -117,7 +120,11 @@
                         hx-on::after-request="if(event.detail.successful){location.reload()}else{alert('Falha ao desativar ('+event.detail.xhr.status+')')}">
                   Desativar
                 </button>
-              {{else}}
+              {{end}}
+              {{/* "Forçar reativação" para a auto-desativada (lado a lado com
+                   "Desativar") e para a desativada manualmente; sujeita à guarda
+                   da chave sem plano (#60). */}}
+              {{if or (eq $k.Status "auto_disabled") (eq $k.Status "manual_disabled")}}
                 <button class="c-button c-button--warning c-button--sm"
                         hx-post="/api/web/admin/keys/{{$k.ID}}/force-enable"
                         hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'

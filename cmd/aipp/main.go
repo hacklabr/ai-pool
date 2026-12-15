@@ -322,6 +322,11 @@ func main() {
 		// Em DEV sem KEK_PATH, decryptor é IdentityDecryptor (plaintext no DB).
 		adminApp.SetDecryptor(buildDecryptor(cfg, logger))
 		adminApp.SetUpstreamClient(upstreamClient)
+		// RF-22 (#68): o disable manual tira a chave das candidatas do LRU na
+		// hora — a MESMA store em memória do routing engine. E o logger do main
+		// para os avisos best-effort dos handlers (nunca slog.Default()).
+		adminApp.SetKeyPoolNotifier(routingLRU)
+		adminApp.SetLogger(logger)
 		// Cota real (RF-14): trecho "cota no provedor" dos cartões de chaves —
 		// mesma instância do serviço (mesma view em memória).
 		if quotaService != nil {

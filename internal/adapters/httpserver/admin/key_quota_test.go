@@ -607,7 +607,7 @@ func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 	for _, want := range []string{
 		`Ativa</span><span>no pool, candidata a LRU.</span>`,
 		`Manual</span><span>admin desativou; só admin reativa.</span>`,
-		`Auto-desativada</span><span>sistema desativou; reativa na data agendada.</span>`,
+		`Auto-desativada</span><span>sistema desativou; reativa na data agendada — ou o admin desativa de vez.</span>`, // (#68)
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("legenda sem badge e texto agrupados: %q", want)
