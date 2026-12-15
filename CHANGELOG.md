@@ -7,6 +7,16 @@ adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-15
+
+### Added
+- Painel de chaves registra o desfecho da última leitura de cota por chave
+  (`QuotaOutcomeView`), para a apresentação de retorno da chave (#64)
+
+### Fixed
+- Chave sem plano de código ativo: o cartão deixa de exibir data de reativação
+  enquanto a última leitura for "sem plano" (#64)
+
 ## [0.15.0] - 2026-12-15
 
 ### Added
@@ -239,7 +249,8 @@ adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   chaves, painel admin, Helm chart com PostgreSQL incluído por padrão (subchart
   opcional), `INSTALL.md` e `README.md`
 
-[Unreleased]: https://github.com/hacklabr/ai-pool/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/hacklabr/ai-pool/compare/v0.15.1...HEAD
+[0.15.1]: https://github.com/hacklabr/ai-pool/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/hacklabr/ai-pool/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/hacklabr/ai-pool/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/hacklabr/ai-pool/compare/v0.12.0...v0.13.0
