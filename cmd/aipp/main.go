@@ -182,6 +182,14 @@ func main() {
 		)
 	}
 
+	// === Vagas por chave e fila de espera (RF-21, #67, ADR-0020) ===
+	// Estado em processo: em-voo por chave, ocupação reativa (recusa de
+	// concorrência do provedor) e filas de espera. UMA instância para o motor
+	// (chaves ocupadas fora da sessão nova), o chain (espera antes de enviar)
+	// e o painel (selo "ocupada"). Sem DB, nada a ocupar — mas a instância
+	// existe para o wiring ser o mesmo.
+	keySlots := routing.NewKeySlots(routing.WithSlotsLogger(logger))
+
 	// === Routing Engine (F5) ===
 	// Substitui o KeyResolver mínimo do F3 por LRU + Afinidade + Auto-disable +
 	// Scheduler de reativação. Se pool==nil (dev sem DB), usa stub deny-by-default.
@@ -195,7 +203,7 @@ func main() {
 		routingLRU domain.LRUStore
 	)
 	if pool != nil {
-		engine, engScheduler, engLRU, engCancel := buildRoutingEngine(cfg, logger, pool, quotaUnlock)
+		engine, engScheduler, engLRU, engCancel := buildRoutingEngine(cfg, logger, pool, quotaUnlock, keySlots)
 		keyResolver = engine
 		routingEngine = engine
 		scheduler = engScheduler
@@ -326,6 +334,9 @@ func main() {
 		// hora — a MESMA store em memória do routing engine. E o logger do main
 		// para os avisos best-effort dos handlers (nunca slog.Default()).
 		adminApp.SetKeyPoolNotifier(routingLRU)
+		// RF-21 (#67): em curso / ocupada / fila por chave no cartão — o MESMO
+		// KeySlots do routing.
+		adminApp.SetKeyOccupancyView(keySlots)
 		adminApp.SetLogger(logger)
 		// Cota real (RF-14): trecho "cota no provedor" dos cartões de chaves —
 		// mesma instância do serviço (mesma view em memória).
@@ -362,9 +373,21 @@ func main() {
 			upstreamClient,
 			routing.DefaultBackoffConfig(),
 			logger,
+			// RF-21 (#67): a recusa de concorrência espera a vaga em vez de
+			// migrar — AIPP_KEY_WAIT_ENABLED / AIPP_KEY_WAIT_CAP; o hold da
+			// ocupação (sondagem) é o AIPP_CONCURRENCY_COOLDOWN da #66.
+			routing.WithKeyWait(routing.KeyWaitConfig{
+				Slots:   keySlots,
+				Enabled: cfg.KeyWaitEnabled,
+				WaitCap: cfg.KeyWaitCap,
+				Hold:    cfg.ConcurrencyCooldown,
+			}),
 		)
 		proxyServer.SetFailoverChain(wrapper)
-		logger.Info("failover chain enabled (LRU + affinity + auto-disable)")
+		logger.Info("failover chain enabled (LRU + affinity + auto-disable)",
+			"key_wait_enabled", cfg.KeyWaitEnabled && cfg.ConcurrencyCooldown > 0,
+			"key_wait_cap", cfg.KeyWaitCap.String(),
+			"concurrency_cooldown", cfg.ConcurrencyCooldown.String())
 	}
 
 	// Inicia scheduler de reativação (background goroutine).
@@ -867,8 +890,10 @@ func newKeyResolver(pool *pgxpool.Pool, logger *slog.Logger) domain.KeyResolver 
 //
 // Retorna (engine, scheduler, lruStore, schedulerCancelFn). O lruStore é a
 // mesma instância em memória usada pelo engine — devolvida para quem precisa
-// dela fora do engine.
-func buildRoutingEngine(cfg *config.Config, logger *slog.Logger, pool *pgxpool.Pool, quotaUnlock *routing.QuotaUnlockCorrector) (
+// dela fora do engine. keySlots é o KeySlots compartilhado com o chain e o
+// painel (RF-21): o motor só marca e lê a ocupação — quem conta em-voo e
+// espera é o chain.
+func buildRoutingEngine(cfg *config.Config, logger *slog.Logger, pool *pgxpool.Pool, quotaUnlock *routing.QuotaUnlockCorrector, keySlots *routing.KeySlots) (
 	*routing.RoutingEngine, *routing.ReactivationScheduler, domain.LRUStore, context.CancelFunc,
 ) {
 	// Stores in-memory.
@@ -916,8 +941,10 @@ func buildRoutingEngine(cfg *config.Config, logger *slog.Logger, pool *pgxpool.P
 	engine := routing.NewRoutingEngine(
 		engineDeps, decryptor, lruStore, affinityStore, autoDisable, logger,
 		// (#66, RF-20) recusa de concorrência não penaliza a chave: resfriamento
-		// curto, configurável (AIPP_CONCURRENCY_COOLDOWN; 0 desliga).
+		// curto, configurável (AIPP_CONCURRENCY_COOLDOWN; 0 desliga) — que é
+		// o hold da ocupação no KeySlots compartilhado (#67, RF-21).
 		routing.WithConcurrencyCooldown(cfg.ConcurrencyCooldown),
+		routing.WithSlotLimiter(keySlots),
 	)
 	engine.SetTransitionAuditor(transitionAuditor) // auditoria da reativação lazy e do resfriamento (#66)
 	// --- #41 escolha pela folga (RoutingEngine) ---

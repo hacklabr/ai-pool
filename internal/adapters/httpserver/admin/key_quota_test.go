@@ -605,18 +605,20 @@ func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 			t.Errorf("render keys: missing %q", want)
 		}
 	}
-	// A legenda mantém badge e explicação no mesmo item; os três itens usam a
-	// classe dedicada que os alinha em uma única linha com wrap.
+	// A legenda mantém badge e explicação no mesmo item; os quatro itens (os
+	// três estados + "ocupada", #67) usam a classe dedicada que os alinha em
+	// uma única linha com wrap.
 	if !strings.Contains(out, `class="c-card__body c-key-legend u-text-sm"`) {
 		t.Error("legenda de estados sem o modificador c-key-legend")
 	}
-	if got := strings.Count(out, `class="c-key-legend__item"`); got != 3 {
-		t.Errorf("legenda tem %d itens agrupados, want 3", got)
+	if got := strings.Count(out, `class="c-key-legend__item"`); got != 4 {
+		t.Errorf("legenda tem %d itens agrupados, want 4", got)
 	}
 	for _, want := range []string{
 		`Ativa</span><span>no pool, candidata a LRU.</span>`,
 		`Manual</span><span>admin desativou; só admin reativa.</span>`,
 		`Auto-desativada</span><span>sistema desativou; reativa na data agendada — ou o admin desativa de vez.</span>`, // (#68)
+		`Ocupada</span><span>no limite de requisições simultâneas do provedor;`,                                        // (#67)
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("legenda sem badge e texto agrupados: %q", want)

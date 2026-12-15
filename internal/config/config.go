@@ -125,6 +125,16 @@ type Config struct {
 	// penalizar a chave.
 	ConcurrencyCooldown time.Duration // AIPP_CONCURRENCY_COOLDOWN (default 5s)
 
+	// Fila de espera por vaga (RF-21, issue #67, ADR-0020): com a chave de
+	// afinidade ocupada (recusa de concorrência do provedor), a requisição
+	// espera a vaga nela em vez de migrar; sessão nova escolhe entre chaves
+	// não-ocupadas e, com todas ocupadas, espera na fila do provedor. O teto
+	// (por request, limitado pelo tempo total) pode ser por chave
+	// (concurrency_wait_cap_ms); ao estourar, o cliente recebe a recusa
+	// original do provedor. Desligado, vale só o resfriamento + failover.
+	KeyWaitEnabled bool          // AIPP_KEY_WAIT_ENABLED (default true)
+	KeyWaitCap     time.Duration // AIPP_KEY_WAIT_CAP (default 5m; deve ser > 0)
+
 	// Organização default (multi-tenant ready)
 	DefaultOrgID int64
 
@@ -204,6 +214,11 @@ func Load() (*Config, error) {
 		// concorrência (RF-20) — a não-penalização continua.
 		ConcurrencyCooldown: getduration("AIPP_CONCURRENCY_COOLDOWN", 5*time.Second),
 
+		// Fila de espera por vaga (RF-21): interruptor e teto default por
+		// request (Go duration, "5m"); o da chave vem do cadastro.
+		KeyWaitEnabled: getbool("AIPP_KEY_WAIT_ENABLED", true),
+		KeyWaitCap:     getduration("AIPP_KEY_WAIT_CAP", 5*time.Minute),
+
 		DefaultOrgID: getenvInt64("DEFAULT_ORG_ID", 1),
 
 		EnableMetrics: getbool("ENABLE_METRICS", false),
@@ -277,6 +292,13 @@ func (c *Config) Validate() error {
 	// passado já estaria expirado ao nascer.
 	if c.ConcurrencyCooldown < 0 {
 		return errors.New("config: AIPP_CONCURRENCY_COOLDOWN must be >= 0")
+	}
+	// Teto de espera por vaga (RF-21): zero cortaria a espera antes de
+	// começar (a chave ocupada devolveria a recusa na hora) e negativo não
+	// tem significado — vale também com a fila desligada, para uma config
+	// inválida não passar a valer quando o interruptor for ligado.
+	if c.KeyWaitCap <= 0 {
+		return errors.New("config: AIPP_KEY_WAIT_CAP must be > 0")
 	}
 	return nil
 }

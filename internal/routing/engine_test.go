@@ -671,11 +671,15 @@ func (f *engineFixture) refuseKey(t *testing.T, keyID domain.ID, statusCode int,
 	}
 }
 
-// cooldownEntries devolve quantas chaves estão no mapa de resfriamento.
+// cooldownEntries devolve quantas chaves estão ocupadas no KeySlots do motor
+// (o resfriamento da #66 agora é a ocupação do KeySlots — sem Acquire, o
+// em-voo é 0 e ela vale pelo hold e expira pelo relógio).
 func (f *engineFixture) cooldownEntries() int {
-	f.engine.cooldownMu.Lock()
-	defer f.engine.cooldownMu.Unlock()
-	return len(f.engine.cooldown)
+	slots, ok := f.engine.slots.(*KeySlots)
+	if !ok {
+		panic("engine sem KeySlots concreto")
+	}
+	return slots.saturatedCount()
 }
 
 // concurrencyRefusalsCount lê aipp_key_concurrency_refusals_total{provider}
@@ -985,5 +989,204 @@ func TestEngine_CooldownLogsKeyOnly(t *testing.T) {
 	}
 	if strings.Contains(out, "secret-") {
 		t.Errorf("log vazou segredo:\n%s", out)
+	}
+}
+
+// =============================================================================
+// Ocupação por chave na escolha (issue #67, RF-21, ADR-0020).
+//
+// A chave ocupada fica fora da sessão nova (acima, nos testes da #66 — o
+// resfriamento virou a ocupação do KeySlots). Aqui o que a #67 acrescenta: a
+// resolução carrega Saturated quando a escolha recai sobre uma ocupada (todas
+// ocupadas), a afinidade ignora a ocupação mas informa, o teto de espera da
+// chave viaja na resolução, e a ocupação com nível > 0 (nossas em-voo) só
+// termina quando a vaga abre — não pelo tempo.
+// =============================================================================
+
+// sharedSlotsFixture reconstrói o motor do fixture com o KeySlots dado
+// (compartilhado com o chain) e o hold da ocupação.
+func (f *engineFixture) sharedSlotsFixture(slots *KeySlots, hold time.Duration) {
+	f.cooldown = hold
+	f.engine = NewRoutingEngine(f.deps, f.decrypt, f.lru, f.affinity, nil, discardLogger(),
+		WithEngineClock(func() time.Time { return f.now }),
+		WithConcurrencyCooldown(hold),
+		WithSlotLimiter(slots),
+	)
+}
+
+// Todas as candidatas ocupadas → o filtro é ignorado (escolha do LRU de
+// hoje) e a resolução sai com Saturated = true — o chain espera na fila do
+// provedor. Com uma livre, a escolha é ela e Saturated = false.
+func TestEngine_AllSaturatedMarksResolution(t *testing.T) {
+	f := newEngineFixture(t, 1, 2)
+	slots := NewKeySlots(WithSlotsClock(func() time.Time { return f.now }))
+	f.sharedSlotsFixture(slots, 5*time.Second)
+	f.used(2) // LRU: 1 primeiro
+	f.refuseKey(t, 1, 429, zaiConcurrency429)
+	f.refuseKey(t, 2, 403, kimiConcurrencyBody)
+
+	res := f.resolveNewSession(t)
+	mustResolveKey(t, res, 1, "todas ocupadas → filtro ignorado, LRU de hoje")
+	if !res.Saturated {
+		t.Error("Saturated = false, want true (a escolha recaiu sobre uma ocupada)")
+	}
+	if res.ViaAffinity {
+		t.Error("ViaAffinity = true, want false (sessão nova)")
+	}
+
+	// A chave 2 abre (hold expirado): a sessão nova volta a preferi-la e a
+	// resolução não está mais ocupada.
+	f.now = f.now.Add(6 * time.Second)
+	res = f.resolveNewSession(t)
+	if res.Saturated {
+		t.Error("Saturated = true com a chave escolhida livre, want false")
+	}
+}
+
+// Só uma ocupada: a escolha é a outra — e só ela — sem marca de ocupação.
+func TestEngine_OneSaturatedPicksTheOtherUnmarked(t *testing.T) {
+	f := newEngineFixture(t, 1, 2)
+	slots := NewKeySlots()
+	f.sharedSlotsFixture(slots, 5*time.Second)
+	f.used(2)
+	f.refuseKey(t, 1, 429, zaiConcurrency429)
+
+	res := f.resolveNewSession(t)
+	mustResolveKey(t, res, 2, "chave ocupada fica fora da sessão nova")
+	if res.Saturated {
+		t.Error("Saturated = true para a chave livre, want false")
+	}
+	if !slots.IsSaturated(1) {
+		t.Error("a chave 1 deveria seguir ocupada no KeySlots compartilhado")
+	}
+}
+
+// Afinidade ignora a ocupação: continua na chave lembrada — e a resolução
+// informa que ela está ocupada, para o chain esperar nela (não migrar).
+func TestEngine_AffinityResolutionReportsSaturated(t *testing.T) {
+	f := newEngineFixture(t, 1, 2)
+	slots := NewKeySlots(WithSlotsClock(func() time.Time { return f.now }))
+	f.sharedSlotsFixture(slots, 5*time.Second)
+	_ = f.affinity.Remember(context.Background(), engineTestUser, convKey, 1, 3)
+	f.refuseKey(t, 1, 429, zaiConcurrency429)
+
+	res, err := f.engine.ResolveKeyWithAffinity(context.Background(), engineTestOrgID, engineTestUser,
+		engineTestModel, convKey, nil)
+	if err != nil {
+		t.Fatalf("ResolveKeyWithAffinity: %v", err)
+	}
+	mustResolveKey(t, res, 1, "afinidade não migra por ocupação")
+	if !res.ViaAffinity {
+		t.Error("ViaAffinity = false, want true")
+	}
+	if !res.Saturated {
+		t.Error("Saturated = false, want true (a chave da afinidade está ocupada)")
+	}
+
+	// Vaga aberta: a resolução da afinidade deixa de estar ocupada.
+	f.now = f.now.Add(6 * time.Second)
+	res, _ = f.engine.ResolveKeyWithAffinity(context.Background(), engineTestOrgID, engineTestUser,
+		engineTestModel, convKey, nil)
+	if res != nil && res.Saturated {
+		t.Error("Saturated = true depois que a ocupação expirou, want false")
+	}
+}
+
+// O teto de espera da chave viaja na resolução (cópia de
+// ProviderKey.ConcurrencyWaitCap) em todos os caminhos de escolha; nil
+// (teto global) quando a chave não tem.
+func TestEngine_ResolutionCarriesConcurrencyWaitCap(t *testing.T) {
+	f := newEngineFixture(t, 1, 2)
+	cap := 90 * time.Second
+	f.deps.keys[0].ConcurrencyWaitCap = &cap // chave 1 (ordem do fixture)
+
+	res := f.resolveNewSession(t, 2) // fallback final: chave 1
+	mustResolveKey(t, res, 1, "fallback")
+	if res.ConcurrencyWaitCap == nil || *res.ConcurrencyWaitCap != cap {
+		t.Errorf("ConcurrencyWaitCap = %v, want %v (fallback)", res.ConcurrencyWaitCap, cap)
+	}
+	res = f.resolveNewSession(t, 1) // fallback final: chave 2 (sem teto)
+	mustResolveKey(t, res, 2, "fallback sem teto")
+	if res.ConcurrencyWaitCap != nil {
+		t.Errorf("ConcurrencyWaitCap = %v, want nil (chave sem teto)", *res.ConcurrencyWaitCap)
+	}
+	_ = f.affinity.Remember(context.Background(), engineTestUser, convKey, 1, 3)
+	res, _ = f.engine.ResolveKeyWithAffinity(context.Background(), engineTestOrgID, engineTestUser,
+		engineTestModel, convKey, nil)
+	if res.ConcurrencyWaitCap == nil || *res.ConcurrencyWaitCap != cap {
+		t.Errorf("ConcurrencyWaitCap = %v, want %v (afinidade)", res.ConcurrencyWaitCap, cap)
+	}
+}
+
+// Ocupação com nível > 0 (a recusa veio das nossas em-voo) não expira pelo
+// tempo: só a liberação abaixo do nível a encerra — o motor continua
+// mandando sessão nova para a outra chave enquanto a vaga não abre.
+func TestEngine_SaturatedByOwnInflightHeldUntilRelease(t *testing.T) {
+	f := newEngineFixture(t, 1, 2)
+	slots := NewKeySlots()
+	f.sharedSlotsFixture(slots, 5*time.Second)
+	f.used(2)
+
+	release, _, err := slots.Acquire(context.Background(), 1, engineTestProviderID, 0)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	f.refuseKey(t, 1, 429, zaiConcurrency429) // nível 1 (a nossa em-voo)
+
+	f.now = f.now.Add(time.Hour) // muito além do hold
+	mustResolveKey(t, f.resolveNewSession(t), 2, "vaga não abriu: sessão nova longe da chave")
+	if !slots.IsSaturated(1) {
+		t.Fatal("ocupação com nível > 0 não deveria expirar pelo tempo")
+	}
+
+	release() // a nossa em-voo termina: inflight 0 < nível 1 → vaga aberta
+	mustResolveKey(t, f.resolveNewSession(t), 1, "vaga aberta: a chave volta à escolha")
+	if slots.IsSaturated(1) {
+		t.Error("ocupação deveria ter terminado com a liberação")
+	}
+}
+
+// Sem KeySlots compartilhado o motor mantém um próprio: a ocupação vale do
+// mesmo jeito (é o resfriamento da #66) — e o em-voo de ninguém é contado.
+func TestEngine_PrivateKeySlotsKeepsCooldown(t *testing.T) {
+	f := newEngineFixture(t, 1, 2)
+	f.enableCooldown(5 * time.Second)
+	f.used(2)
+	f.refuseKey(t, 1, 403, kimiConcurrencyBody)
+	mustResolveKey(t, f.resolveNewSession(t), 2, "ocupação própria do motor vale")
+	f.now = f.now.Add(6 * time.Second)
+	mustResolveKey(t, f.resolveNewSession(t), 1, "expirada, volta")
+}
+
+// A recusa registra a ocupação com o nível CERTO quando o KeySlots é
+// compartilhado: o em-voo no momento da recusa, depois da liberação da
+// recusada (o chain libera antes de avisar o motor).
+func TestEngine_ConcurrencyRefusalLevelIsInflightAfterRelease(t *testing.T) {
+	f := newEngineFixture(t, 1)
+	slots := NewKeySlots()
+	f.sharedSlotsFixture(slots, time.Hour)
+	slots.NoteProvider(engineTestProviderID, "test")
+
+	// Duas em-voo nossas (a recusada já foi liberada pelo chain).
+	release1, _, _ := slots.Acquire(context.Background(), 1, engineTestProviderID, 0)
+	release2, _, _ := slots.Acquire(context.Background(), 1, engineTestProviderID, 0)
+	f.refuseKey(t, 1, 429, zaiConcurrency429)
+
+	slots.mu.Lock()
+	level := slots.keyLocked(1, engineTestProviderID).level
+	slots.mu.Unlock()
+	if level != 2 {
+		t.Errorf("nível da ocupação = %d, want 2 (em-voo no momento da recusa)", level)
+	}
+
+	// Uma das em-voo termina: inflight 1 < nível 2 → a vaga abriu (o nível
+	// é o em-voo na recusa; qualquer conclusão abaixo dele é vaga real).
+	release1()
+	if slots.IsSaturated(1) {
+		t.Error("inflight 1 < nível 2: a vaga abriu, a ocupação deveria ter terminado")
+	}
+	release2()
+	if n := slots.Inflight(1); n != 0 {
+		t.Errorf("Inflight = %d, want 0", n)
 	}
 }

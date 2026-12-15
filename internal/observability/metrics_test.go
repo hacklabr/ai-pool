@@ -36,6 +36,18 @@ func TestMetrics_HelpersDoNotPanic(t *testing.T) {
 	IncKeyConcurrencyRefusal("kimi")
 	IncKeyConcurrencyRefusal("") // → "unknown"
 
+	SetKeyInflight("kimi", 3)
+	SetKeyInflight("", 0)     // → "unknown"
+	SetKeyInflight("zai", -1) // negativo → 0
+	SetKeyWaiters("kimi", 1)
+	SetKeyWaiters("", 0)
+	ObserveKeyWait("kimi", 0.25)
+	ObserveKeyWait("", 1.5)
+	ObserveKeyWait("kimi", 0)    // no-op (não esperou)
+	ObserveKeyWait("kimi", -0.1) // no-op
+	IncKeyWaitExhausted("kimi")
+	IncKeyWaitExhausted("")
+
 	AddTokens("deepseek", "deepseek-chat", "prompt", 100)
 	AddTokens("deepseek", "deepseek-chat", "completion", 50)
 	AddTokens("deepseek", "deepseek-chat", "cached", 10)
@@ -190,6 +202,93 @@ func TestMetrics_IncKeyConcurrencyRefusal(t *testing.T) {
 	}
 }
 
+// TestMetrics_KeyWait (RF-21, #67): os gauges por provedor fixam o valor
+// (em-voo e fila), o histograma só observa esperas positivas e o contador de
+// teto estourado conta por provedor; provider vazia vira "unknown" em todos.
+func TestMetrics_KeyWait(t *testing.T) {
+	const slug = "kimi-key-wait-test"
+	keyInflightGauge.Reset()
+	keyWaitersGauge.Reset()
+	keyWaitExhaustedTotal.Reset()
+
+	SetKeyInflight(slug, 3)
+	SetKeyWaiters(slug, 2)
+	if got := gatherProviderGauge(t, "aipp_key_inflight", slug); got != 3 {
+		t.Errorf("aipp_key_inflight{%s} = %v, want 3", slug, got)
+	}
+	if got := gatherProviderGauge(t, "aipp_key_waiters", slug); got != 2 {
+		t.Errorf("aipp_key_waiters{%s} = %v, want 2", slug, got)
+	}
+	// Fixa (não soma): o segundo set substitui.
+	SetKeyInflight(slug, 0)
+	if got := gatherProviderGauge(t, "aipp_key_inflight", slug); got != 0 {
+		t.Errorf("aipp_key_inflight{%s} = %v após Set(0), want 0 (gauge fixa)", slug, got)
+	}
+
+	ObserveKeyWait(slug, 0.25)
+	ObserveKeyWait(slug, 0)  // não esperou: não observa
+	ObserveKeyWait(slug, -1) // inválido: não observa
+	if got := gatherProviderHistogramCount(t, "aipp_key_wait_duration_seconds", slug); got != 1 {
+		t.Errorf("aipp_key_wait_duration_seconds{%s} sample_count = %v, want 1 (só esperas positivas)", slug, got)
+	}
+
+	IncKeyWaitExhausted(slug)
+	IncKeyWaitExhausted(slug)
+	IncKeyWaitExhausted("") // → "unknown"
+	if got := gatherProviderCounter(t, "aipp_key_wait_exhausted_total", slug); got != 2 {
+		t.Errorf("aipp_key_wait_exhausted_total{%s} = %v, want 2", slug, got)
+	}
+	if !keyWaitExhaustedTotal.DeleteLabelValues("unknown") {
+		t.Error("provider vazia deveria virar série {unknown} no contador de teto")
+	}
+}
+
+// gatherProviderGauge lê o valor do gauge {provider=...} do registry global.
+// 0 se a série não existe.
+func gatherProviderGauge(t *testing.T, name, provider string) float64 {
+	t.Helper()
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "provider" && lp.GetValue() == provider {
+					return m.GetGauge().GetValue()
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// gatherProviderHistogramCount lê o sample_count do histograma {provider=...}
+// do registry global. 0 se a série não existe.
+func gatherProviderHistogramCount(t *testing.T, name, provider string) uint64 {
+	t.Helper()
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "provider" && lp.GetValue() == provider {
+					return m.GetHistogram().GetSampleCount()
+				}
+			}
+		}
+	}
+	return 0
+}
+
 // gatherProviderCounter lê o valor do contador {provider=...} do registry
 // global. 0 se a série não existe.
 func gatherProviderCounter(t *testing.T, name, provider string) float64 {
@@ -245,6 +344,10 @@ func TestMetrics_NamesStable(t *testing.T) {
 		"aipp_quota_reads_total",
 		"aipp_quota_poll_disables_total",
 		"aipp_key_concurrency_refusals_total",
+		"aipp_key_inflight",
+		"aipp_key_waiters",
+		"aipp_key_wait_duration_seconds",
+		"aipp_key_wait_exhausted_total",
 	}
 	for _, name := range expected {
 		// Checa que o descritor foi criado (lookup direto no descritor).
@@ -286,6 +389,22 @@ func TestMetrics_NamesStable(t *testing.T) {
 			if keyConcurrencyRefusalsTotal == nil {
 				t.Errorf("metric %s is nil", name)
 			}
+		case "aipp_key_inflight":
+			if keyInflightGauge == nil {
+				t.Errorf("metric %s is nil", name)
+			}
+		case "aipp_key_waiters":
+			if keyWaitersGauge == nil {
+				t.Errorf("metric %s is nil", name)
+			}
+		case "aipp_key_wait_duration_seconds":
+			if keyWaitDurationSeconds == nil {
+				t.Errorf("metric %s is nil", name)
+			}
+		case "aipp_key_wait_exhausted_total":
+			if keyWaitExhaustedTotal == nil {
+				t.Errorf("metric %s is nil", name)
+			}
 		default:
 			t.Errorf("unknown metric name in test: %s", name)
 		}
@@ -293,7 +412,7 @@ func TestMetrics_NamesStable(t *testing.T) {
 
 	// Sanity: se este teste quebrar, ABORT — alguém renomeou métrica sem
 	// atualizar dashboards/alertas.
-	if len(expected) != 9 {
+	if len(expected) != 13 {
 		t.Fatalf("expected metric count drift: %d", len(expected))
 	}
 	_ = strings.TrimSpace // keep import (defensive)

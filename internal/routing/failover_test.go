@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,6 +40,14 @@ type mockRoutingEngine struct {
 	// concurrencyRefused registra as chamadas a OnKeyConcurrencyRefusal
 	// (issue #66) — o caminho que NÃO passa por OnKeyFailed.
 	concurrencyRefused []failedKeyInfo
+	// sticky, quando definido, é devolvido em TODA resolução — a afinidade
+	// que volta à mesma chave a cada re-resolução (#67); a fila é ignorada.
+	sticky *domain.KeyResolution
+	// slots/hold: com slots != nil, OnKeyConcurrencyRefused marca a ocupação
+	// da chave como o engine real faz (#67) — nível = em-voo depois da
+	// liberação da recusada, hold = intervalo da sondagem.
+	slots domain.SlotLimiter
+	hold  time.Duration
 }
 
 type failedKeyInfo struct {
@@ -61,8 +70,13 @@ func (m *mockRoutingEngine) ResolveKeyWithAffinity(
 ) (*domain.KeyResolution, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	// Captura exclude (para validar que chain excluiu corretamente).
+	// Captura exclude (para validar que chain excluiu corretadamente).
 	m.triedKeys = append([]domain.ID{}, exclude...)
+
+	// Afinidade que volta à mesma chave (#67): ignora a fila e o exclude.
+	if m.sticky != nil {
+		return m.sticky, nil
+	}
 
 	// Pega próxima chave não excluída.
 	for m.resolveIdx < len(m.queue) {
@@ -102,12 +116,17 @@ func (m *mockRoutingEngine) OnKeyFailed(_ context.Context, _ domain.Organization
 	return nil
 }
 
-func (m *mockRoutingEngine) OnKeyConcurrencyRefused(_ context.Context, _ domain.OrganizationID, keyID domain.ID, _ domain.ID, _ string, statusCode int, body []byte) error {
+func (m *mockRoutingEngine) OnKeyConcurrencyRefused(_ context.Context, _ domain.OrganizationID, keyID domain.ID, providerID domain.ID, _ string, statusCode int, body []byte) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.concurrencyRefused = append(m.concurrencyRefused, failedKeyInfo{
 		KeyID: keyID, StatusCode: statusCode, BodyLen: len(body),
 	})
+	slots, hold := m.slots, m.hold
+	m.mu.Unlock()
+	// Como o engine real: marca a ocupação (o chain já liberou a recusada).
+	if slots != nil && hold > 0 {
+		slots.MarkSaturated(keyID, providerID, slots.Inflight(keyID), statusCode, body, hold)
+	}
 	return nil
 }
 
@@ -1019,6 +1038,525 @@ func TestFailoverChain_FiveConcurrencyRefusalsNeverAutoDisable(t *testing.T) {
 				engineTestModel, "", []domain.ID{2})
 			if err != nil || res == nil || res.Key.ID != 1 {
 				t.Errorf("sessão nova com a chave 2 excluída = (%v, %v), want chave 1 de volta", res, err)
+			}
+		})
+	}
+}
+
+// =============================================================================
+// Fila de espera por vaga (issue #67, RF-21, ADR-0020).
+//
+// A recusa de concorrência com a fila ligada NÃO migra: a afinidade espera a
+// vaga na própria chave (sondagem a cada hold até o provedor aceitar), a
+// sessão nova vai para outra chave não-ocupada sem esperar, e com todas
+// ocupadas espera na fila do provedor. Ao estourar o teto, o cliente recebe a
+// recusa ORIGINAL do provedor. A vaga (release) volta em toda saída — o
+// em-voo termina em zero em todos os caminhos.
+// =============================================================================
+
+// makeWaitingChain é makeChain com a fila de espera ligada (ou não) sobre o
+// KeySlots dado.
+func makeWaitingChain(engine domain.RoutingEngine, slots domain.SlotLimiter, enabled bool, waitCap, hold time.Duration) *FailoverChain {
+	return NewFailoverChain(engine, BackoffConfig{Base: time.Millisecond, Cap: 5 * time.Millisecond}, discardLogger(),
+		WithKeyWait(KeyWaitConfig{Slots: slots, Enabled: enabled, WaitCap: waitCap, Hold: hold}),
+	)
+}
+
+// stickyAffinity devolve uma resolução de afinidade para a chave 1 no provedor
+// kimi, para o motor falso devolver a cada re-resolução.
+func stickyAffinity() *domain.KeyResolution {
+	res := makeKeyResolution(1)
+	res.Provider.Slug = "kimi"
+	res.ViaAffinity = true
+	return res
+}
+
+// recordingHandle devolve um HandleResponse que repassa status + corpo para o
+// recorder (como o proxy faz com uma resposta do provedor).
+func recordingHandle(rec *httptest.ResponseRecorder) func(context.Context, *http.Response, *domain.KeyResolution) (bool, error) {
+	return func(_ context.Context, resp *http.Response, _ *domain.KeyResolution) (bool, error) {
+		b, _ := io.ReadAll(resp.Body)
+		rec.WriteHeader(resp.StatusCode)
+		_, _ = rec.Write(b)
+		return true, nil
+	}
+}
+
+// tagOf devolve a chave da tentativa (header X-Test-Key-ID do request).
+func tagOf(req *http.Request) string { return req.Header.Get("X-Test-Key-ID") }
+
+// engineExecOpts é keyTaggedExecOpts com a org/o usuário/o modelo do motor
+// real (engineFixture) — o deps falso só conhece engineTestModel.
+func engineExecOpts(handle func(ctx context.Context, resp *http.Response, res *domain.KeyResolution) (bool, error)) ExecuteOptions {
+	opts := keyTaggedExecOpts(handle)
+	opts.OrgID, opts.UserID, opts.Model = engineTestOrgID, engineTestUser, engineTestModel
+	return opts
+}
+
+// TestFailoverChain_AffinityWaitsForSlotOnSameKey (critério de aceite): 429
+// de concorrência na chave de afinidade → o chain marca a ocupação e, na
+// re-resolução, a afinidade volta à MESMA chave e espera nela; a sondagem
+// (hold) despacha de novo e o provedor aceita → 200 na mesma chave. Uma só
+// chave tentada, nenhum OnKeyFailed, nenhum triedKeys, em-voo zero no fim.
+func TestFailoverChain_AffinityWaitsForSlotOnSameKey(t *testing.T) {
+	slots := NewKeySlots()
+	engine := &mockRoutingEngine{sticky: stickyAffinity(), slots: slots, hold: 40 * time.Millisecond}
+	chain := makeWaitingChain(engine, slots, true, 2*time.Second, 40*time.Millisecond)
+
+	var tags []string
+	send := func(_ context.Context, req *http.Request) UpstreamOutcome {
+		tags = append(tags, tagOf(req))
+		if len(tags) == 1 {
+			return refusalOutcome(429, kimiConcurrencyBody)
+		}
+		return okOutcome()
+	}
+	start := time.Now()
+	result := chain.Execute(context.Background(), keyTaggedExecOpts(func(_ context.Context, _ *http.Response, _ *domain.KeyResolution) (bool, error) {
+		return true, nil
+	}), send)
+
+	if result.Err != nil || !result.Committed {
+		t.Fatalf("result = %+v, want sucesso commitado", result)
+	}
+	if len(tags) != 2 || tags[0] != "1" || tags[1] != "1" {
+		t.Errorf("tentativas = %v, want [1 1] (a mesma chave, duas vezes)", tags)
+	}
+	if waited := time.Since(start); waited < 30*time.Millisecond {
+		t.Errorf("total = %v, want ≥ hold (a segunda tentativa esperou a vaga)", waited)
+	}
+	if len(engine.failedKeys) != 0 {
+		t.Errorf("OnKeyFailed não deve ser chamado por recusa de concorrência; failedKeys = %v", engine.failedKeys)
+	}
+	if len(engine.concurrencyRefused) != 1 || engine.concurrencyRefused[0].KeyID != 1 {
+		t.Errorf("OnKeyConcurrencyRefused = %v, want exatamente a chave 1", engine.concurrencyRefused)
+	}
+	if len(result.TriedKeyIDs) != 0 || len(engine.triedKeys) != 0 {
+		t.Errorf("nenhuma chave excluída nesta requisição: TriedKeyIDs = %v exclude = %v", result.TriedKeyIDs, engine.triedKeys)
+	}
+	if engine.succeededKey != 1 {
+		t.Errorf("OnKeySucceeded = chave %v, want 1", engine.succeededKey)
+	}
+	if n := slots.Inflight(1); n != 0 {
+		t.Errorf("Inflight final = %d, want 0 (release após o sucesso)", n)
+	}
+	if slots.IsSaturated(1) {
+		t.Error("ocupação deveria ter terminado com o 200")
+	}
+}
+
+// TestFailoverChain_NewSessionSkipsSaturatedKeyWithoutWaiting (critério de
+// aceite): sessão nova com UMA chave ocupada vai para a outra sem esperar —
+// nada entra na fila, nenhuma sondagem, à primeira.
+func TestFailoverChain_NewSessionSkipsSaturatedKeyWithoutWaiting(t *testing.T) {
+	f := newEngineFixture(t, 1, 2)
+	slots := NewKeySlots()
+	const hold = time.Hour // sem expiração: só a escolha certa evita esperar
+	f.engine = NewRoutingEngine(f.deps, f.decrypt, f.lru, f.affinity, nil, discardLogger(),
+		WithEngineClock(func() time.Time { return f.now }),
+		WithConcurrencyCooldown(hold),
+		WithSlotLimiter(slots),
+	)
+	f.refuseKey(t, 1, 403, kimiConcurrencyBody) // level 0, hold = 1h
+	chain := makeWaitingChain(f.engine, slots, true, 2*time.Second, hold)
+
+	var tags []string
+	result := chain.Execute(context.Background(), engineExecOpts(func(_ context.Context, _ *http.Response, _ *domain.KeyResolution) (bool, error) {
+		return true, nil
+	}), func(_ context.Context, req *http.Request) UpstreamOutcome {
+		tags = append(tags, tagOf(req))
+		return okOutcome()
+	})
+
+	if result.Err != nil || len(tags) != 1 || tags[0] != "2" {
+		t.Fatalf("result = %+v tentativas = %v, want sucesso na chave 2 à primeira", result, tags)
+	}
+	if n := slots.Waiters(1) + slots.Waiters(2); n != 0 {
+		t.Errorf("ninguém deveria esperar: waiters = %d", n)
+	}
+	if n := slots.Inflight(1) + slots.Inflight(2); n != 0 {
+		t.Errorf("Inflight final = %d, want 0", n)
+	}
+}
+
+// TestFailoverChain_AllSaturatedWaitsInProviderQueue (critério de aceite):
+// sessão nova com TODAS ocupadas espera na fila "qualquer chave" — nada é
+// despachado antes de um sinal; quando a ocupação expira (sondagem do
+// provedor), a re-resolução escolhe uma chave e atende.
+func TestFailoverChain_AllSaturatedWaitsInProviderQueue(t *testing.T) {
+	f := newEngineFixture(t, 1, 2)
+	slots := NewKeySlots()
+	const hold = 120 * time.Millisecond
+	f.engine = NewRoutingEngine(f.deps, f.decrypt, f.lru, f.affinity, nil, discardLogger(),
+		WithEngineClock(func() time.Time { return f.now }),
+		WithConcurrencyCooldown(hold),
+		WithSlotLimiter(slots),
+	)
+	f.refuseKey(t, 1, 429, zaiConcurrency429)
+	f.refuseKey(t, 2, 429, zaiConcurrency429)
+	chain := makeWaitingChain(f.engine, slots, true, 2*time.Second, hold)
+
+	var sends atomic.Int32
+	result := chain.Execute(context.Background(), engineExecOpts(func(_ context.Context, _ *http.Response, _ *domain.KeyResolution) (bool, error) {
+		return true, nil
+	}), func(_ context.Context, _ *http.Request) UpstreamOutcome {
+		sends.Add(1)
+		return okOutcome()
+	})
+
+	if result.Err != nil || !result.Committed {
+		t.Fatalf("result = %+v, want sucesso após a espera na fila do provedor", result)
+	}
+	if got := sends.Load(); got != 1 {
+		t.Errorf("tentativas = %d, want 1 (só depois da vaga)", got)
+	}
+	if n := slots.Inflight(1) + slots.Inflight(2); n != 0 {
+		t.Errorf("Inflight final = %d, want 0", n)
+	}
+}
+
+// TestFailoverChain_AllSaturatedDispatchesNothingBeforeSignal: a prova de
+// concorrência do critério — enquanto todas estão ocupadas (hold longo), o
+// chain não despacha nada; a execução só termina com a fila.
+func TestFailoverChain_AllSaturatedDispatchesNothingBeforeSignal(t *testing.T) {
+	f := newEngineFixture(t, 1, 2)
+	slots := NewKeySlots()
+	const hold = time.Hour
+	f.engine = NewRoutingEngine(f.deps, f.decrypt, f.lru, f.affinity, nil, discardLogger(),
+		WithEngineClock(func() time.Time { return f.now }),
+		WithConcurrencyCooldown(hold),
+		WithSlotLimiter(slots),
+	)
+	// Uma requisição nossa em curso na chave 1 quando ela é recusada: o
+	// nível da ocupação é 1 e só a liberação dela abre a vaga (hold = 1h).
+	release1, _, _ := slots.Acquire(context.Background(), 1, engineTestProviderID, 0)
+	f.refuseKey(t, 1, 429, zaiConcurrency429)
+	f.refuseKey(t, 2, 429, zaiConcurrency429)
+	chain := makeWaitingChain(f.engine, slots, true, time.Hour, hold)
+
+	var sends atomic.Int32
+	done := make(chan FailoverResult, 1)
+	go func() {
+		done <- chain.Execute(context.Background(), engineExecOpts(func(_ context.Context, _ *http.Response, _ *domain.KeyResolution) (bool, error) {
+			return true, nil
+		}), func(_ context.Context, _ *http.Request) UpstreamOutcome {
+			sends.Add(1)
+			return okOutcome()
+		})
+	}()
+
+	select {
+	case r := <-done:
+		t.Fatalf("terminou sem sinal de vaga: %+v", r)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if got := sends.Load(); got != 0 {
+		t.Fatalf("despachou %d requisição(ões) com todas ocupadas, want 0", got)
+	}
+	// A vaga abre: a liberação abaixo do level termina a ocupação da chave 1,
+	// a fila do provedor acorda e a re-resolução escolhe a chave aberta.
+	release1()
+	select {
+	case r := <-done:
+		if r.Err != nil {
+			t.Fatalf("err = %v após a vaga", r.Err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("não atendeu depois da vaga aberta")
+	}
+	if got := sends.Load(); got != 1 {
+		t.Errorf("tentativas = %d, want 1", got)
+	}
+}
+
+// TestFailoverChain_WaitCapRelaysOriginalRefusal (critério de aceite):
+// estourado o teto com a chave ainda recusando, o cliente recebe o status e
+// o corpo ORIGINAIS do 429 do provedor — pelo mesmo callback que repassa a
+// resposta dele — com Committed = true e sem penalizar ninguém.
+func TestFailoverChain_WaitCapRelaysOriginalRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		body       string
+	}{
+		{"Kimi 429 da doc oficial", 429, kimiConcurrencyBody},
+		{"Kimi 403 da produção", 403, kimiConcurrencyBody},
+		{"Z.ai 429 código 1302", 429, zaiConcurrency429},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slots := NewKeySlots()
+			engine := &mockRoutingEngine{sticky: stickyAffinity(), slots: slots, hold: 20 * time.Millisecond}
+			chain := makeWaitingChain(engine, slots, true, 90*time.Millisecond, 20*time.Millisecond)
+
+			sends := 0
+			send := func(_ context.Context, _ *http.Request) UpstreamOutcome {
+				sends++
+				return refusalOutcome(tc.statusCode, tc.body)
+			}
+			rec := httptest.NewRecorder()
+			start := time.Now()
+			result := chain.Execute(context.Background(), keyTaggedExecOpts(recordingHandle(rec)), send)
+			elapsed := time.Since(start)
+
+			if result.Err != nil {
+				t.Fatalf("err = %v, want nil (a recusa foi repassada, não é erro do pool)", result.Err)
+			}
+			if !result.Committed {
+				t.Error("Committed = false, want true (o cliente recebeu a recusa)")
+			}
+			if rec.Code != tc.statusCode || rec.Body.String() != tc.body {
+				t.Errorf("cliente recebeu %d %q, want o ORIGINAL %d %q", rec.Code, rec.Body.String(), tc.statusCode, tc.body)
+			}
+			if elapsed < 80*time.Millisecond || elapsed > 2*time.Second {
+				t.Errorf("total = %v, want ≈ teto (90ms)", elapsed)
+			}
+			if sends < 2 {
+				t.Errorf("tentativas = %d, want ≥ 2 (sondagens antes do teto)", sends)
+			}
+			if len(engine.failedKeys) != 0 {
+				t.Errorf("OnKeyFailed não deve ser chamado; failedKeys = %v", engine.failedKeys)
+			}
+			if engine.succeededKey != 0 {
+				t.Errorf("OnKeySucceeded não deve ser chamado; got chave %v", engine.succeededKey)
+			}
+			if n := slots.Inflight(1); n != 0 {
+				t.Errorf("Inflight final = %d, want 0", n)
+			}
+			if n := slots.Waiters(1); n != 0 {
+				t.Errorf("Waiters final = %d, want 0", n)
+			}
+		})
+	}
+}
+
+// TestFailoverChain_WaitCapIsPerRequest: o teto é por REQUEST — as sondagens
+// recusadas voltam à fila sem renovar o teto; o total fica ≈ teto, não
+// teto × número de esperas.
+func TestFailoverChain_WaitCapIsPerRequest(t *testing.T) {
+	slots := NewKeySlots()
+	engine := &mockRoutingEngine{sticky: stickyAffinity(), slots: slots, hold: 15 * time.Millisecond}
+	chain := makeWaitingChain(engine, slots, true, 80*time.Millisecond, 15*time.Millisecond)
+
+	sends := 0
+	send := func(_ context.Context, _ *http.Request) UpstreamOutcome {
+		sends++
+		return refusalOutcome(429, kimiConcurrencyBody)
+	}
+	rec := httptest.NewRecorder()
+	start := time.Now()
+	result := chain.Execute(context.Background(), keyTaggedExecOpts(recordingHandle(rec)), send)
+	elapsed := time.Since(start)
+
+	if result.Err != nil || rec.Code != 429 {
+		t.Fatalf("result = %+v rec = %d, want recusa 429 repassada", result, rec.Code)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Errorf("total = %v, want ≈ teto (80ms) — o teto não pode renovar a cada espera", elapsed)
+	}
+	if sends > 8 {
+		t.Errorf("tentativas = %d, want ≤ 8 (uma sondagem por hold até o teto)", sends)
+	}
+}
+
+// TestFailoverChain_PerKeyWaitCapWins: o teto cadastrado na chave vence o do
+// chain (cópia em KeyResolution.ConcurrencyWaitCap — sem DB no chain).
+func TestFailoverChain_PerKeyWaitCapWins(t *testing.T) {
+	slots := NewKeySlots()
+	res := stickyAffinity()
+	keyCap := 60 * time.Millisecond
+	res.ConcurrencyWaitCap = &keyCap
+	engine := &mockRoutingEngine{sticky: res, slots: slots, hold: time.Hour} // sem sondagem
+	chain := makeWaitingChain(engine, slots, true, 5*time.Second, time.Hour) // chain: 5s
+
+	rec := httptest.NewRecorder()
+	start := time.Now()
+	result := chain.Execute(context.Background(), keyTaggedExecOpts(recordingHandle(rec)),
+		func(_ context.Context, _ *http.Request) UpstreamOutcome {
+			return refusalOutcome(429, kimiConcurrencyBody)
+		})
+	elapsed := time.Since(start)
+	if result.Err != nil || rec.Code != 429 {
+		t.Fatalf("result = %+v rec = %d, want recusa 429 repassada", result, rec.Code)
+	}
+	if elapsed < 50*time.Millisecond || elapsed > time.Second {
+		t.Errorf("total = %v, want ≈ teto da chave (60ms), não o do chain (5s)", elapsed)
+	}
+}
+
+// TestFailoverChain_KeyWaitDisabledKeepsFailover (critério de aceite): com a
+// fila desligada (interruptor, ou hold zero — sem sondagem possível), a
+// recusa segue o caminho da #66: marca, exclui, backoff, próxima chave.
+func TestFailoverChain_KeyWaitDisabledKeepsFailover(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		hold    time.Duration
+	}{
+		{"interruptor desligado", false, 5 * time.Second},
+		{"hold zero (resfriamento desligado)", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slots := NewKeySlots()
+			engine := &mockRoutingEngine{queue: []*domain.KeyResolution{makeKeyResolution(1), makeKeyResolution(2)}, slots: slots, hold: tc.hold}
+			chain := makeWaitingChain(engine, slots, tc.enabled, 2*time.Second, tc.hold)
+
+			sendCount := 0
+			result := chain.Execute(context.Background(), keyTaggedExecOpts(func(_ context.Context, _ *http.Response, _ *domain.KeyResolution) (bool, error) {
+				return true, nil
+			}), func(ctx context.Context, req *http.Request) UpstreamOutcome {
+				sendCount++
+				return refuseKeyThenOK(1, 429, kimiConcurrencyBody)(ctx, req)
+			})
+
+			if result.Err != nil || engine.succeededKey != 2 {
+				t.Fatalf("err = %v succeeded = %v; want nil e chave 2", result.Err, engine.succeededKey)
+			}
+			if sendCount != 2 || len(result.TriedKeyIDs) != 1 || result.TriedKeyIDs[0] != 1 {
+				t.Errorf("tentativas = %d tried = %v, want 2 e [1] (failover da #66)", sendCount, result.TriedKeyIDs)
+			}
+			if len(engine.failedKeys) != 0 || len(engine.concurrencyRefused) != 1 {
+				t.Errorf("failedKeys = %v refused = %v, want nenhum e um (não penaliza)", engine.failedKeys, engine.concurrencyRefused)
+			}
+		})
+	}
+}
+
+// TestFailoverChain_SlotReleasedOnEveryExit (critério de aceite): o em-voo
+// não vaza — release em toda saída da tentativa: sucesso, erro do cliente,
+// erro recuperável penalizado, recusa de concorrência (fila), falha do
+// stream antes e depois do commit (stream interrompido), cancelamento e erro
+// ao montar o request. Em-voo termina em zero e ninguém fica na fila.
+func TestFailoverChain_SlotReleasedOnEveryExit(t *testing.T) {
+	concurrencyBody := func(status int) SendUpstreamFunc {
+		return func(_ context.Context, _ *http.Request) UpstreamOutcome {
+			return refusalOutcome(status, kimiConcurrencyBody)
+		}
+	}
+	cases := []struct {
+		name    string
+		sticky  bool
+		send    func(cancel context.CancelFunc) SendUpstreamFunc
+		handle  func(t *testing.T, cancel context.CancelFunc) func(context.Context, *http.Response, *domain.KeyResolution) (bool, error)
+		build   func(error) func(context.Context, *domain.KeyResolution) (*http.Request, error)
+		wantErr bool
+	}{
+		{
+			name: "sucesso",
+			send: func(context.CancelFunc) SendUpstreamFunc {
+				return func(context.Context, *http.Request) UpstreamOutcome { return okOutcome() }
+			},
+			handle: func(*testing.T, context.CancelFunc) func(context.Context, *http.Response, *domain.KeyResolution) (bool, error) {
+				return func(context.Context, *http.Response, *domain.KeyResolution) (bool, error) { return true, nil }
+			},
+		},
+		{
+			name: "erro do cliente (400 repassado)",
+			send: func(context.CancelFunc) SendUpstreamFunc {
+				return func(context.Context, *http.Request) UpstreamOutcome {
+					return refusalOutcome(400, `{"error":"bad request"}`)
+				}
+			},
+			handle: func(*testing.T, context.CancelFunc) func(context.Context, *http.Response, *domain.KeyResolution) (bool, error) {
+				return func(context.Context, *http.Response, *domain.KeyResolution) (bool, error) { return true, nil }
+			},
+		},
+		{
+			name: "erro recuperável penalizado (500 → próxima chave)",
+			send: func(context.CancelFunc) SendUpstreamFunc {
+				return func(context.Context, *http.Request) UpstreamOutcome { return refusalOutcome(500, "boom") }
+			},
+			handle: func(*testing.T, context.CancelFunc) func(context.Context, *http.Response, *domain.KeyResolution) (bool, error) {
+				return func(context.Context, *http.Response, *domain.KeyResolution) (bool, error) { return true, nil }
+			},
+			wantErr: true, // esgota as chaves
+		},
+		{
+			name:   "recusa de concorrência com a fila (teto → recusa repassada)",
+			sticky: true,
+			send:   func(context.CancelFunc) SendUpstreamFunc { return concurrencyBody(429) },
+			handle: func(*testing.T, context.CancelFunc) func(context.Context, *http.Response, *domain.KeyResolution) (bool, error) {
+				return func(context.Context, *http.Response, *domain.KeyResolution) (bool, error) { return true, nil }
+			},
+		},
+		{
+			name: "stream interrompido antes do commit (first-byte timeout)",
+			send: func(context.CancelFunc) SendUpstreamFunc {
+				return func(context.Context, *http.Request) UpstreamOutcome { return okOutcome() }
+			},
+			handle: func(*testing.T, context.CancelFunc) func(context.Context, *http.Response, *domain.KeyResolution) (bool, error) {
+				return func(context.Context, *http.Response, *domain.KeyResolution) (bool, error) {
+					return false, errors.New("stream first-byte timeout")
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "stream interrompido depois do commit",
+			send: func(context.CancelFunc) SendUpstreamFunc {
+				return func(context.Context, *http.Request) UpstreamOutcome { return okOutcome() }
+			},
+			handle: func(*testing.T, context.CancelFunc) func(context.Context, *http.Response, *domain.KeyResolution) (bool, error) {
+				return func(context.Context, *http.Response, *domain.KeyResolution) (bool, error) {
+					return true, errors.New("copy body: broken pipe")
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "cancelamento durante o stream",
+			send: func(context.CancelFunc) SendUpstreamFunc {
+				return func(context.Context, *http.Request) UpstreamOutcome { return okOutcome() }
+			},
+			handle: func(_ *testing.T, cancel context.CancelFunc) func(context.Context, *http.Response, *domain.KeyResolution) (bool, error) {
+				return func(context.Context, *http.Response, *domain.KeyResolution) (bool, error) {
+					cancel()
+					return false, context.Canceled
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "erro ao montar o request",
+			send: func(context.CancelFunc) SendUpstreamFunc {
+				return func(context.Context, *http.Request) UpstreamOutcome { return okOutcome() }
+			},
+			handle: func(*testing.T, context.CancelFunc) func(context.Context, *http.Response, *domain.KeyResolution) (bool, error) {
+				return func(context.Context, *http.Response, *domain.KeyResolution) (bool, error) { return true, nil }
+			},
+			build: func(err error) func(context.Context, *domain.KeyResolution) (*http.Request, error) {
+				return func(context.Context, *domain.KeyResolution) (*http.Request, error) { return nil, err }
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			slots := NewKeySlots()
+			engine := &mockRoutingEngine{queue: []*domain.KeyResolution{makeKeyResolution(1), makeKeyResolution(2)}, slots: slots, hold: 20 * time.Millisecond}
+			if tc.sticky {
+				engine.sticky = stickyAffinity()
+			}
+			chain := makeWaitingChain(engine, slots, true, 60*time.Millisecond, 20*time.Millisecond)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			opts := keyTaggedExecOpts(tc.handle(t, cancel))
+			if tc.build != nil {
+				opts.BuildRequest = tc.build(errors.New("bad body"))
+			}
+			result := chain.Execute(ctx, opts, tc.send(cancel))
+
+			if (result.Err != nil) != tc.wantErr {
+				t.Errorf("err = %v, wantErr = %v", result.Err, tc.wantErr)
+			}
+			for _, id := range []domain.ID{1, 2} {
+				if n := slots.Inflight(id); n != 0 {
+					t.Errorf("Inflight(%d) = %d no fim, want 0 (release em toda saída)", id, n)
+				}
+				if n := slots.Waiters(id); n != 0 {
+					t.Errorf("Waiters(%d) = %d no fim, want 0", id, n)
+				}
 			}
 		})
 	}

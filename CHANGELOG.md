@@ -7,6 +7,24 @@ adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Fila de espera por vaga com prioridade para a afinidade (ADR-0020): o pool conta
+  em memória as requisições em curso por chave e marca como **ocupada** a chave que o
+  provedor recusou por limite de concorrência; a conversa em andamento espera a vaga
+  na própria chave (não migra), a sessão nova escolhe entre chaves não-ocupadas e, com
+  todas ocupadas, espera na fila "qualquer chave" do provedor — `AIPP_KEY_WAIT_ENABLED`
+  (ligado) e `AIPP_KEY_WAIT_CAP` (5 min), teto também por chave no painel ("Espera
+  máxima por vaga", coluna `concurrency_wait_cap_ms`, migration `202612151844`) (#67)
+- Selo **ocupada** e "N em curso · M na fila" no cartão da chave no painel admin; métricas
+  `aipp_key_inflight`, `aipp_key_waiters`, `aipp_key_wait_duration_seconds` e
+  `aipp_key_wait_exhausted_total` (#67)
+
+### Changed
+- Recusa de concorrência do provedor espera a vaga em vez de migrar de chave: ao estourar
+  o teto com a chave ainda recusando, o cliente recebe o **429/403 original do provedor**
+  (status e corpo); com a fila desligada (`AIPP_KEY_WAIT_ENABLED=false`) vale o
+  resfriamento curto + failover da #66 (ADR-0020) (#67)
+
 ## [0.15.1] - 2026-12-15
 
 ### Added

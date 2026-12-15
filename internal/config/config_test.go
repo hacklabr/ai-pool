@@ -55,6 +55,7 @@ func TestValidate_QuotaMustBePositive(t *testing.T) {
 		UnderutilizationDaysBeforeReset: 2,
 		QuotaReadTimeout:                8 * time.Second,
 		QuotaSnapshotTTL:                15 * time.Minute,
+		KeyWaitCap:                      5 * time.Minute, // teto da fila de espera (#67): zero value é inválido
 		// Corte da escolha pela folga (RF-16): zero value é inválido.
 		QuotaSelectSkipPct:   100,
 		QuotaPollConcurrency: 4,
@@ -124,6 +125,7 @@ func TestValidate_QuotaSelectSkipPctRange(t *testing.T) {
 		UnderutilizationDaysBeforeReset: 2,
 		QuotaReadTimeout:                8 * time.Second,
 		QuotaSnapshotTTL:                15 * time.Minute,
+		KeyWaitCap:                      5 * time.Minute, // teto da fila de espera (#67): zero value é inválido
 	}
 	for _, pct := range []float64{50, 75, 100} {
 		ok := base
@@ -225,7 +227,8 @@ func TestValidate_QuotaPollConcurrency(t *testing.T) {
 		UnderutilizationDaysBeforeReset: 2,
 		QuotaReadTimeout:                8 * time.Second,
 		QuotaSnapshotTTL:                15 * time.Minute,
-		QuotaSelectSkipPct:              100, // válido para a escolha pela folga (#41); isola o caso testado
+		KeyWaitCap:                      5 * time.Minute, // teto da fila de espera (#67): zero value é inválido
+		QuotaSelectSkipPct:              100,             // válido para a escolha pela folga (#41); isola o caso testado
 		QuotaPollInterval:               5 * time.Minute,
 		QuotaPollConcurrency:            4,
 	}
@@ -314,6 +317,7 @@ func TestValidate_ConcurrencyCooldownNonNegative(t *testing.T) {
 		UnderutilizationDaysBeforeReset: 2,
 		QuotaReadTimeout:                8 * time.Second,
 		QuotaSnapshotTTL:                15 * time.Minute,
+		KeyWaitCap:                      5 * time.Minute, // teto da fila de espera (#67): zero value é inválido
 		QuotaSelectSkipPct:              100,
 		QuotaPollConcurrency:            4,
 	}
@@ -328,5 +332,73 @@ func TestValidate_ConcurrencyCooldownNonNegative(t *testing.T) {
 	bad.ConcurrencyCooldown = -time.Second
 	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "AIPP_CONCURRENCY_COOLDOWN") {
 		t.Errorf("ConcurrencyCooldown<0: err = %v, want erro citando AIPP_CONCURRENCY_COOLDOWN", err)
+	}
+}
+
+// TestLoad_KeyWaitDefaults valida os defaults da fila de espera por vaga
+// (RF-21, issue #67): ligada e teto de 5 min por request.
+func TestLoad_KeyWaitDefaults(t *testing.T) {
+	t.Setenv("AIPP_KEY_WAIT_ENABLED", "")
+	t.Setenv("AIPP_KEY_WAIT_CAP", "")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.KeyWaitEnabled {
+		t.Error("KeyWaitEnabled = false, want true (fila ligada por padrão)")
+	}
+	if cfg.KeyWaitCap != 5*time.Minute {
+		t.Errorf("KeyWaitCap = %v, want 5m", cfg.KeyWaitCap)
+	}
+}
+
+// TestLoad_KeyWaitOverrides valida o interruptor booleano e o Go duration do
+// teto; um teto inválido (0 ou negativo) é rejeitado pelo Validate com o nome
+// da variável — inclusive com a fila desligada.
+func TestLoad_KeyWaitOverrides(t *testing.T) {
+	t.Setenv("AIPP_KEY_WAIT_ENABLED", "false")
+	t.Setenv("AIPP_KEY_WAIT_CAP", "90s")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load com 90s: %v", err)
+	}
+	if cfg.KeyWaitEnabled {
+		t.Error("KeyWaitEnabled = true, want false")
+	}
+	if cfg.KeyWaitCap != 90*time.Second {
+		t.Errorf("KeyWaitCap = %v, want 90s", cfg.KeyWaitCap)
+	}
+
+	t.Setenv("AIPP_KEY_WAIT_CAP", "0")
+	if _, err = Load(); err == nil || !strings.Contains(err.Error(), "AIPP_KEY_WAIT_CAP") {
+		t.Errorf("Load com teto 0: err = %v, want erro citando AIPP_KEY_WAIT_CAP", err)
+	}
+	t.Setenv("AIPP_KEY_WAIT_CAP", "-5m")
+	if _, err = Load(); err == nil || !strings.Contains(err.Error(), "AIPP_KEY_WAIT_CAP") {
+		t.Errorf("Load com teto negativo: err = %v, want erro citando AIPP_KEY_WAIT_CAP", err)
+	}
+}
+
+// TestValidate_KeyWaitCapPositive: o zero value de Config (sem Load) é
+// inválido para o teto — diferente do resfriamento, que aceita 0.
+func TestValidate_KeyWaitCapPositive(t *testing.T) {
+	base := Config{
+		LogLevel:                        "info",
+		LogFormat:                       "json",
+		DevMode:                         true,
+		UnderutilizationThresholdPct:    30,
+		UnderutilizationDaysBeforeReset: 2,
+		QuotaReadTimeout:                8 * time.Second,
+		QuotaSnapshotTTL:                15 * time.Minute,
+		QuotaSelectSkipPct:              100,
+		QuotaPollConcurrency:            4,
+	}
+	if err := base.Validate(); err == nil || !strings.Contains(err.Error(), "AIPP_KEY_WAIT_CAP") {
+		t.Errorf("sem teto: err = %v, want erro citando AIPP_KEY_WAIT_CAP", err)
+	}
+	base.KeyWaitCap = time.Second
+	if err := base.Validate(); err != nil {
+		t.Errorf("com teto de 1s: err = %v, want nil", err)
 	}
 }

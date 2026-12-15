@@ -131,3 +131,48 @@ func TestMigrations_TodoUpTemDown(t *testing.T) {
 		t.Errorf("par de no_plan ausente do glob: %v", names)
 	}
 }
+
+// =============================================================================
+// Teto de espera por vaga por chave (RF-21, #67): coluna nullable em
+// provider_keys, com CHECK > 0, COMMENT e par up/down. A aplicação real (up →
+// update → down) roda com a build tag `integration`
+// (internal/adapters/postgres/key_repo_integration_test.go).
+// =============================================================================
+
+const (
+	waitCapUp   = "202612151844_add_key_concurrency_wait_cap.up.sql"
+	waitCapDown = "202612151844_add_key_concurrency_wait_cap.down.sql"
+)
+
+// TestMigrations_WaitCap_UpAdicionaColuna: o up adiciona a coluna INTEGER
+// NULL com CHECK > 0 e documenta o propósito (skill convenção-migrations).
+func TestMigrations_WaitCap_UpAdicionaColuna(t *testing.T) {
+	up := readMigration(t, waitCapUp)
+	for _, want := range []string{
+		"ALTER TABLE provider_keys",
+		"ADD COLUMN concurrency_wait_cap_ms INTEGER NULL CHECK (concurrency_wait_cap_ms > 0);",
+		"COMMENT ON COLUMN provider_keys.concurrency_wait_cap_ms IS",
+	} {
+		if !strings.Contains(up, want) {
+			t.Errorf("up deveria conter %q; up:\n%s", want, up)
+		}
+	}
+	// Coluna nova em tabela multitenant: sem default — NULL = teto global —
+	// para pods antigos (que não a conhecem) gravarem NULL sem erro.
+	if strings.Contains(up, "NOT NULL") || strings.Contains(up, "DEFAULT") {
+		t.Error("up não deveria criar a coluna NOT NULL nem com DEFAULT (rollout ADR-0006)")
+	}
+}
+
+// TestMigrations_WaitCap_DownRemoveColuna: o down só remove a coluna e
+// referencia o arquivo que reverte.
+func TestMigrations_WaitCap_DownRemoveColuna(t *testing.T) {
+	down := readMigration(t, waitCapDown)
+	if !strings.Contains(down, "Reverso de 202612151844_add_key_concurrency_wait_cap") {
+		t.Errorf("down deveria referenciar %s; down:\n%s", waitCapUp, down)
+	}
+	if !strings.Contains(down, "ALTER TABLE provider_keys") ||
+		!strings.Contains(down, "DROP COLUMN concurrency_wait_cap_ms;") {
+		t.Errorf("down deveria remover a coluna; down:\n%s", down)
+	}
+}

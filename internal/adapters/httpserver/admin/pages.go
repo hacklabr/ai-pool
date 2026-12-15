@@ -460,33 +460,15 @@ func (a *App) handlePageAdminKeys(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Carrega chaves (flat list; agrupamento visual no template).
-	rows, err := a.pool.Query(r.Context(), `
-		SELECT id, provider_id, label, status, disabled_reason, disabled_until,
-		       error_count, last_used_at, user_agent_override,
-		       plan_name, TO_CHAR(plan_renewal_date, 'YYYY-MM-DD'), plan_quota_tokens,
-		       created_at
-		FROM provider_keys
-		WHERE organization_id = $1
-		ORDER BY provider_id, label`, sess.OrgID)
-	if err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var k keyListItem
-			var disabledReason, uaOverride, planName, planRenewal *string
-			var planQuota *int64
-			if err := rows.Scan(&k.ID, &k.ProviderID, &k.Label, &k.Status, &disabledReason,
-				&k.DisabledUntil, &k.ErrorCount, &k.LastUsedAt, &uaOverride,
-				&planName, &planRenewal, &planQuota, &k.CreatedAt); err == nil {
-				k.DisabledReason = disabledReason
-				k.UserAgentOverride = uaOverride
-				k.PlanName = planName
-				k.PlanRenewalDate = planRenewal
-				k.PlanQuotaTokens = planQuota
-				content.Keys = append(content.Keys, k)
-			}
-		}
+	// Carrega chaves (flat list; agrupamento visual no template). A MESMA
+	// consulta da API de chaves (listKeyItems) — teto de espera por vaga
+	// (#67) inclusive. Tolerante a erro: sem chaves, a página mostra o estado
+	// vazio, como antes.
+	if keys, err := a.listKeyItems(r.Context(), domain.OrganizationID(sess.OrgID)); err == nil {
+		content.Keys = keys
 	}
+	// Ocupação (RF-21): em curso, ocupada e fila por chave, do KeySlots.
+	a.applyKeyOccupancy(content.Keys)
 
 	// O desfecho da última leitura decide se a área de status pode prometer
 	// uma data. Sem a dependência opcional, todos os campos ficam no estado antigo.

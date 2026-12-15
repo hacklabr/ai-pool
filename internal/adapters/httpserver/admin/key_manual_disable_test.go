@@ -24,8 +24,9 @@ import (
 // saída. Fakes para o repositório, a auditoria e o notificador — sem banco.
 // =============================================================================
 
-// fakeKeyStore registra GetByID/TransitionToManualDisabled; as demais
-// operações (não exercitadas aqui) devolvem zero value.
+// fakeKeyStore registra GetByID/TransitionToManualDisabled e os argumentos
+// de UpdateMetadata (edição de metadados, #67); as demais operações (não
+// exercitadas aqui) devolvem zero value.
 type fakeKeyStore struct {
 	key         *domain.ProviderKey
 	getErr      error
@@ -33,6 +34,12 @@ type fakeKeyStore struct {
 	transitions int
 	lastOrgID   domain.OrganizationID
 	lastKeyID   domain.ID
+
+	// UpdateMetadata (edição): contagem e últimos argumentos recebidos.
+	updCalls   int
+	updLabel   string
+	updWaitCap *time.Duration
+	updErr     error
 }
 
 func (f *fakeKeyStore) GetByID(_ context.Context, _ domain.OrganizationID, _ domain.ID) (*domain.ProviderKey, error) {
@@ -53,8 +60,10 @@ func (f *fakeKeyStore) ListAll(context.Context, domain.OrganizationID) ([]domain
 	return nil, nil
 }
 
-func (f *fakeKeyStore) UpdateMetadata(context.Context, domain.OrganizationID, domain.ID, string, *string, *string, *time.Time, *int64) error {
-	return nil
+func (f *fakeKeyStore) UpdateMetadata(_ context.Context, orgID domain.OrganizationID, keyID domain.ID, label string, _ *string, _ *string, _ *time.Time, _ *int64, waitCap *time.Duration) error {
+	f.updCalls++
+	f.lastOrgID, f.lastKeyID, f.updLabel, f.updWaitCap = orgID, keyID, label, waitCap
+	return f.updErr
 }
 
 func (f *fakeKeyStore) Delete(context.Context, domain.OrganizationID, domain.ID) error { return nil }

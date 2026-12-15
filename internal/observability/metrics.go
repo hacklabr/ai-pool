@@ -38,6 +38,22 @@
 //     Conta cada recusa do provedor por limite de requisições simultâneas
 //     (RF-20) — transitória: a chave não é penalizada, só resfriada.
 //
+//   - aipp_key_inflight{provider}
+//     Gauge: requisições em curso nas chaves do provedor (do envio ao fim da
+//     resposta, inclusive o stream) — soma das chaves (RF-21, fila de espera).
+//
+//   - aipp_key_waiters{provider}
+//     Gauge: requisições esperando vaga nas filas do provedor (por chave e
+//     "qualquer chave") — soma das chaves.
+//
+//   - aipp_key_wait_duration_seconds{provider}
+//     Histograma do tempo de espera por vaga das requisições que esperaram
+//     (antes do envio ao provedor). Buckets de 100ms a 5min (o teto default).
+//
+//   - aipp_key_wait_exhausted_total{provider}
+//     Conta requisições que estouraram o teto de espera com a chave ainda
+//     ocupada — o cliente recebeu a recusa original do provedor.
+//
 // Filosofia (DevOps T1 §7.3):
 //   - Instrumentação sempre presente (custo baixo, pavimenta ROADMAP).
 //   - Endpoint /metrics GATEADO por env (default false no MVP). Quando chegar
@@ -149,6 +165,48 @@ var keyConcurrencyRefusalsTotal = promauto.NewCounterVec(
 	[]string{"provider"},
 )
 
+// keyInflightGauge é a soma das requisições em curso nas chaves do provedor
+// (RF-21, issue #67). Atualizada pelo KeySlots a cada entrada/saída — o
+// provedor conta a vaga até o fim do stream.
+var keyInflightGauge = promauto.NewGaugeVec(
+	prometheus.GaugeOpts{
+		Name: "aipp_key_inflight",
+		Help: "Requests in flight on the provider's keys (from send to the end of the response, stream included).",
+	},
+	[]string{"provider"},
+)
+
+// keyWaitersGauge é a soma das requisições esperando vaga nas filas do
+// provedor (por chave e "qualquer chave"). Atualizada pelo KeySlots.
+var keyWaitersGauge = promauto.NewGaugeVec(
+	prometheus.GaugeOpts{
+		Name: "aipp_key_waiters",
+		Help: "Requests waiting for a slot on the provider's keys (per-key and any-key queues).",
+	},
+	[]string{"provider"},
+)
+
+// keyWaitDurationSeconds histograma do tempo de espera por vaga, só das
+// requisições que esperaram (antes do envio). Buckets até o teto default (5m).
+var keyWaitDurationSeconds = promauto.NewHistogramVec(
+	prometheus.HistogramOpts{
+		Name:    "aipp_key_wait_duration_seconds",
+		Help:    "Time spent waiting for a key slot before sending upstream (requests that waited).",
+		Buckets: []float64{0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300},
+	},
+	[]string{"provider"},
+)
+
+// keyWaitExhaustedTotal conta requisições que estouraram o teto de espera com
+// a chave ainda ocupada — o cliente recebeu a recusa original do provedor.
+var keyWaitExhaustedTotal = promauto.NewCounterVec(
+	prometheus.CounterOpts{
+		Name: "aipp_key_wait_exhausted_total",
+		Help: "Requests whose key-slot wait hit the cap with the key still saturated (original provider refusal relayed).",
+	},
+	[]string{"provider"},
+)
+
 // =============================================================================
 // Helpers públicos — ponto ÚNICO de uso para cada métrica.
 //
@@ -189,6 +247,35 @@ func IncFailoverAttempt(provider string) {
 // ser "" se o slug não é conhecido (será "unknown" no painel).
 func IncKeyConcurrencyRefusal(provider string) {
 	keyConcurrencyRefusalsTotal.WithLabelValues(sanitizeLabel(provider)).Inc()
+}
+
+// SetKeyInflight fixa o gauge de requisições em curso nas chaves do provedor
+// (RF-21). Chamado pelo KeySlots a cada entrada/saída de requisição; n é a
+// soma das chaves do provedor. provider pode ser "" (→ "unknown").
+func SetKeyInflight(provider string, n int) {
+	keyInflightGauge.WithLabelValues(sanitizeLabel(provider)).Set(float64(max(n, 0)))
+}
+
+// SetKeyWaiters fixa o gauge de requisições esperando vaga no provedor
+// (filas por chave e "qualquer chave"). Mesmo contrato de SetKeyInflight.
+func SetKeyWaiters(provider string, n int) {
+	keyWaitersGauge.WithLabelValues(sanitizeLabel(provider)).Set(float64(max(n, 0)))
+}
+
+// ObserveKeyWait registra o tempo de espera por vaga de UMA requisição
+// (RF-21). Só é chamado quando a requisição efetivamente esperou (waited > 0)
+// — o histograma mede a espera, não a taxa de requisições que não esperaram.
+func ObserveKeyWait(provider string, seconds float64) {
+	if seconds <= 0 {
+		return
+	}
+	keyWaitDurationSeconds.WithLabelValues(sanitizeLabel(provider)).Observe(seconds)
+}
+
+// IncKeyWaitExhausted conta UMA requisição que estourou o teto de espera com a
+// chave ainda ocupada (o cliente recebeu a recusa original do provedor).
+func IncKeyWaitExhausted(provider string) {
+	keyWaitExhaustedTotal.WithLabelValues(sanitizeLabel(provider)).Inc()
 }
 
 // AddTokens adiciona tokens ao contador apropriado.
