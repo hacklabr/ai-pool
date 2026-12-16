@@ -36,10 +36,12 @@ token-pepper-dev.key
 logs/
 conf/app.local.conf
 
-# Values de ambiente do helm — LOCAIS, não commitados.
-# O chart commita apenas o values.yaml base (defaults); cada instalação
-# mantém seu values-<ambiente>.yaml fora do versionamento.
-deploy/helm/ai-pool/values-*.yaml
+# Values de ambiente do helm (values-prod/values-dev/values-ninjaverso-prod)
+# SÃO VERSIONADOS: não contêm segredos (KEK/pepper/senhas ficam em Secrets do
+# cluster) e o job deploy-prod da CI faz `helm -f values-prod.yaml` no checkout
+# do runner — sem o arquivo no git, o deploy falha com "no such file".
+# Apenas OVERRIDES LOCAIS ficam fora do versionamento:
+deploy/helm/ai-pool/values-*.local.yaml
 tmp/
 
 # Coverage
