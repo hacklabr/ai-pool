@@ -31,7 +31,7 @@ image:
   # Tag IMUTÁVEL. A CI (deploy-prod) sobrescreve com --set image.tag=<tag da
   # release>; o valor aqui é o fallback para deploy manual — manter na última
   # tag estável para não rebaixar o ambiente sem querer.
-  tag: "v0.16.0"
+  tag: "v0.17.0"
   # A imagem do app NÃO é alterada por helm upgrade: quem publica é a CI
   # (kubectl set image na tag de release). Editar values pelo Rancher nunca
   # reverte a versão em produção.
@@ -144,15 +144,10 @@ externalSecret:
   enabled: false
 
 # === Migrations / sync de modelos ===
-# TEMPORÁRIO (até a KEK do prod ser corrigida — runbook
-# devops-scripts/runbooks/ai-pool-kek-e-upgrade-v0-16-0.md, Fase B):
-# a KEK atual está em base64 (44 bytes) e o --sync-models a exige válida,
-# reprovando o hook e o `helm upgrade --wait`. Com false, o hook roda apenas
-# --migrate-only (não carrega KEK). O catálogo de modelos continua sendo
-# sincronizado pelo job periódico do próprio app (a cada 6h).
-# VOLTAR PARA true assim que a KEK estiver com 32 bytes crus.
+# KEK do prod corrigida em 16/12 (32 bytes crus) e as 11 chaves foram cifradas.
+# O hook volta a rodar migrations + --sync-models normalmente.
 migrations:
-  syncModels: false
+  syncModels: true
 
 # === Ingress (nginx-ingress + cert-manager) ===
 ingress:
