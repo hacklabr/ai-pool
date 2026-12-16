@@ -26,7 +26,11 @@ Formato **Conventional Commits** com descrição em PT-BR (observado no históri
 ## CI/CD
 
 - Push em `main` → build + push de imagem `ghcr.io/hacklabr/ai-pool:<sha>` + deploy-dev.
-- Tag `v*` → release semver + latest + deploy-prod (Helm).
+- Tag `v*` → release semver + latest + deploy-prod **nos dois ambientes**
+  (`hacklab-ai-pool` e `ninjaverso-ai-pool`): migrations da imagem nova (hook do
+  chart aplicado isoladamente) e, só se elas passarem, `kubectl set image`.
+  Values de produção são editados no Rancher; o chart usa `image.preserveImage`
+  para que `helm upgrade` não reverta a imagem publicada pela CI.
 - Gates de CI (todos obrigatórios, nunca desativar para passar): go vet,
   gofmt, test -race, gosec, govulncheck, trivy (HIGH/CRITICAL), helm lint/template.
 - Rodar `make ci-local` antes de push para evitar CI vermelho.

@@ -21,7 +21,11 @@ type: application
 #        sem a flag --sync-models, ex.: 32fbcbb).
 # 0.3.2: fallback do hook ganha KEK_PATH/TOKEN_PEPPER_PATH + mount do Secret
 #        (config.Validate os exige em prod; sem isso o container reprova).
-version: 0.3.2
+# 0.4.0: image.preserveImage (default false) — com true, o Deployment reutiliza
+#        a imagem live via lookup e `helm upgrade` não a sobrescreve; quem publica
+#        a imagem é a CI (kubectl set image na tag). O hook de migrations segue
+#        usando image.tag (imagem NOVA, para aplicar o schema antes do bump).
+version: 0.4.0
 
 # appVersion = versão da aplicação empacotada (binário Go).
 # Deve casar com a tag da imagem Docker referenciada em values.yaml (image.tag).

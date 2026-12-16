@@ -91,7 +91,46 @@ Nome do ConfigMap de configuração não-sensível.
 {{/*
 Image reference (repository:tag). Helper para consistência.
 */}}
+{{/*
+Imagem do APP (Deployment).
+
+Com image.preserveImage=true, um `helm upgrade` NÃO altera a imagem que já está
+rodando: o template lê o Deployment live via `lookup` e reutiliza o campo
+`image` atual. Quem muda a imagem é a CI (`kubectl set image` na tag de release)
+ou um operador — nunca o values.
+
+Motivo: values de ambiente passaram a ser editados pelo Rancher; se o chart
+regravase `repository:tag` a cada upgrade, qualquer edição de values rebaixaria
+ou reverteria a versão publicada pela CI.
+
+Fallback: sem Deployment live (primeira instalação) ou sem cluster acessível
+(`helm template`, `helm lint`), vale `image.repository:image.tag` do values.
+
+O Job de migrations NÃO usa este helper: ele precisa da imagem da NOVA versão
+(`.Values.image.tag`), porque é ele quem aplica o schema antes do bump.
+*/}}
 {{- define "ai-pool.image" -}}
+{{- $image := printf "%s:%s" .Values.image.repository .Values.image.tag -}}
+{{- if .Values.image.preserveImage -}}
+{{-   $live := lookup "apps/v1" "Deployment" .Release.Namespace (include "ai-pool.fullname" .) -}}
+{{-   if $live -}}
+{{-     range $live.spec.template.spec.containers -}}
+{{-       if and (eq .name "ai-pool") .image -}}
+{{-         $image = .image -}}
+{{-       end -}}
+{{-     end -}}
+{{-   end -}}
+{{- end -}}
+{{- $image -}}
+{{- end -}}
+
+{{/*
+Imagem do JOB de migrations: SEMPRE `repository:tag` do values (a imagem NOVA),
+mesmo com image.preserveImage=true. O hook precisa do embed.FS da versão alvo —
+é ele quem aplica o schema antes de a CI trocar a imagem do Deployment.
+Se o hook herda-se a imagem live, as migrations novas nunca rodariam.
+*/}}
+{{- define "ai-pool.image.migration" -}}
 {{- printf "%s:%s" .Values.image.repository .Values.image.tag -}}
 {{- end -}}
 

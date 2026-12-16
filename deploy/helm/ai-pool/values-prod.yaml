@@ -32,6 +32,10 @@ image:
   # release>; o valor aqui é o fallback para deploy manual — manter na última
   # tag estável para não rebaixar o ambiente sem querer.
   tag: "v0.16.0"
+  # A imagem do app NÃO é alterada por helm upgrade: quem publica é a CI
+  # (kubectl set image na tag de release). Editar values pelo Rancher nunca
+  # reverte a versão em produção.
+  preserveImage: true
   pullPolicy: IfNotPresent
   pullSecrets: 
     - name: ghcr-pull
@@ -139,13 +143,27 @@ database:
 externalSecret:
   enabled: false
 
+# === Migrations / sync de modelos ===
+# TEMPORÁRIO (até a KEK do prod ser corrigida — runbook
+# devops-scripts/runbooks/ai-pool-kek-e-upgrade-v0-16-0.md, Fase B):
+# a KEK atual está em base64 (44 bytes) e o --sync-models a exige válida,
+# reprovando o hook e o `helm upgrade --wait`. Com false, o hook roda apenas
+# --migrate-only (não carrega KEK). O catálogo de modelos continua sendo
+# sincronizado pelo job periódico do próprio app (a cada 6h).
+# VOLTAR PARA true assim que a KEK estiver com 32 bytes crus.
+migrations:
+  syncModels: false
+
 # === Ingress (nginx-ingress + cert-manager) ===
 ingress:
   enabled: true
-  className: nginx
+  # Alinhado ao que roda no cluster hacklab (RKE2): controller Traefik e
+  # ClusterIssuer próprio. Não voltar para nginx/letsencrypt-prod sem migrar o
+  # Ingress de propósito — derruba o endpoint e reemite o certificado.
+  className: traefik
   annotations:
     # TLS via Let's Encrypt (ClusterIssuer pré-existente no cluster).
-    cert-manager.io/cluster-issuer: letsencrypt-prod
+    cert-manager.io/cluster-issuer: letsencrypt-prod-traefik
     # SSE CRÍTICO — sem proxy-buffering:off, streams de chat quebram.
     nginx.ingress.kubernetes.io/proxy-buffering: "off"
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
@@ -160,7 +178,9 @@ ingress:
         - path: /
           pathType: Prefix
   tls:
-    - secretName: ai-pool-tls
+    # Secret do certificado JÁ existente no cluster (emitido pelo issuer
+    # letsencrypt-prod-traefik) — reutilizado para não reemitir o cert.
+    - secretName: ai-pool-tls-3
       hosts:
         - llm-pool.hacklab.com.br
 

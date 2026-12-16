@@ -316,9 +316,11 @@ jobs:
       #   run: cosign sign --yes ghcr.io/${{ github.repository }}@${{ steps.meta.outputs.digest }}
 
   # ==========================================================================
-  # 6. deploy — DEV e PROD via Helm upgrade.
-  #    main  → DEV  (imagem :<sha-curto>)
-  #    tag v* → PROD (imagem :<tag>)
+  # 6. deploy — DEV via Helm upgrade; PROD (2 ambientes) via migrations + set image.
+  #    main  → DEV  (imagem :<sha-curto>, chart é o dono da imagem)
+  #    tag v* → PROD (imagem :<tag>, via kubectl set image em hacklab-ai-pool e
+  #             ninjaverso-ai-pool; values de PROD são editados no Rancher e o
+  #             chart usa image.preserveImage=true para não revertê-la)
   # ==========================================================================
 
   deploy-dev:
@@ -354,10 +356,35 @@ jobs:
             --set image.tag="$IMAGE_TAG" \
             --wait --timeout 5m
 
+  # Produção = DOIS ambientes no MESMO cluster hacklab:
+  #   - hacklab-ai-pool         (llm-pool.hacklab.com.br)
+  #   - ninjaverso-ai-pool-prod (llm.ninjaverso.com.br)
+  #
+  # A CI NÃO roda mais `helm upgrade` aqui. Os values de ambiente são editados
+  # pelo Rancher (Apps), e um upgrade com os values do repo sobrescreveria a
+  # edição. O pipeline faz apenas, por ambiente:
+  #   1. migrations com a imagem da NOVA tag (hook do chart renderizado e
+  #      aplicado isoladamente — nenhum Deployment/Service/Ingress muda).
+  #      Se a migration falhar, o job falha e a imagem NÃO é trocada.
+  #   2. kubectl set image + rollout status.
+  #
+  # Complemento no chart 0.4.0: image.preserveImage=true nesses ambientes, para
+  # que um `helm upgrade` feito pelo Rancher (edição de values) preserve a
+  # imagem publicada pela CI em vez de revertê-la ao image.tag do values.
   deploy-prod:
-    name: Deploy to PROD (Helm)
+    name: Deploy to PROD (${{ matrix.release }})
     needs: [release]
     if: startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false   # um ambiente falhar não cancela o deploy do outro
+      matrix:
+        include:
+          - release: hacklab-ai-pool
+            namespace: hacklab-ai-pool
+            values: deploy/helm/ai-pool/values-prod.yaml
+          - release: ninjaverso-ai-pool
+            namespace: ninjaverso-ai-pool-prod
+            values: deploy/helm/ai-pool/values-ninjaverso-prod.yaml
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -374,12 +401,33 @@ jobs:
           echo "$KUBECONFIG_B64" | base64 -d > "$HOME/.kube/config"
           chmod 600 "$HOME/.kube/config"
 
-      - name: Helm upgrade --install (PROD)
+      # 1. Migrations ANTES da imagem, com a imagem da tag (embed.FS novo).
+      - name: Run migrations (hook do chart, isolado)
         env:
-          NAMESPACE: ${{ secrets.NAMESPACE_AIPOOL_PROD }}
+          RELEASE: ${{ matrix.release }}
+          NAMESPACE: ${{ matrix.namespace }}
+          VALUES: ${{ matrix.values }}
+          TAG: ${{ github.ref_name }}
         run: |
-          helm upgrade --install hacklab-ai-pool deploy/helm/ai-pool \
-            --namespace "$NAMESPACE" --create-namespace \
-            -f deploy/helm/ai-pool/values-prod.yaml \
-            --set image.tag="${{ github.ref_name }}" \
-            --wait --timeout 5m
+          helm template "$RELEASE" deploy/helm/ai-pool \
+            --namespace "$NAMESPACE" \
+            -f "$VALUES" \
+            --set image.tag="$TAG" \
+            --show-only templates/migration-job.yaml > /tmp/migrate.yaml
+
+          # Nome fixo de Job; fora do Helm não existe before-hook-creation.
+          kubectl -n "$NAMESPACE" delete job "$RELEASE-migrate" --ignore-not-found
+          kubectl -n "$NAMESPACE" apply -f /tmp/migrate.yaml
+          kubectl -n "$NAMESPACE" wait --for=condition=complete \
+            "job/$RELEASE-migrate" --timeout=300s
+
+      # 2. Só depois do schema aplicado a imagem muda.
+      - name: kubectl set image + rollout
+        env:
+          RELEASE: ${{ matrix.release }}
+          NAMESPACE: ${{ matrix.namespace }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          kubectl -n "$NAMESPACE" set image "deploy/$RELEASE" \
+            "ai-pool=ghcr.io/hacklabr/ai-pool:$TAG"
+          kubectl -n "$NAMESPACE" rollout status "deploy/$RELEASE" --timeout=300s

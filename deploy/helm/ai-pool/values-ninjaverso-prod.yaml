@@ -32,7 +32,10 @@
 # Alinhado ao hacklab-ai-pool (v0.11.2 — release semver, tem --sync-models).
 image:
   repository: ghcr.io/hacklabr/ai-pool
-  tag: "v0.11.2"
+  tag: "v0.16.0"
+  # Mesmo regime do prod: a CI troca a imagem (kubectl set image) e o
+  # helm upgrade (inclusive via Rancher) preserva a que está rodando.
+  preserveImage: true
   pullPolicy: IfNotPresent
   pullSecrets:
     - name: ghcr-pull
@@ -146,6 +149,11 @@ ingress:
   className: traefik
   annotations:
     cert-manager.io/cluster-issuer: letsencrypt-prod-traefik
+    # SSE CRÍTICO — sem proxy-buffering:off, streams de chat quebram.
+    # Já presentes no Ingress live; manter em sync com values-prod.yaml.
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
   hosts:
     - host: llm.ninjaverso.com.br
       paths:
