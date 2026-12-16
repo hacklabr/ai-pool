@@ -71,9 +71,14 @@ kubectl -n hacklab-ai-pool create secret generic ghcr-pull \
 
 Depois referencie no `helm install` (ou em seu values de ambiente local):
 
-> **Values de ambiente são LOCAIS** — o padrão `deploy/helm/ai-pool/values-*.yaml`
-> é gitignored; crie o seu (ex.: `values-prod.yaml`, `values-ninjaverso-prod.yaml`)
-> a partir do `values.yaml` e não o commite.
+> **Values de ambiente são versionados** (`values-prod.yaml`, `values-dev.yaml`,
+> `values-ninjaverso-prod.yaml`): não contêm segredos — KEK, pepper e senhas
+> ficam em Secrets do cluster — e a CI (`deploy-prod`) depende deles no
+> checkout. Para um ambiente novo, copie o `values.yaml` (ou um values de
+> ambiente existente) e ajuste host/storage/recursos.
+> **Overrides locais** (qualquer valor sensível ou temporário) vão em
+> `deploy/helm/ai-pool/values-*.local.yaml`, que é gitignored:
+> `helm upgrade ... -f values-prod.yaml -f values-prod.local.yaml`.
 
 ```bash
 helm install hacklab-ai-pool deploy/helm/ai-pool \

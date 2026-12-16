@@ -1,0 +1,194 @@
+# =============================================================================
+# values-ninjaverso-prod.yaml — AI Provider Pool · Produção Ninjaverso
+# ⚠️ ARQUIVO LOCAL — gitignored (padrão deploy/helm/ai-pool/values-*.yaml).
+# NÃO commitar (decisão 2026-11-10: values de ambiente ficam fora do repo).
+#
+# Diferenças vs instalação hacklab-ai-pool:
+#   - Ingress class TRAEFIK (domínio *.ninjaverso.com.br é servido pelo traefik,
+#     não pelo nginx; issuer letsencrypt-prod-TRAEFIK). Annotations nginx de SSE
+#     removidas — traefik não bufferiza resposta, SSE funciona sem annotation
+#     (referência: webui.ninjaverso.com.br / open-webui).
+#   - App + migration-job + postgres fixados nos nodes CRITICAL
+#     (zulu/marighella; taint hacklab.com.br/workload=critical:NoSchedule).
+#     Postgres exige chart >= 0.3.0 (postgresql.nodeSelector/tolerations).
+#   - DNS llm.ninjaverso.com.br via Cloudflare proxy (wildcard do domínio).
+#     ATENÇÃO: primeiro byte >100s pode dar 524 no proxy Cloudflare; se
+#     acontecer com modelos de raciocínio, desabilitar proxy nesse hostname.
+#
+# Pré-requisitos (UMA VEZ, com kubeconfig admin — ver runbook):
+#   kubectl -n ninjaverso-ai-pool-prod create secret generic ghcr-pull ...   # copiar do hacklab-ai-pool
+#   openssl rand 32 > /tmp/kek.bin   # 32 bytes CRUS (base64 de 32 bytes = 44 e é REJEITADO)
+#   PEPPER=$(openssl rand -base64 48)
+#   kubectl -n ninjaverso-ai-pool-prod create secret generic ninjaverso-ai-pool-secrets \
+#     --from-file=kek=/tmp/kek.bin --from-literal=token_pepper="$PEPPER"; rm /tmp/kek.bin
+#
+# Instalar / atualizar:
+#   helm upgrade --install ninjaverso-ai-pool deploy/helm/ai-pool \
+#     -n ninjaverso-ai-pool-prod \
+#     -f deploy/helm/ai-pool/values-ninjaverso-prod.yaml
+# =============================================================================
+
+# === Imagem ===
+# Alinhado ao hacklab-ai-pool (v0.11.2 — release semver, tem --sync-models).
+image:
+  repository: ghcr.io/hacklabr/ai-pool
+  tag: "v0.16.0"
+  # Mesmo regime do prod: a CI troca a imagem (kubectl set image) e o
+  # helm upgrade (inclusive via Rancher) preserva a que está rodando.
+  preserveImage: true
+  pullPolicy: IfNotPresent
+  pullSecrets:
+    - name: ghcr-pull
+
+# === Réplicas (Opção A: single-replica MVP) ===
+replicaCount: 1
+
+# === App env ===
+app:
+  # PRODUÇÃO — DEV_MODE=false é obrigatório (KEK é checada no startup).
+  devMode: "false"
+  ssrfAllowHTTP: "false"
+
+  # Observabilidade: JSON estruturado p/ stack Loki/Fluent-bit.
+  logLevel: "info"
+  logFormat: "json"
+
+  # Defaults de afinidade/rate-limit.
+  affinityTTL: "30m"
+  affinityMaxPerUser: "50"
+  rateLimitBurst: "10"
+  rateLimitPerMin: "60"
+  defaultOrgID: "1"
+
+  # Graceful shutdown + preStop (rolling zero-downtime).
+  shutdownTimeout: "60s"
+  preStopSleep: "10s"
+
+  # Timeouts do upstream — generosos para modelos de raciocínio (glm-5.2).
+  upstreamResponseHeaderTimeout: "300s"
+  upstreamFirstByteTimeout: "300s"
+  upstreamIdleChunkTimeout: "180s"
+
+  enableMetrics: "false"
+
+  # Paths dos segredos montados como arquivos readOnly via Secret volume
+  # (Secret: ninjaverso-ai-pool-secrets, criado manualmente ANTES do install).
+  kekPath: /etc/aipp/kek
+  tokenPepperPath: /etc/aipp/token_pepper
+
+# === PostgreSQL — templates nativos (imagem oficial postgres:16-alpine) ===
+postgresql:
+  enabled: true
+
+  image:
+    repository: postgres
+    tag: "16-alpine"
+
+  auth:
+    username: aipp
+    database: aipp
+    # password: vazio → AUTO-GERADA na primeira instalação e persistida via
+    # lookup. Para rotacionar, setar um novo valor aqui.
+    password: ""
+
+  primary:
+    persistence:
+      enabled: true
+      size: 20Gi
+      # Ceph RBD block (low-latency, RWO suficiente).
+      storageClassName: ceph-blockstorage
+      annotations: {}
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+  # === Velero backup (pre-hook com pg_dump em emptyDir) ===
+  podAnnotations:
+    backup.velero.io/backup-volumes: data,backups
+    pre.hook.backup.velero.io/container: postgresql
+    pre.hook.backup.velero.io/command: '["/bin/sh", "-c", "pg_dump -Fc -U $POSTGRES_USER $POSTGRES_DB > /backups/dump-$(date +%Y%m%d-%H%M%S).pgc"]'
+    pre.hook.backup.velero.io/timeout: "300"
+
+  extraMountPoints:
+    - name: backups
+      mountPath: /backups
+      emptyDir: {}
+
+  # === Node placement — nodes CRITICAL (zulu/marighella) ===
+  # Requer chart >= 0.3.0. Sem isso o postgres cai no pool geral.
+  nodeSelector:
+    hacklab.com.br/workload: critical
+  tolerations:
+    - key: hacklab.com.br/workload
+      operator: Equal
+      value: critical
+      effect: NoSchedule
+
+# === Database ===
+# DATABASE_URL é gerada automaticamente no Secret "<release>-db" pelo template
+# postgresql-secret.yaml (em sync com o password auto-gerado).
+database:
+  existingSecret: ""
+  secretKey: DATABASE_URL
+
+# === KEK + token_pepper ===
+# Secret pré-criado manualmente (ninjaverso-ai-pool-secrets) — NÃO via ESO.
+externalSecret:
+  enabled: false
+
+# === Ingress (TRAEFIK — padrão do domínio ninjaverso.com.br) ===
+# Sem annotations nginx de SSE: traefik não bufferiza, streaming funciona nativo
+# (validado em produção pelo open-webui em webui.ninjaverso.com.br).
+ingress:
+  enabled: true
+  className: traefik
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod-traefik
+    # SSE CRÍTICO — sem proxy-buffering:off, streams de chat quebram.
+    # Já presentes no Ingress live; manter em sync com values-prod.yaml.
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+  hosts:
+    - host: llm.ninjaverso.com.br
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: ninjaverso-ai-pool-tls
+      hosts:
+        - llm.ninjaverso.com.br
+
+# === Network Policy (DESATIVADA — mesma decisão da instalação hacklab) ===
+networkPolicy:
+  enabled: false
+
+# === Resources do pod da APP (proxy LLM — Go, levemente I/O bound) ===
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+# === Migrations Job ===
+# v0.11.2 tem a flag --sync-models: catálogo sincroniza no deploy (default).
+migrations:
+  syncModels: true
+
+# === Node placement da APP + migration-job — nodes CRITICAL ===
+# nodeSelector = restrição DURA (só roda onde tem o label).
+# migration-job herda estas chaves quando migrations.* vazio.
+nodeSelector:
+  hacklab.com.br/workload: critical
+tolerations:
+  - key: hacklab.com.br/workload
+    operator: Equal
+    value: critical
+    effect: NoSchedule

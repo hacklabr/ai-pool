@@ -23,6 +23,13 @@ image:
   # Tag IMUTÁVEL (SHA digest preferencial; semver aceitável em release).
   # NUNCA usar "latest" ou branch name em produção (spec DevOps §6.2).
   tag: "0.1.0"
+  # preserveImage: true → `helm upgrade` mantém a imagem que JÁ está rodando no
+  # cluster (lida via lookup no Deployment live), ignorando repository:tag para
+  # o app. Quem muda a imagem é a CI (`kubectl set image`) na tag de release.
+  # Use nos ambientes cujos values são editados pelo Rancher, para que editar
+  # values nunca reverta a versão. Default false = comportamento clássico (o
+  # chart é o dono da imagem). O hook de migrations sempre usa image.tag.
+  preserveImage: false
   pullPolicy: IfNotPresent
   # Se o registry for privado, referenciar existing imagePullSecrets:
   # pullSecrets:

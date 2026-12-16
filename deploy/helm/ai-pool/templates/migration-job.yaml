@@ -127,7 +127,7 @@ spec:
         # initContainers). Falha aqui aborta o Job — nunca sincronizamos um
         # catálogo sobre schema inconsistente.
         - name: migrate
-          image: {{ include "ai-pool.image" . }}
+          image: {{ include "ai-pool.image.migration" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           # Flag --migrate-only: roda RunMigrations do embed.FS e sai.
           args:
@@ -166,7 +166,7 @@ spec:
         # fail-safe: provedor fora do ar/sem chave sai 0; exit 1 só em falha
         # estrutural (DB indisponível, KEK ilegível) — que DEVE reprovar o hook.
         - name: sync-models
-          image: {{ include "ai-pool.image" . }}
+          image: {{ include "ai-pool.image.migration" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --sync-models
@@ -209,7 +209,7 @@ spec:
         # admin (ou reverter syncModels=true após publicar imagem com a flag).
         # (nome distinto do initContainer: K8s proíbe nomes duplicados no pod)
         - name: migrate-confirm
-          image: {{ include "ai-pool.image" . }}
+          image: {{ include "ai-pool.image.migration" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --migrate-only
