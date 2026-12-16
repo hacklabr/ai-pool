@@ -7,6 +7,48 @@ adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-16
+
+### Added
+- Chart **0.4.0**: `image.preserveImage` (default `false`). Com `true`, o Deployment
+  reutiliza a imagem que já está rodando (via `lookup`), então `helm upgrade` —
+  inclusive o disparado pelo Rancher ao editar values — **não altera a versão do app**.
+  Novo helper `ai-pool.image.migration` mantém o hook sempre na imagem da tag alvo,
+  para as migrations novas rodarem antes do bump de imagem
+- Chart disponível no **Rancher** (ClusterRepo `ai-pool`, git `main`): os dois ambientes
+  de produção aparecem em *Apps → Installed Apps* com values editáveis
+
+### Changed
+- **CI de produção deixa de rodar `helm upgrade`**: a cada tag `v*`, o job `deploy-prod`
+  aplica as migrations da imagem nova (hook do chart, isolado) e só depois executa
+  `kubectl set image` + `rollout status` **nos dois ambientes** (`hacklab-ai-pool` e
+  `ninjaverso-ai-pool`). Migration falhou = imagem não muda. `fail-fast: false`, para um
+  ambiente não cancelar o outro; `deploy-dev` inalterado
+- Values de produção passam a ser editados **no Rancher**; o versionado no git é a base
+  reproduzível de instalação, e overrides locais ficam em `values-*.local.yaml`
+  (gitignored)
+
+### Fixed
+- **Deploy de tag quebrado desde 10/11**: `values-prod.yaml`/`values-dev.yaml` tinham
+  saído do tracking (`223d64b`) e eram gitignorados (`f4ca7de`), então toda tag falhava
+  com `no such file or directory` no `deploy-prod` (v0.15.0, v0.15.1, v0.16.0). Os três
+  values de ambiente voltam a ser versionados — sem segredos (KEK/pepper em Secret do
+  cluster, senha do postgres auto-gerada, pullSecrets são nomes)
+- `values-dev.yaml` com `image.tag` vazio quebrava o rendering do Deployment
+- `values-prod.yaml`: Ingress alinhado ao que roda no cluster (`traefik`,
+  `letsencrypt-prod-traefik`, `ai-pool-tls-3`) e `migrations.syncModels=false`
+  **temporário** até a KEK do prod ser corrigida (44 bytes/base64 → 32 bytes crus)
+- `values-ninjaverso-prod.yaml`: annotations de SSE (`proxy-buffering: off`, timeouts)
+  incluídas — existiam no Ingress live e seriam removidas num upgrade
+
+### Known issues (registrados, não resolvidos nesta versão)
+- `KeyRepo.TouchLastUsedBatch` falha com `column "id" does not exist` (subquery de
+  `unnest` sem alias) — afeta apenas o flush de `last_used_at`, pré-existente
+- Prod opera com `IdentityDecryptor` por causa da KEK inválida: as chaves de provedor
+  estão em plaintext. Correção planejada (re-cifragem + troca da KEK) no runbook
+  `devops-scripts/runbooks/ai-pool-kek-e-upgrade-v0-16-0.md`
+
+
 ## [0.16.0] - 2026-12-15
 
 ### Added
