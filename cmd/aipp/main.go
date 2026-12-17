@@ -1119,7 +1119,8 @@ func composeHandler(proxyHandler, adminHandler, beegoHandler http.Handler) http.
 			return
 		}
 		// 3. Admin App: UI /web, /static (assets embed), "/" raiz, convites
-		//    /invite e scripts públicos de setup (/setup/update-models.sh, RF-13).
+		//    /invite e scripts públicos de setup (/setup/update-models.sh, RF-13;
+		//    /setup/configure-opencode.sh, RF-23).
 		if hasPrefix(p, "/web/") || p == "/web" ||
 			hasPrefix(p, "/static/") ||
 			hasPrefix(p, "/invite/") || p == "/invite" ||

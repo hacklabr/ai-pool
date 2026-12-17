@@ -315,6 +315,9 @@ func (a *App) SetStaticFS(s fs.FS) {
 //	  GET  /web/login            → página de login (HTML)
 //	  POST /web/login            → autentica, cria sessão
 //	  POST /web/logout           → encerra sessão
+//	  GET  /invite/{token}       → script bash de setup por convite
+//	  GET  /setup/update-models.sh      → script de atualização do catálogo (RF-13)
+//	  GET  /setup/configure-opencode.sh → script de configuração com conta existente (RF-23)
 //	  GET  /                     → redirect para dashboard/login conforme sessão
 //
 //	Estáticos (sem auth):
@@ -359,6 +362,10 @@ func (a *App) Handler() http.Handler {
 	// RF-13: script público de atualização do catálogo no cliente OpenCode
 	// (não carrega segredo — o token sai do arquivo local do usuário).
 	mux.HandleFunc("GET /setup/update-models.sh", a.handleUpdateModelsScript)
+	// RF-23: script público de configuração do OpenCode a partir de conta
+	// existente (login; não carrega segredo — credenciais digitadas no
+	// terminal e o token nasce na sessão).
+	mux.HandleFunc("GET /setup/configure-opencode.sh", a.handleConfigureOpencodeScript)
 	// Usamos /{$} (match EXATO em "/", sem subtree) para evitar conflito com
 	// os mounts "/web/me/", "/web/dashboard", "/web/admin/", "/api/web/me/",
 	// "/api/web/admin/" — o Go 1.22+ ServeMux panic se "GET /" (subtree)

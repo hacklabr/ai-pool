@@ -26,7 +26,9 @@ todos os clientes OpenAI-compatible para **um único endpoint**. O pool:
   limiting, auditoria e dashboard de uso.
 - **Onboarding por convite**: o admin gera um link de uso único e o novo
   usuário se cadastra — e já configura o cliente — com um único
-  `curl -fsSL <url>/invite/<token> | bash`.
+  `curl -fsSL <url>/invite/<token> | bash`. Quem **já tem conta** reconfigura
+  o cliente (máquina nova, config perdido) sem convite novo:
+  `curl -fsSL <url>/setup/configure-opencode.sh | bash`.
 - **Catálogo auto-atualizado**: job periódico sincroniza a lista de modelos
   com cada provedor (`GET /models`), e o cliente OpenCode atualiza sua lista
   com `curl -fsSL <url>/setup/update-models.sh | bash`.
@@ -94,6 +96,28 @@ Detalhes de segurança: token de convite `inv-...` de **uso único**, expira em
 **24 h**, guardado só como SHA-256; `GET /invite/{token}` devolve sempre o
 mesmo script (anti-enumeração); aceite rate-limitado por IP; convites
 pendentes são revogáveis na UI admin.
+
+### Já tem conta?
+
+Quem precisa **reconfigurar** o OpenCode — máquina nova, sistema reinstalado,
+config perdido — não precisa de convite novo. Faça login pela própria linha
+de comando:
+
+```bash
+curl -fsSL https://seu-pool.exemplo/setup/configure-opencode.sh | bash
+```
+
+O script pede **usuário e senha** no terminal (nunca ecoados; até 3
+tentativas), lista os seus tokens e garante um token ativo para o OpenCode:
+se ainda não existe um `opencode` ativo, cria; se já existe, pergunta entre
+**revogar e recriar** ou criar um token adicional (`opencode-2` — Enter usa
+essa opção segura). A pergunta existe porque o segredo de um token não pode
+ser recuperado: ele só existe na máquina onde foi criado (o servidor guarda
+apenas o hash). Em seguida grava o provider `llm-pool` no `opencode.json` —
+layout V1 ou V2 conforme a versão do OpenCode instalada, com o catálogo de
+modelos validado e **backup prévio** do arquivo (requer `jq`). Se o pool
+responder algo inesperado, o script aborta **sem alterar** o config; ao
+terminar, encerra a sessão no servidor.
 
 ## Catálogo de modelos sempre atualizado
 

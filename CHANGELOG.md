@@ -7,6 +7,17 @@ adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Script **`configure-opencode.sh`** (RF-23): reconfigura o cliente OpenCode a
+  partir de uma **conta existente**, sem convite novo
+  (`curl -fsSL <pool>/setup/configure-opencode.sh | bash`). Login no terminal
+  (até 3 tentativas; senha nunca ecoada), cria o token `opencode` ou pergunta
+  entre revogar+recriar e criar sufixo (`opencode-2`; Enter = sufixo) quando
+  já existe um ativo — o segredo de token não é recuperável, só nasce na
+  máquina onde foi criado —, grava o provider `llm-pool` no `opencode.json`
+  nos layouts V1/V2 (ADR-0018) com catálogo validado, backup prévio do config
+  e logout ao terminar
+
 ## [0.17.0] - 2026-12-16
 
 ### Added
