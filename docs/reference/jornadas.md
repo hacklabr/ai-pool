@@ -1,6 +1,6 @@
 # Jornadas dos usuários — AI Provider Pool (documento vivo)
 
-> Criado em: 2026-08-13 · Última revisão: 2026-12-15 (jornadas 1c e 2 — requisições simultâneas, RF-20 a RF-22; jornada 2 — cota mensal da assinatura Kimi, #72)
+> Criado em: 2026-08-13 · Última revisão: 2026-12-17 (jornada 1c — reconfiguração do cliente com conta existente, RF-23; requisições simultâneas RF-20 a RF-22 e cota mensal da assinatura Kimi em revisões anteriores)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo: descreve as jornadas **como existem hoje** no produto.
 > Atores: **Consumidor da API** (role `user`), **Administrador** (role `admin`),
@@ -39,7 +39,25 @@ uma chave de provedor.
 3. Configura qualquer cliente OpenAI-compatible: `baseURL = <pool>/v1` (ou `/api`),
    `apiKey = sk-aipp-...`.
 
-### 1c. Uso contínuo
+### 1c. Reconfiguração do cliente com conta existente
+1. Máquina nova, sistema reinstalado ou config perdido: roda
+   `curl -fsSL https://ia.hacklab.com.br/setup/configure-opencode.sh | bash` —
+   sem convite novo. É o caminho preferido para **quem já tem conta**; o
+   convite (1a) é só para criar conta, e o manual (1b) segue disponível para
+   clientes que não são o OpenCode.
+2. O script pede usuário e senha no terminal (nunca ecoados; até 3
+   tentativas) e lista os tokens da conta. Sem `opencode` ativo → cria;
+   com `opencode` ativo → pergunta entre **revogar e recriar** ou criar um
+   adicional (`opencode-2`; Enter = adicional). A pergunta existe porque o
+   segredo de um token não é recuperável — só existe na máquina onde o
+   token foi criado (o servidor guarda só o HMAC).
+3. Grava o provider `llm-pool` no `opencode.json` — layout V1/V2 pela versão
+   do OpenCode instalada, catálogo validado com o mesmo fail-safe do script
+   de atualização de modelos, backup prévio do arquivo — e encerra a sessão
+   no servidor ao terminar. Revogar o `opencode` da máquina antiga invalida
+   só o segredo dela; o token novo nasce com escopo igual.
+
+### 1d. Uso contínuo
 1. O cliente chama `/v1/chat/completions` com o nome do modelo cadastrado.
 2. O pool valida o token (revogação imediata), aplica rate limit
    (**60 req/min**; excesso → 429 + `Retry-After`), resolve a chave:

@@ -1,6 +1,6 @@
 # PRD — AI Provider Pool (documento vivo)
 
-> Criado em: 2026-08-13 · Última revisão: 2026-12-15 (rounds R18 e R19 — requisições simultâneas, RF-20 a RF-22; cota mensal da assinatura Kimi em RF-03/05/15/17)
+> Criado em: 2026-08-13 · Última revisão: 2026-12-17 (round R20 — RF-23, script de configuração do cliente a partir de conta existente; requisições simultâneas RF-20 a RF-22 e cota mensal da assinatura Kimi em revisões anteriores)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo de referência: descreve **como o produto é hoje**, derivado do código.
 > Fontes: `README.md`, `DECISIONS.md`, `ROADMAP.md`, `internal/`, `web/`, `migrations/`.
@@ -595,6 +595,40 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
 - O agendador de reativação (30 s) e a reativação lazy **nunca** devolvem uma
   chave `manual_disabled`: a lista só pega `auto_disabled` com data.
 - "Forçar reativação" continua disponível e sujeito à guarda da RF-18.
+
+### RF-23 — Script de configuração do cliente a partir de conta existente
+- Rota pública `GET /setup/configure-opencode.sh` (admin mux, junto de
+  `/invite/{token}` e `/setup/update-models.sh`) serve script bash
+  (`curl | bash`) com `set -euo pipefail`, exigindo `jq`; nenhum segredo é
+  interpolado no script. Para criar conta **nova**, segue o convite (RF-06);
+  este caminho é para quem já tem conta e precisa reconfigurar o cliente.
+- O script pede usuário e senha no terminal (leitura via `/dev/tty` — o
+  stdin do pipe do `curl` não é o teclado) e faz login em `POST /web/login`
+  com cookie jar temporário: até **3 tentativas** (401 → repete; esgotadas →
+  aborta), senha nunca ecoada nem logada (`unset` logo após o login, cookie
+  jar destruído no fim). O CSRF vem do `csrf_token` da resposta do login e
+  viaja como header `X-CSRF-Token` nas mutações.
+- Em `GET /api/web/me/tokens`, garante um token ativo para o OpenCode: sem
+  `opencode` ativo → cria com esse nome; com `opencode` ativo → pergunta no
+  terminal entre **revogar e recriar** (`DELETE /api/web/me/tokens/{id}`) e
+  criar sufixo (`opencode-2`, `opencode-3`, …; Enter = sufixo, default
+  seguro). O token só conta como existente se **ativo** (revogado não impede
+  recriar o nome); o nome novo é sempre calculado da lista fresca de tokens
+  ativos que casam `^opencode(-[0-9]+)?$` — sem colisão de sufixos. A
+  decisão interativa existe porque o segredo de um token não é recuperável:
+  o servidor persiste só o HMAC — o segredo só existe na máquina onde o
+  token foi criado.
+- Em seguida busca o catálogo com o token novo
+  (`GET /api/models?format=opencode` ou `?format=opencode-v2`), com o
+  fail-safe do RF-13: rejeita a lista OpenAI/payload vazio e aborta **sem
+  alterar** o config. O layout V1/V2 segue a regra do convite (ADR-0018):
+  OpenCode major ≥ 2 (via `opencode --version`) **e** payload V2 válido →
+  V2; caso contrário V1.
+- Faz backup prévio do config quando existente
+  (`opencode.json.bak-<timestamp>`), grava o provider `llm-pool` com a
+  mesma escrita jq do convite (V1 `provider`/`options`/`npm` e V2
+  `providers`/`settings`/`package`, preservando o restante do arquivo) e
+  faz logout best-effort (`POST /web/logout`) ao terminar.
 
 ## 3. Requisitos não-funcionais
 
