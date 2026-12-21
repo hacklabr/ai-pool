@@ -17,6 +17,7 @@ data:
   # (glm-5.2, etc.) que pausam >30s antes do 1º byte. Defaults do config.go
   # (30s) causavam failover-spin ~124s → 502/499 intermitentes.
   UPSTREAM_RESPONSE_HEADER_TIMEOUT: {{ .Values.app.upstreamResponseHeaderTimeout | quote }}
+  UPSTREAM_OVERALL_TIMEOUT: {{ .Values.app.upstreamOverallTimeout | quote }}
   UPSTREAM_FIRST_BYTE_TIMEOUT: {{ .Values.app.upstreamFirstByteTimeout | quote }}
   UPSTREAM_IDLE_CHUNK_TIMEOUT: {{ .Values.app.upstreamIdleChunkTimeout | quote }}
 

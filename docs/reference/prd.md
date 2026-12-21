@@ -54,7 +54,12 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
 - Endpoints `/v1/*` e `/api/*` com Bearer `sk-aipp-...`; body original preservado
   byte a byte (sem re-serialização); streaming SSE com 3 timeouts (first-byte,
   idle-chunk, overall — configuráveis; **defaults atuais no código: 5 min / 3 min /
-  10 min** — o registro D1 do DECISIONS.md está desatualizado, ver doc-bugs).
+  0**). Overall `0` significa **sem teto absoluto**, para não cortar respostas
+  longas que continuam ativas; um valor positivo mantém o teto total opcional.
+  Após o commit, overall positivo, idle ou erro de leitura produzem um evento
+  `data: {"error":{...}}` + `data: [DONE]`, com códigos fixos
+  `stream_overall_timeout`, `stream_idle_timeout` ou `stream_interrupted`, sem
+  expor o erro do provedor nem fabricar `finish_reason=stop`.
 - Erros do provedor são **repassados no formato original** (ex.: 429 dispara
   retry do SDK OpenAI); erros do proxy seguem o formato OpenAI
   (401 token, 400 body, 413 payload, 404 modelo, 503/502 indisponibilidade).
@@ -561,12 +566,13 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   quando uma vaga abre.
 - **Teto de espera por chave**, campo "espera máxima por vaga" no painel
   (minutos no formulário; coluna `provider_keys.concurrency_wait_cap_ms`, NULL
-  = default global `AIPP_KEY_WAIT_CAP`, 5 min), sempre limitado pelo tempo
-  total do request (RF-02: 10 min). O teto vale **por requisição** — soma de
-  todas as suas esperas —, para um espera sondado nunca aguardar
-  indefinidamente. A espera acontece **antes do envio** ao provedor, sob o
-  contexto do request — o cliente que desistir cancela a espera e o pool
-  limpa a fila.
+  = default global `AIPP_KEY_WAIT_CAP`, 5 min). O teto vale **por requisição** —
+  soma de todas as suas esperas —, para uma espera sondada nunca aguardar
+  indefinidamente; ele permanece ativo com o overall default `0` da RF-02. Se
+  `UPSTREAM_OVERALL_TIMEOUT` for positivo, o contexto total do request também
+  pode encerrar a espera antes desse teto. A espera acontece **antes do envio**
+  ao provedor, sob o contexto do request — o cliente que desistir cancela a
+  espera e o pool limpa a fila.
 - **Ao estourar o teto** com a chave ainda recusando: o cliente recebe o
   **429 original do provedor** — status e corpo guardados na ocupação (até
   4 KB; os cabeçalhos do provedor não são guardados), repassados pelo mesmo

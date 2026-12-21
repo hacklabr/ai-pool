@@ -34,7 +34,7 @@ type Config struct {
 	UpstreamDialTimeout           time.Duration
 	UpstreamTLSHandshakeTimeout   time.Duration
 	UpstreamResponseHeaderTimeout time.Duration
-	UpstreamOverallTimeout        time.Duration // overall cap por request (context)
+	UpstreamOverallTimeout        time.Duration // teto total por request; 0 = sem teto
 	UpstreamFirstByteTimeout      time.Duration // tempo até primeiro chunk útil
 	UpstreamIdleChunkTimeout      time.Duration // entre chunks (streaming)
 	UpstreamMaxIdleConnsPerHost   int
@@ -156,7 +156,7 @@ func Load() (*Config, error) {
 		UpstreamDialTimeout:           getduration("UPSTREAM_DIAL_TIMEOUT", 5*time.Second),
 		UpstreamTLSHandshakeTimeout:   getduration("UPSTREAM_TLS_HANDSHAKE_TIMEOUT", 5*time.Second),
 		UpstreamResponseHeaderTimeout: getduration("UPSTREAM_RESPONSE_HEADER_TIMEOUT", 5*time.Minute),
-		UpstreamOverallTimeout:        getduration("UPSTREAM_OVERALL_TIMEOUT", 10*time.Minute),
+		UpstreamOverallTimeout:        getduration("UPSTREAM_OVERALL_TIMEOUT", 0),
 		UpstreamFirstByteTimeout:      getduration("UPSTREAM_FIRST_BYTE_TIMEOUT", 5*time.Minute),
 		UpstreamIdleChunkTimeout:      getduration("UPSTREAM_IDLE_CHUNK_TIMEOUT", 3*time.Minute),
 		UpstreamMaxIdleConnsPerHost:   getenvInt("UPSTREAM_MAX_IDLE_CONNS_PER_HOST", 100),
@@ -259,6 +259,11 @@ func (c *Config) Validate() error {
 	}
 	if c.LogFormat != "json" && c.LogFormat != "text" {
 		return errors.New("config: LOG_FORMAT must be json|text")
+	}
+	// Timeout total opcional: 0 desliga o teto absoluto; negativo não tem
+	// significado e criaria um contexto já expirado.
+	if c.UpstreamOverallTimeout < 0 {
+		return errors.New("config: UPSTREAM_OVERALL_TIMEOUT must be >= 0")
 	}
 	// Escolha pela folga (RF-16): fora de 50..100 o corte não faz sentido —
 	// abaixo, chave ainda utilizável seria ignorada; acima, nunca filtra.

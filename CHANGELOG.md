@@ -5,6 +5,18 @@ Todas as mudanças notáveis deste projeto estão documentadas neste arquivo.
 O formato segue o [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) e o projeto
 adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Streams OpenAI longos não são mais cortados pelo timeout total default de 10
+  minutos: `UPSTREAM_OVERALL_TIMEOUT=0` (novo default, também exposto pelo Helm
+  como `app.upstreamOverallTimeout`) desliga o teto absoluto, mantendo os limites
+  de primeiro chunk e inatividade. Um teto positivo continua configurável e,
+  assim como idle ou erro de leitura após o commit, agora emite envelope de erro
+  OpenAI + `[DONE]` no SSE (`stream_overall_timeout`, `stream_idle_timeout` ou
+  `stream_interrupted`), sem expor o erro do provedor nem inventar
+  `finish_reason=stop` (#81)
+
 ## [0.18.0] - 2026-12-17
 
 ### Added
