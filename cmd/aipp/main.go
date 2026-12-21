@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/beego/beego/v2/server/web"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/hacklabr/ai-pool/internal/adapters/crypto"
@@ -70,6 +71,13 @@ func main() {
 		// o exit code; exit 1 apenas em falha estrutural (DB indisponível,
 		// KEK configurada mas ilegível). Chamado pelo Helm Job após migrate.
 		syncModels = flag.Bool("sync-models", false, "sync the model catalog from all active providers and exit (exit 0 even when providers fail; exit 1 only on structural failure)")
+		// rebuildRollups: reconstrói usage_rollups a partir de usage_logs
+		// (TRUNCATE + INSERT ... SELECT agregado, janela de 90 dias = retention)
+		// e sai. Manutenção one-shot (issue #47): corrige rollups inflados pelo
+		// upsert aditivo antigo ou divergentes após restore de backup. Rodar em
+		// janela de manutenção — o dashboard vê a tabela vazia até o commit da
+		// transação única.
+		rebuildRollups = flag.Bool("rebuild-rollups", false, "rebuild usage_rollups from usage_logs (last 90 days) and exit (exit 0 on success, 1 on failure)")
 	)
 	flag.Parse()
 
@@ -92,6 +100,14 @@ func main() {
 	// Roda antes de iniciar o servidor: sincroniza o catálogo de modelos e sai.
 	if *syncModels {
 		os.Exit(runSyncModels(cfg, logger))
+	}
+
+	// === Modo CLI: rebuild-rollups (manutenção one-shot) ===
+	// Reconstrói usage_rollups a partir de usage_logs e sai — nunca inicia
+	// servidor. Tipicamente via kubectl exec / Job pontual em janela de
+	// manutenção.
+	if *rebuildRollups {
+		os.Exit(runRebuildRollups(cfg, logger))
 	}
 
 	// === Modo CLI: bootstrap-admin ===
@@ -265,7 +281,8 @@ func main() {
 		realCollector := usage.NewCollector(usage.DefaultCollectorConfig(), usageRepo)
 		realCollector.Start(context.Background())
 		usageCollector = realCollector
-		// Rollup job: agrega usage_logs → usage_rollups a cada 5min.
+		// Rollup job: agrega usage_logs → usage_rollups a cada 1min com upsert
+		// por substituição (issue #47) — re-execuções não somam.
 		rollupJob = usage.NewRollupJob(usageRepo, cfg.DefaultOrgID, time.Minute, logger)
 	}
 
@@ -637,6 +654,51 @@ func runMigrateOnly(cfg *config.Config, logger *slog.Logger) int {
 	}
 
 	fmt.Fprintf(os.Stderr, "OK: schema at version %d (dirty=%v).\n", version, dirty)
+	return 0
+}
+
+// runRebuildRollups é o handler do subcomando `aipp --rebuild-rollups`
+// (manutenção one-shot, issue #47): reconstrói usage_rollups a partir de
+// usage_logs numa transação única (TRUNCATE + INSERT ... SELECT agregado).
+//
+// Exit codes:
+//
+//	0 — rebuild concluído (summary com nº de linhas de rollup inseridas).
+//	1 — falha estrutural: DATABASE_URL ausente, DB indisponível, falha SQL.
+//
+// Janela: últimos 90 dias (postgres.RollupRebuildWindow) = retention de
+// usage_logs — nada agregável fica de fora. Idempotente: rodar de novo produz
+// o mesmo estado (o rebuild substitui, não soma).
+func runRebuildRollups(cfg *config.Config, logger *slog.Logger) int {
+	if cfg.DBDSN == "" {
+		logger.Error("--rebuild-rollups: DATABASE_URL (or DB_DSN) is required")
+		return 1
+	}
+
+	// 10min: o rebuild trunca e agrega até 90 dias de usage_logs numa única
+	// transação — o timeout precisa cobrir o scan completo (bem acima dos
+	// 5min dos demais subcomandos).
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	pool, err := postgres.NewPool(ctx, cfg)
+	if err != nil {
+		logger.Error("--rebuild-rollups: postgres connect failed", "err", err)
+		return 1
+	}
+	defer pool.Close()
+
+	repo := postgres.NewUsageLogRepo(pool)
+	since := time.Now().UTC().Add(-postgres.RollupRebuildWindow)
+	rows, err := repo.RebuildRollups(ctx, pgtype.Timestamptz{Time: since, Valid: true})
+	if err != nil {
+		logger.Error("--rebuild-rollups: rebuild failed", "err", err)
+		return 1
+	}
+
+	logger.Info("--rebuild-rollups: rebuilt successfully", "rows", rows, "since", since)
+	fmt.Fprintf(os.Stderr, "OK: usage_rollups rebuilt from %s (%d rollup rows).\n",
+		since.Format(time.RFC3339), rows)
 	return 0
 }
 
