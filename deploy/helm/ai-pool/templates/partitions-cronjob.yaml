@@ -1,0 +1,137 @@
+{{/* CronJob de manutenção de partições do usage_logs — issue #6 (D9/D10).
+
+     O que faz (via `aipp --partitions-maintain`, idempotente):
+       1. Ensure: cria as partições mensais do mês corrente + N à frente
+          (AIPP_PARTITIONS_MONTHS_AHEAD, default 2). Se já há rows na
+          DEFAULT para o período, move-as para a partição nova em uma única
+          transação (LOCK ACCESS EXCLUSIVE na DEFAULT — sem perda).
+       2. Retenção (D9): DROP das partições cujo fim do intervalo terminou
+          há mais de AIPP_PARTITIONS_RETENTION_DAYS dias (default 90) +
+          purga de rows órfãs da DEFAULT fora da janela. A DEFAULT nunca é
+          derrupada.
+
+     Por que CronJob K8s (e não pg_partman): decisão registrada D10 —
+     K8s-native, sem extensão no banco, reusa a imagem do app.
+
+     Schedule horário: partições novas nascem no máximo ~1h depois da
+     virada do mês; retentativas horárias consertam falhas transitórias
+     (DB reiniciando, etc.) sem intervenção humana.
+
+     concurrencyPolicy: Forbid — a dança da DEFAULT trava a partição
+     DEFAULT; duas rodadas em paralelo seriam inúteis (uma espera a outra)
+     e arriscadas. backoffLimit: 2 — falha estrutural (DB fora) não fica
+     martelando; a próxima hora tenta de novo.
+
+     Segurança: mesmo padrão do Deployment/migration-job — runAsNonRoot,
+     readOnlyRootFilesystem, drop ALL, seccomp RuntimeDefault; DATABASE_URL
+     do mesmo Secret do app; KEK/pepper montados readOnly porque
+     config.Load em modo produção exige os paths (validação de startup).
+
+     Imagem: helper ai-pool.image.migration (SEMPRE repository:tag do
+     values, mesmo com preserveImage=true) — garante que o binário do Job
+     tem a flag --partitions-maintain, imune a rollback do Deployment.
+*/}}
+{{- if .Values.partitionsJob.enabled -}}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "ai-pool.fullname" . }}-partitions
+  labels:
+    {{- include "ai-pool.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: partitions-job
+spec:
+  schedule: {{ .Values.partitionsJob.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ .Values.partitionsJob.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.partitionsJob.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.partitionsJob.backoffLimit }}
+      activeDeadlineSeconds: {{ .Values.partitionsJob.activeDeadlineSeconds }}
+      ttlSecondsAfterFinished: 86400  # mantém o Job 24h para auditoria de logs
+      template:
+        metadata:
+          labels:
+            {{- include "ai-pool.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: partitions-job
+        spec:
+          # Never: pod falho permanece para diagnóstico e o backoffLimit
+          # conta tentativas de POD (padrão para CLI one-shot em CronJob).
+          restartPolicy: Never
+          {{- with .Values.partitionsJob.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- else }}
+          {{- with .Values.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- end }}
+          {{- with .Values.partitionsJob.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- else }}
+          {{- with .Values.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- end }}
+          {{- with .Values.partitionsJob.affinity }}
+          affinity:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.podSecurityContext | nindent 12 }}
+          containers:
+            - name: partitions-maintain
+              image: {{ include "ai-pool.image.migration" . }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              # Mesma imagem/binário do app com a flag one-shot (precedente:
+              # --migrate-only do migration Job). O binário vive em /aipp
+              # (ENTRYPOINT da imagem); caminho absoluto porque o distroless
+              # não coloca / no PATH.
+              command: ["/aipp", "--partitions-maintain"]
+              env:
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "ai-pool.dbSecretName" . }}
+                      key: {{ .Values.database.secretKey }}
+                      optional: false
+                # config.Load em modo produção exige KEK_PATH e
+                # TOKEN_PEPPER_PATH — o CLI não usa as chaves, mas a
+                # validação de startup roda antes do dispatch do flag.
+                - name: DEV_MODE
+                  value: "false"
+                - name: SSRF_ALLOW_HTTP
+                  value: "false"
+                - name: KEK_PATH
+                  value: /etc/aipp/kek
+                - name: TOKEN_PEPPER_PATH
+                  value: /etc/aipp/token_pepper
+                - name: LOG_FORMAT
+                  value: "json"
+                - name: LOG_LEVEL
+                  value: "info"
+                - name: AIPP_PARTITIONS_MONTHS_AHEAD
+                  value: {{ .Values.partitionsJob.monthsAhead | quote }}
+                - name: AIPP_PARTITIONS_RETENTION_DAYS
+                  value: {{ .Values.partitionsJob.retentionDays | quote }}
+              volumeMounts:
+                - name: app-secrets
+                  mountPath: /etc/aipp
+                  readOnly: true
+              resources:
+                {{- toYaml .Values.partitionsJob.resources | nindent 16 }}
+              securityContext:
+                {{- toYaml .Values.containerSecurityContext | nindent 16 }}
+          volumes:
+            - name: app-secrets
+              secret:
+                secretName: {{ include "ai-pool.appSecretName" . }}
+                defaultMode: 0400
+{{- with .Values.image.pullSecrets }}
+          imagePullSecrets:
+{{- toYaml . | nindent 12 }}
+{{- end }}
+{{- end -}}
