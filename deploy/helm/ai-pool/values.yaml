@@ -97,6 +97,7 @@ app:
   # Defaults do config.go (30s/30s/60s) eram agressivos demais e causavam
   # failover-spin ~124s através das chaves → 502/499 intermitentes.
   upstreamResponseHeaderTimeout: "300s"   # tempo até provedor enviar headers (non-stream)
+  upstreamOverallTimeout: "0"             # teto total da requisição; "0" = sem teto
   upstreamFirstByteTimeout: "300s"        # tempo até 1º chunk útil (streaming)
   upstreamIdleChunkTimeout: "180s"        # intervalo máximo entre chunks (streaming)
 

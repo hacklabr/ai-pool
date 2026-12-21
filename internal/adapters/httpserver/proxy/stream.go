@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,7 +22,7 @@ import (
 //   - Flush IMEDIATO a cada chunk lido do upstream (sem buffering).
 //   - 3 timeouts via context + timers (não via http.Client.Timeout, que
 //     cortaria streams longos):
-//       a) Overall:     cap absoluto (10min default). Cancela tudo.
+//       a) Overall:     cap absoluto opcional (0 = desligado, default). Cancela tudo.
 //       b) First-byte:  tempo até o PRIMEIRO chunk ÚTIL (status 2xx + corpo
 //                       começando a chegar). Permite failover (F5) se o
 //                       provedor não responde.
@@ -43,6 +44,11 @@ import (
 //     falha do provedor: o chain só propaga, sem penalizar a chave nem fazer
 //     failover (#43).
 // =============================================================================
+
+var (
+	errStreamOverallTimeout = errors.New("stream overall timeout")
+	errStreamIdleTimeout    = errors.New("stream idle timeout")
+)
 
 // streamConfig agrega os 3 timeouts (seconds-level).
 type streamConfig struct {
@@ -179,6 +185,56 @@ func (s *Server) copyUpstreamResponse(w http.ResponseWriter, resp *http.Response
 	return res
 }
 
+// abortStreamWithError comunica um aborto pós-commit sem expor o erro cru do
+// provedor. O prefixo de linha em branco fecha qualquer moldura SSE parcial
+// antes do evento terminal; blank lines adicionais são válidas em SSE.
+func abortStreamWithError(
+	w http.ResponseWriter,
+	flusher http.Flusher,
+	committed bool,
+	streamErr error,
+) streamResult {
+	result := streamResult{Committed: committed, Err: streamErr}
+	if !committed || errors.Is(streamErr, context.Canceled) {
+		return result
+	}
+
+	var code, message string
+	switch {
+	case errors.Is(streamErr, errStreamOverallTimeout):
+		code = "stream_overall_timeout"
+		message = "The upstream stream exceeded the configured overall timeout."
+	case errors.Is(streamErr, errStreamIdleTimeout):
+		code = "stream_idle_timeout"
+		message = "The upstream stream timed out waiting for the next chunk."
+	default:
+		code = "stream_interrupted"
+		message = "The upstream stream was interrupted."
+	}
+
+	body, err := json.Marshal(openAIError{Error: openAIErrorBody{
+		Message: message,
+		Type:    ErrTypeServer,
+		Param:   nil,
+		Code:    code,
+	}})
+	if err != nil {
+		result.Err = fmt.Errorf("marshal stream error: %w", err)
+		return result
+	}
+	event := make([]byte, 0, len(body)+32)
+	event = append(event, '\n', '\n')
+	event = append(event, "data: "...)
+	event = append(event, body...)
+	event = append(event, "\n\ndata: [DONE]\n\n"...)
+	if _, err := w.Write(event); err != nil {
+		result.Err = fmt.Errorf("client write: %w", err)
+		return result
+	}
+	flusher.Flush()
+	return result
+}
+
 // streamSSE faz o pipe chunked do upstream para o cliente com flush imediato
 // e os 3 timeouts.
 //
@@ -217,8 +273,9 @@ func (s *Server) streamSSE(
 	// upstream para confirmar que o provedor está realmente respondendo.
 	// Isto preserva a possibilidade de failover (F5) até o commit.
 
-	// Context com overall timeout (filho de clientCtx — herda cancelamento do cliente).
-	overallCtx, overallCancel := context.WithTimeout(clientCtx, cfg.Overall)
+	// Context com overall timeout opcional (filho de clientCtx — herda o
+	// cancelamento do cliente). Com zero, não há teto absoluto.
+	overallCtx, overallCancel := withOverallTimeout(clientCtx, cfg.Overall)
 	defer overallCancel()
 
 	// Timers de first-byte e idle.
@@ -283,16 +340,32 @@ func (s *Server) streamSSE(
 	// Inicializa idleTimer lazily — só disparamos após primeiro chunk útil,
 	// pois antes disso o firstByteTimer é o relevante.
 
+	abortRead := func(err error) streamResult {
+		// O read pode acordar antes do select de Done quando o request do
+		// upstream expira. Classifica pelo contexto para não transformar o
+		// overall em interrupção genérica, nem cancelamento em erro artificial.
+		if errors.Is(clientCtx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+			return streamResult{Committed: committed, Err: err}
+		}
+		if errors.Is(clientCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+			err = errStreamOverallTimeout
+		}
+		// Erro de io/rede do upstream: depois do commit, entrega somente o
+		// envelope fixo, nunca o texto interno do provedor.
+		return abortStreamWithError(w, flusher, committed, err)
+	}
+
 	for {
 		select {
 		case <-overallCtx.Done():
-			// Cancelado (cliente desconectou OU overall expirou). O chain
-			// reconhece o ctx cancelado e não penaliza a chave por isto (#43).
+			// Cancelamento do cliente não gera evento artificial nem penaliza a
+			// chave (#43). Deadline é o teto overall configurado e, após o commit,
+			// precisa ser comunicado antes de encerrar o SSE.
 			err := overallCtx.Err()
 			if errors.Is(err, context.DeadlineExceeded) {
-				err = errors.New("stream overall timeout")
+				err = errStreamOverallTimeout
 			}
-			return streamResult{Committed: committed, Err: err}
+			return abortStreamWithError(w, flusher, committed, err)
 
 		case <-firstByteCh.C:
 			// First-byte timeout: SEM commit ainda → o chain faz failover para
@@ -315,14 +388,19 @@ func (s *Server) streamSSE(
 			idleC = idleTimer.C
 
 		case <-idleC:
-			// Idle timeout: provedor travou. Se committed, aborta stream.
-			return streamResult{
-				Committed: committed,
-				Err:       errors.New("stream idle timeout (no chunks within window)"),
-			}
+			// Idle timeout: provedor travou. Se committed, comunica o aborto.
+			return abortStreamWithError(w, flusher, committed, errStreamIdleTimeout)
 
 		case c, ok := <-chunkCh:
 			if !ok {
+				// O leitor envia o erro antes de fechar chunkCh. Como os dois
+				// canais ficam prontos juntos, drena errCh para não confundir
+				// uma interrupção com EOF normal.
+				select {
+				case err := <-errCh:
+					return abortRead(err)
+				default:
+				}
 				// Upstream fechou o body normalmente (EOF).
 				// Commit final flush.
 				if committed {
@@ -360,8 +438,7 @@ func (s *Server) streamSSE(
 			}
 
 		case err := <-errCh:
-			// Erro de io/rede do upstream. Se committed, stream abortado mid-way.
-			return streamResult{Committed: committed, Err: err}
+			return abortRead(err)
 		}
 	}
 }

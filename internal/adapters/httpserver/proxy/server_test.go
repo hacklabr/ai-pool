@@ -98,6 +98,67 @@ func newTestServer(t *testing.T, upstreamURL string) (*Server, *config.Config) {
 	return srv, cfg
 }
 
+func serveStreamingRequest(srv *Server) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"deepseek-chat","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer sk-aipp-TESTTEST-"+strings.Repeat("x", domain.SecretLength))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+type controlledStreamBody struct {
+	first   []byte
+	unblock <-chan struct{}
+	err     error
+	sent    bool
+}
+
+func (b *controlledStreamBody) Read(p []byte) (int, error) {
+	if !b.sent {
+		b.sent = true
+		return copy(p, b.first), nil
+	}
+	<-b.unblock
+	return 0, b.err
+}
+
+func (b *controlledStreamBody) Close() error { return nil }
+
+type writeNotifyingRecorder struct {
+	*httptest.ResponseRecorder
+	wrote chan struct{}
+}
+
+func (r *writeNotifyingRecorder) Write(p []byte) (int, error) {
+	n, err := r.ResponseRecorder.Write(p)
+	select {
+	case r.wrote <- struct{}{}:
+	default:
+	}
+	return n, err
+}
+
+func assertTerminalStreamError(t *testing.T, body, code string) {
+	t.Helper()
+	if !strings.Contains(body, `data: {"error":`) {
+		t.Errorf("body não contém envelope de erro SSE: %q", body)
+	}
+	if !strings.Contains(body, `"code":"`+code+`"`) {
+		t.Errorf("body não contém code %q: %q", code, body)
+	}
+	if !strings.HasSuffix(body, "data: [DONE]\n\n") {
+		t.Errorf("body não termina com DONE: %q", body)
+	}
+	if strings.Count(body, "data: [DONE]") != 1 {
+		t.Errorf("body contém DONE duplicado: %q", body)
+	}
+	if strings.Contains(body, `"finish_reason":"stop"`) {
+		t.Errorf("erro do proxy fabricou finish_reason=stop: %q", body)
+	}
+}
+
 // --- Testes ---
 
 // TestProxy_NonStreamingChat happy path: cliente manda chat sem stream,
@@ -187,6 +248,209 @@ func TestProxy_StreamingChat(t *testing.T) {
 	}
 	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
 		t.Errorf("Content-Type = %q", ct)
+	}
+}
+
+// TestProxy_StreamingWithoutOverallTimeout atravessa um teto curto que antes
+// cortaria o stream. Com overall=0, os chunks e o DONE originais seguem intactos.
+func TestProxy_StreamingWithoutOverallTimeout(t *testing.T) {
+	const formerCap = 40 * time.Millisecond
+	chunks := []string{
+		"data: {\"choices\":[{\"delta\":{\"content\":\"resposta \"}}]}\n\n",
+		"data: {\"choices\":[{\"delta\":{\"content\":\"longa\"}}]}\n\n",
+		"data: [DONE]\n\n",
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		for i, chunk := range chunks {
+			if i == 1 {
+				time.Sleep(3 * formerCap)
+			}
+			_, _ = w.Write([]byte(chunk))
+			flusher.Flush()
+		}
+	}))
+	defer upstream.Close()
+
+	srv, cfg := newTestServer(t, upstream.URL)
+	cfg.UpstreamOverallTimeout = 0
+	srv.streamCfg.Overall = 0
+	rec := serveStreamingRequest(srv)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %q", rec.Code, rec.Body.String())
+	}
+	if got, want := rec.Body.String(), strings.Join(chunks, ""); got != want {
+		t.Errorf("stream alterado com overall desligado:\nwant: %q\ngot:  %q", want, got)
+	}
+}
+
+// TestProxy_StreamingOverallTimeoutAfterCommit valida o teto positivo: a parte
+// já entregue é preservada e o aborto vira envelope OpenAI + DONE explícitos.
+func TestProxy_StreamingOverallTimeoutAfterCommit(t *testing.T) {
+	const firstChunk = "data: {\"choices\":[{\"delta\":{\"content\":\"parcial\"}}]}\n\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(firstChunk))
+		flusher.Flush()
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+
+	srv, cfg := newTestServer(t, upstream.URL)
+	cfg.UpstreamOverallTimeout = 60 * time.Millisecond
+	srv.streamCfg.Overall = cfg.UpstreamOverallTimeout
+	rec := serveStreamingRequest(srv)
+
+	body := rec.Body.String()
+	if !strings.HasPrefix(body, firstChunk) {
+		t.Fatalf("conteúdo parcial não foi preservado: %q", body)
+	}
+	assertTerminalStreamError(t, body, "stream_overall_timeout")
+	if strings.Contains(body, "context deadline exceeded") {
+		t.Errorf("erro interno vazou no SSE: %q", body)
+	}
+}
+
+// TestProxy_StreamingIdleTimeoutAfterCommit mantém a proteção contra stream
+// travado e comunica o timeout sem fabricar finish_reason.
+func TestProxy_StreamingIdleTimeoutAfterCommit(t *testing.T) {
+	const firstChunk = "data: {\"choices\":[{\"delta\":{\"content\":\"antes da pausa\"}}]}\n\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(firstChunk))
+		flusher.Flush()
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+
+	srv, cfg := newTestServer(t, upstream.URL)
+	cfg.UpstreamOverallTimeout = 500 * time.Millisecond
+	cfg.UpstreamIdleChunkTimeout = 40 * time.Millisecond
+	srv.streamCfg.Overall = cfg.UpstreamOverallTimeout
+	srv.streamCfg.Idle = cfg.UpstreamIdleChunkTimeout
+	rec := serveStreamingRequest(srv)
+
+	body := rec.Body.String()
+	if !strings.HasPrefix(body, firstChunk) {
+		t.Fatalf("conteúdo parcial não foi preservado: %q", body)
+	}
+	assertTerminalStreamError(t, body, "stream_idle_timeout")
+}
+
+// TestProxy_StreamingReadErrorAfterCommit não mistura o evento terminal a uma
+// moldura parcial e nunca expõe o erro cru do provedor.
+func TestProxy_StreamingReadErrorAfterCommit(t *testing.T) {
+	const partialFrame = `data: {"choices":[{"delta":{"content":"parcial"}`
+	providerErr := errors.New("provider secret sk-provider-sensitive: read failed")
+	unblock := make(chan struct{})
+	body := &controlledStreamBody{first: []byte(partialFrame), unblock: unblock, err: providerErr}
+	rec := &writeNotifyingRecorder{ResponseRecorder: httptest.NewRecorder(), wrote: make(chan struct{}, 1)}
+	srv, cfg := newTestServer(t, "http://unused.example")
+	cfg.UpstreamOverallTimeout = 0
+	srv.streamCfg.Overall = 0
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       body,
+	}
+	resultCh := make(chan streamResult, 1)
+	go func() {
+		resultCh <- srv.handleUpstreamResponse(rec, context.Background(), resp, true, srv.streamCfg)
+	}()
+
+	select {
+	case <-rec.wrote:
+		close(unblock) // só interrompe depois que o proxy fez commit no cliente
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxy não escreveu o chunk parcial")
+	}
+	var result streamResult
+	select {
+	case result = <-resultCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxy não terminou após erro de leitura")
+	}
+
+	if !result.Committed || result.Err == nil {
+		t.Errorf("result = %+v, want committed com erro", result)
+	}
+	got := rec.Body.String()
+	if !strings.HasPrefix(got, partialFrame+"\n\ndata: {\"error\":") {
+		t.Errorf("evento terminal misturado à moldura parcial: %q", got)
+	}
+	assertTerminalStreamError(t, got, "stream_interrupted")
+	if strings.Contains(got, providerErr.Error()) || strings.Contains(got, "sk-provider-sensitive") {
+		t.Errorf("erro cru do provedor vazou no SSE: %q", got)
+	}
+}
+
+// TestProxy_StreamingClientCancelAfterCommit garante que desistência do cliente
+// não recebe erro artificial. A não-penalização da chave é coberta no wrapper.
+func TestProxy_StreamingClientCancelAfterCommit(t *testing.T) {
+	const firstChunk = "data: {\"choices\":[{\"delta\":{\"content\":\"parcial\"}}]}\n\n"
+	unblock := make(chan struct{})
+	body := &controlledStreamBody{first: []byte(firstChunk), unblock: unblock, err: context.Canceled}
+	rec := &writeNotifyingRecorder{ResponseRecorder: httptest.NewRecorder(), wrote: make(chan struct{}, 1)}
+	srv, cfg := newTestServer(t, "http://unused.example")
+	cfg.UpstreamOverallTimeout = 0
+	srv.streamCfg.Overall = 0
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       body,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	resultCh := make(chan streamResult, 1)
+	go func() {
+		resultCh <- srv.handleUpstreamResponse(rec, ctx, resp, true, srv.streamCfg)
+	}()
+
+	select {
+	case <-rec.wrote:
+		cancel()
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxy não escreveu o primeiro chunk")
+	}
+	var result streamResult
+	select {
+	case result = <-resultCh:
+		close(unblock) // libera a goroutine leitora após o retorno do stream
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxy não terminou após cancelamento")
+	}
+
+	if !result.Committed || !errors.Is(result.Err, context.Canceled) {
+		t.Errorf("result = %+v, want committed com context.Canceled", result)
+	}
+	if got := rec.Body.String(); got != firstChunk {
+		t.Errorf("cancelamento gerou evento artificial:\nwant: %q\ngot:  %q", firstChunk, got)
+	}
+}
+
+// TestProxy_StreamingNormalEOFNoArtificialError: EOF normal encerra sem DONE ou
+// erro inventado pelo proxy; somente os bytes do provedor são entregues.
+func TestProxy_StreamingNormalEOFNoArtificialError(t *testing.T) {
+	const upstreamBody = "data: {\"choices\":[{\"delta\":{\"content\":\"fim\"}}]}\n\n"
+	srv, _ := newTestServer(t, "http://unused.example")
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(upstreamBody)),
+	}
+	rec := httptest.NewRecorder()
+	result := srv.handleUpstreamResponse(rec, context.Background(), resp, true, srv.streamCfg)
+	if result.Err != nil {
+		t.Fatalf("EOF normal retornou erro: %v", result.Err)
+	}
+	if got := rec.Body.String(); got != upstreamBody {
+		t.Errorf("EOF normal alterou o body:\nwant: %q\ngot:  %q", upstreamBody, got)
 	}
 }
 

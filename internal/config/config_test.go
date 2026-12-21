@@ -6,6 +6,33 @@ import (
 	"time"
 )
 
+// TestLoad_UpstreamOverallTimeout valida o teto total opcional: desligado por
+// default, configurável com duração positiva e rejeitado quando negativo.
+func TestLoad_UpstreamOverallTimeout(t *testing.T) {
+	t.Setenv("UPSTREAM_OVERALL_TIMEOUT", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load com default: %v", err)
+	}
+	if cfg.UpstreamOverallTimeout != 0 {
+		t.Errorf("UpstreamOverallTimeout default = %v, want 0 (sem teto)", cfg.UpstreamOverallTimeout)
+	}
+
+	t.Setenv("UPSTREAM_OVERALL_TIMEOUT", "45s")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load com override positivo: %v", err)
+	}
+	if cfg.UpstreamOverallTimeout != 45*time.Second {
+		t.Errorf("UpstreamOverallTimeout = %v, want 45s", cfg.UpstreamOverallTimeout)
+	}
+
+	t.Setenv("UPSTREAM_OVERALL_TIMEOUT", "-1s")
+	if _, err = Load(); err == nil || !strings.Contains(err.Error(), "UPSTREAM_OVERALL_TIMEOUT") {
+		t.Errorf("Load com timeout negativo: err = %v, want erro citando UPSTREAM_OVERALL_TIMEOUT", err)
+	}
+}
+
 // TestLoad_QuotaDefaults valida os defaults das variáveis da leitura de cota
 // (RF-14) quando não definidas.
 func TestLoad_QuotaDefaults(t *testing.T) {

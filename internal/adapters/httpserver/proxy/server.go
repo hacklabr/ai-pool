@@ -306,8 +306,8 @@ func (s *Server) handleV1(w http.ResponseWriter, r *http.Request) {
 		// Extrai ID de sessão/conversa (X-Session-Id do OpenCode, ou X-Conversation-ID).
 		convID := ConversationIDFromRequest(r)
 
-		// Context com overall timeout (herdado do request do cliente).
-		ctx, cancel := context.WithTimeout(r.Context(), s.cfg.UpstreamOverallTimeout)
+		// Context com overall timeout opcional (herdado do request do cliente).
+		ctx, cancel := withOverallTimeout(r.Context(), s.cfg.UpstreamOverallTimeout)
 		defer cancel()
 
 		committed, err := s.failoverChain.ExecuteProxyRequest(
@@ -384,8 +384,8 @@ func (s *Server) handleV1(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 5. Envia ao upstream. Context já herda do cliente (cancelamento em
-	// desconexão é automático). Overall timeout aplicado aqui.
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.UpstreamOverallTimeout)
+	// desconexão é automático). Overall timeout opcional aplicado aqui.
+	ctx, cancel := withOverallTimeout(r.Context(), s.cfg.UpstreamOverallTimeout)
 	defer cancel()
 
 	resp, err := sendUpstream(ctx, s.upstreamClient, upReq)
@@ -438,6 +438,16 @@ func (s *Server) handleV1(w http.ResponseWriter, r *http.Request) {
 	// Latência total — observa independentemente de sucesso/erro (a label
 	// model+provider já foi resolvida neste ponto do caminho simples).
 	observeDuration()
+}
+
+// withOverallTimeout aplica o teto total somente quando configurado. Com zero,
+// mantém um contexto cancelável para preservar a desconexão do cliente e o
+// encerramento do request sem criar um deadline já expirado.
+func withOverallTimeout(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout == 0 {
+		return context.WithCancel(parent)
+	}
+	return context.WithTimeout(parent, timeout)
 }
 
 // handleResolverError mapeia erros do KeyResolver para respostas HTTP apropriadas.
