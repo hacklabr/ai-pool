@@ -707,8 +707,6 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
 ## 5. Fora de escopo atual (adiado pelo ROADMAP)
 - Multi-réplica + Redis (interfaces prontas), HPA/PDB, sticky sessions.
 - Ativação do `/metrics` + ServiceMonitor (instrumentação já existe).
-- CronJob de pré-criação de partições mensais de `usage_logs` e retenção 90d
-  (pendência crítica — partições pré-criadas só até 2026-09).
 - Resolução de **model aliasing** (campo `model_aliases` existe) e modelo "auto".
 - Health check periódico de chaves em background (hoje: teste manual na UI; a
   leitura periódica da cota real, RF-17, não é um teste de saúde da chave).

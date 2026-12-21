@@ -339,21 +339,27 @@ Tabelas (migrations `202606252100` + 9 incrementais):
 | `models` | modelos por provedor | `context_window`, `output_limit`, `modalities`, `model_aliases`/`model_pricing` JSONB |
 | `rate_limits` | **configuração** de rate limit | contagem fica em memória (x/time/rate), nunca no DB por request |
 | `usage_logs` | log por requisição | **PARTITION BY RANGE (created_at)**, mensal |
-| `usage_rollups` | agregação horária p/ dashboard | tabela física com upsert incremental (ON CONFLICT); PK composta (org,user,provider,model,bucket_hour) |
+| `usage_rollups` | agregação horária p/ dashboard | tabela física com upsert por substituição (ADR-0021); PK composta (org,user,provider,model,bucket_hour) |
 | `audit_log` | auditoria append-only | sem FK física; GRANTs de append-only são responsabilidade de IaC (comentado na migration, não aplicado) |
 | `usage_logs_dead_letter` | retrabalho de inserts falhos | complementa o collector |
 | `invitation_tokens` | convites de uso único | só hash SHA-256; FK ON DELETE SET NULL (migration 202607070000) |
 
 **Particionamento de `usage_logs`:** partições mensais. A migration inicial pré-cria
 2026-06 a 2026-09 + partição `DEFAULT` (catch-all; INSERT fora de partição cai ali — sinal de
-alerta operacional). **Não existe automação de criação de partições futuras nem de retenção
-(90d)**: os métodos `EnsureFuturePartitions`/`DropOldPartitions` estão como comentários-stub
-em `internal/adapters/postgres/usage_repo.go:687-695` e não há CronJob no chart Helm.
-Sem partição futura, inserts do mês seguinte caem na DEFAULT (não falham, mas violam o design).
+alerta operacional). A manutenção é automatizada (ADR-0022, issue #6): o CronJob K8s horário
+`<release>-partitions` roda `aipp --partitions-maintain`, que pré-cria as partições do mês
+corrente + 2 (`AIPP_PARTITIONS_MONTHS_AHEAD`), movendo em transação única as rows já caídas na
+DEFAULT para a partição nova, e aplica a retenção D9 por DROP aos 90 dias
+(`AIPP_PARTITIONS_RETENTION_DAYS`), purgando também rows órfãs da DEFAULT. A DEFAULT nunca é
+derrubada.
 
-**Rollups:** `RollupJob` roda a cada 1 minuto agregando desde o início da hora anterior até
-agora (upsert idempotente, então a hora corrente é atualizada incrementalmente para o
-dashboard/"meu uso" ver dados recentes).
+**Rollups:** `RollupJob` roda a cada 1 minuto agregando a janela `[primeira hora não
+consolidada, agora)` — guarda de lacuna via watermark de horas fechadas (ADR-0021) — e persiste
+por upsert de SUBSTITUIÇÃO (`col = EXCLUDED.col`): a hora fechada é reescrita com o total final
+(absorvendo lag do collector no minuto final), a hora corrente reflete os logs parciais e
+re-agregar nunca soma — o dashboard/"meu uso" vê dados recentes sem inflar totais. Downtime ≥ 1h
+é recuperado no primeiro tick seguinte. Reconstrução histórica one-shot: `aipp --rebuild-rollups`
+(TRUNCATE + única INSERT…SELECT agregada sobre `usage_logs` na janela de retenção de 90d; issue #47).
 
 ## 6. Cross-cutting
 
@@ -405,7 +411,10 @@ dashboard/"meu uso" ver dados recentes).
   e concurrency-safe). Falha no Job marca o release como FAILED. Em `DEV_MODE=true` as
   migrations rodam no startup do app (dev apenas). Bootstrap admin via CLI
   `aipp --bootstrap-admin-username=...` (idempotente, senha ≥12 chars, env preferida a flag).
-- **CronJob de partições: NÃO EXISTE** — dívida operacional crítica (ver §8).
+- **CronJob de partições (ADR-0022, issue #6):** `<release>-partitions` horária
+  (`17 * * * *`, `concurrencyPolicy: Forbid`) rodando `/aipp --partitions-maintain` com a
+  imagem do app (helper `ai-pool.image.migration`), gateado por `partitionsJob.enabled`
+  (default true) em `values.yaml`.
 - **CI (`.github/workflows/ci.yml`):** gates lint-test (vet, gofmt, test -race), security
   (gosec, govulncheck), docker (build + trivy HIGH/CRITICAL), helm (lint + template em 2
   cenários) → release para GHCR (`ghcr.io/hacklabr/ai-pool`) via OIDC (push main = tag
@@ -414,11 +423,10 @@ dashboard/"meu uso" ver dados recentes).
 
 ## 8. Pontos de atenção / dívidas técnicas
 
-1. **Gestão de partições ausente (crítico).** Sem CronJob/job de pré-criação nem retenção:
-   `internal/adapters/postgres/usage_repo.go:687-695` (stubs `EnsureFuturePartitions`,
-   `DropOldPartitions`, `ReprocessDeadLetter`); ausência de template CronJob em
-   `deploy/helm/ai-pool/templates/`. Inserts de meses sem partição caem silenciosamente em
-   `usage_logs_default`.
+1. ~~Gestão de partições ausente (crítico).~~ **RESOLVIDA** (rodada R23, issue #6, 2026-12-21 —
+   ADR-0022): CronJob + `aipp --partitions-maintain` garantem pré-criação e retenção por DROP.
+   Pende apenas `ReprocessDeadLetter` (fora do escopo da #6); edge de rows órfãs na DEFAULT
+   capturado na issue #84.
 2. **Auditoria com cobertura parcial.** `auditRepo.Append` só é chamado em convites
    (`admin/invite.go:134`, `admin/invitations.go:103,172,206`). CRUDs de users/providers/
    keys/models/tokens **não** gravam em `audit_log`, embora a tela de auditoria exista.

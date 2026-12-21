@@ -67,6 +67,13 @@ psql "$DATABASE_URL" -c \
 # 4. Idempotência: rodar o passo 2 de novo — totais do passo 3 não mudam.
 ```
 
+**Evidência coletada na verificação (2026-12-21, facilitador)** — dump local de produção
+(`ai-pool-postgres`, restaurado em 2026-12-14). ANTES: 262.502 requests nos logs × 44.252.579
+nos rollups (~168×), 2.394 horas divergentes, amostra hora 10:00 = 31 logs × 2.501 rollup.
+`--rebuild-rollups`: exit 0, 5.382 rows reconstruídas (janela 90d). DEPOIS: 262.501 × 262.501,
+0 horas divergentes, amostra 31 × 31. AC4: **aprovado com evidência** — D2 encerrada; a
+execução em produção real permanece para janela de manutenção (passos 2–4 acima).
+
 ---
 
 ## D3 — GROUP BY do rebuild com nomes explícitos

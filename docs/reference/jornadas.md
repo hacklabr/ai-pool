@@ -203,9 +203,11 @@ visibilidade de uso.
 3. **Operação contínua:**
    - **Upgrades/rollback:** `helm upgrade` / `helm rollback`; migrations no hook;
      streams de chat não são cortados (graceful shutdown + preStop sleep).
-   - **Partições de `usage_logs`:** garantir partições futuras (pré-criadas só
-     até 2026-09; partição `default` é o alarme). Retenção (DROP aos 90 dias) e
-     automação via CronJob **não implementadas** — hoje é procedimento manual.
+   - **Partições de `usage_logs`:** automatizadas (issue #6, ADR-0022): o CronJob horário
+     `<release>-partitions` roda `aipp --partitions-maintain` — pré-cria o mês corrente + 2
+     à frente (migrando rows da DEFAULT) e retém 90 dias por DROP. Rows na `usage_logs_default`
+     de meses já particionados continuam sendo sinal de alerta — verificação manual:
+     `SELECT count(*), min(created_at) FROM usage_logs_default;`
    - **Rotação de senha do PostgreSQL:** `helm upgrade --set
      postgresql.auth.password=...` + restart do pod (Secret regenerado em sync).
    - **Rotação de KEK (anual sugerida, manual):** registrar a KEK nova com novo
