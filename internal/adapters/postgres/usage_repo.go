@@ -1036,9 +1036,12 @@ func (r *UsageLogRepo) QueryUserHourlyFromLogs(ctx context.Context, orgID, userI
 // =============================================================================
 // Stubs para fases futuras:
 //
-//   - DropOldPartitions(before)                           -> retention 90d (F6).
-//   - EnsureFuturePartitions(monthsAhead)                 -> pré-criação (F6).
-//     CRÍTICO: sem partição do mês corrente/próximo, TODOS os InsertBatch
-//     falham (spec §3.4.2). Job periódico (CronJob K8s ou aplicação) cria.
-//   - ReprocessDeadLetter()                               -> reconciliação (F6).
+//   - ReprocessDeadLetter() -> reconciliação da dead-letter (F6; FORA do
+//     escopo da issue #6).
+//
+// Implementados pela issue #6 (D9/D10) — ver partitions_repo.go, métodos
+// sobre *UsageLogRepo neste mesmo pacote:
+//   - EnsureFuturePartitions(monthsAhead) -> pré-criação mensal (D10).
+//   - DropOldPartitions(retentionDays)    -> retenção por DROP (D9).
+//     Chamados por `aipp --partitions-maintain` (CronJob K8s horário).
 // =============================================================================

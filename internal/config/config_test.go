@@ -83,6 +83,8 @@ func TestValidate_QuotaMustBePositive(t *testing.T) {
 		QuotaReadTimeout:                8 * time.Second,
 		QuotaSnapshotTTL:                15 * time.Minute,
 		KeyWaitCap:                      5 * time.Minute, // teto da fila de espera (#67): zero value é inválido
+		// Partitions: retenção válida para isolar o caso testado (#6).
+		PartitionsRetentionDays: 90,
 		// Corte da escolha pela folga (RF-16): zero value é inválido.
 		QuotaSelectSkipPct:   100,
 		QuotaPollConcurrency: 4,
@@ -153,6 +155,8 @@ func TestValidate_QuotaSelectSkipPctRange(t *testing.T) {
 		QuotaReadTimeout:                8 * time.Second,
 		QuotaSnapshotTTL:                15 * time.Minute,
 		KeyWaitCap:                      5 * time.Minute, // teto da fila de espera (#67): zero value é inválido
+		// Partitions: retenção válida para isolar o caso testado (#6).
+		PartitionsRetentionDays: 90,
 	}
 	for _, pct := range []float64{50, 75, 100} {
 		ok := base
@@ -255,9 +259,11 @@ func TestValidate_QuotaPollConcurrency(t *testing.T) {
 		QuotaReadTimeout:                8 * time.Second,
 		QuotaSnapshotTTL:                15 * time.Minute,
 		KeyWaitCap:                      5 * time.Minute, // teto da fila de espera (#67): zero value é inválido
-		QuotaSelectSkipPct:              100,             // válido para a escolha pela folga (#41); isola o caso testado
-		QuotaPollInterval:               5 * time.Minute,
-		QuotaPollConcurrency:            4,
+		// Partitions: retenção válida para isolar o caso testado (#6).
+		PartitionsRetentionDays: 90,
+		QuotaSelectSkipPct:      100, // válido para a escolha pela folga (#41); isola o caso testado
+		QuotaPollInterval:       5 * time.Minute,
+		QuotaPollConcurrency:    4,
 	}
 	if err := base.Validate(); err != nil {
 		t.Fatalf("config base deveria ser válida: %v", err)
@@ -345,8 +351,10 @@ func TestValidate_ConcurrencyCooldownNonNegative(t *testing.T) {
 		QuotaReadTimeout:                8 * time.Second,
 		QuotaSnapshotTTL:                15 * time.Minute,
 		KeyWaitCap:                      5 * time.Minute, // teto da fila de espera (#67): zero value é inválido
-		QuotaSelectSkipPct:              100,
-		QuotaPollConcurrency:            4,
+		// Partitions: retenção válida para isolar o caso testado (#6).
+		PartitionsRetentionDays: 90,
+		QuotaSelectSkipPct:      100,
+		QuotaPollConcurrency:    4,
 	}
 	for _, d := range []time.Duration{0, time.Second, 5 * time.Second, time.Minute} {
 		ok := base
@@ -420,6 +428,8 @@ func TestValidate_KeyWaitCapPositive(t *testing.T) {
 		QuotaSnapshotTTL:                15 * time.Minute,
 		QuotaSelectSkipPct:              100,
 		QuotaPollConcurrency:            4,
+		// Partitions: retenção válida para isolar o caso testado (#6).
+		PartitionsRetentionDays: 90,
 	}
 	if err := base.Validate(); err == nil || !strings.Contains(err.Error(), "AIPP_KEY_WAIT_CAP") {
 		t.Errorf("sem teto: err = %v, want erro citando AIPP_KEY_WAIT_CAP", err)
@@ -427,5 +437,82 @@ func TestValidate_KeyWaitCapPositive(t *testing.T) {
 	base.KeyWaitCap = time.Second
 	if err := base.Validate(); err != nil {
 		t.Errorf("com teto de 1s: err = %v, want nil", err)
+	}
+}
+
+// TestValidate_PartitionsParams valida a config da manutenção de partições
+// (issue #6): monthsAhead >= 0 e retenção >= 1 dia (retenção < 1 derrubaria
+// partições do mês fechado imediatamente).
+func TestValidate_PartitionsParams(t *testing.T) {
+	base := Config{
+		LogLevel:                        "info",
+		LogFormat:                       "json",
+		DevMode:                         true,
+		UnderutilizationThresholdPct:    30,
+		UnderutilizationDaysBeforeReset: 2,
+		QuotaReadTimeout:                8 * time.Second,
+		QuotaSnapshotTTL:                15 * time.Minute,
+		KeyWaitCap:                      5 * time.Minute,
+		QuotaSelectSkipPct:              100,
+		QuotaPollConcurrency:            4,
+		// Valores válidos para isolar o caso testado (mesmo padrão dos
+		// demais TestValidate_*: zero value de Config é inválido aqui,
+		// precedência KeyWaitCap).
+		PartitionsMonthsAhead:   2,
+		PartitionsRetentionDays: 90,
+	}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("config base deveria ser válida: %v", err)
+	}
+
+	negRetention := base
+	negRetention.PartitionsRetentionDays = 0
+	if err := negRetention.Validate(); err == nil || !strings.Contains(err.Error(), "AIPP_PARTITIONS_RETENTION_DAYS") {
+		t.Errorf("PartitionsRetentionDays=0: err = %v, want erro citando AIPP_PARTITIONS_RETENTION_DAYS", err)
+	}
+
+	negMonths := base
+	negMonths.PartitionsMonthsAhead = -1
+	if err := negMonths.Validate(); err == nil || !strings.Contains(err.Error(), "AIPP_PARTITIONS_MONTHS_AHEAD") {
+		t.Errorf("PartitionsMonthsAhead=-1: err = %v, want erro citando AIPP_PARTITIONS_MONTHS_AHEAD", err)
+	}
+
+	zeroMonths := base
+	zeroMonths.PartitionsMonthsAhead = 0 // só o mês corrente: válido
+	if err := zeroMonths.Validate(); err != nil {
+		t.Errorf("PartitionsMonthsAhead=0: err = %v, want nil", err)
+	}
+}
+
+// TestLoad_PartitionsDefaults valida os defaults 12-factor da manutenção de
+// partições (issue #6): 2 meses à frente e retenção de 90 dias.
+func TestLoad_PartitionsDefaults(t *testing.T) {
+	t.Setenv("AIPP_PARTITIONS_MONTHS_AHEAD", "")
+	t.Setenv("AIPP_PARTITIONS_RETENTION_DAYS", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.PartitionsMonthsAhead != 2 {
+		t.Errorf("PartitionsMonthsAhead default = %d, want 2", cfg.PartitionsMonthsAhead)
+	}
+	if cfg.PartitionsRetentionDays != 90 {
+		t.Errorf("PartitionsRetentionDays default = %d, want 90", cfg.PartitionsRetentionDays)
+	}
+}
+
+// TestLoad_PartitionsOverrides valida o override por env.
+func TestLoad_PartitionsOverrides(t *testing.T) {
+	t.Setenv("AIPP_PARTITIONS_MONTHS_AHEAD", "3")
+	t.Setenv("AIPP_PARTITIONS_RETENTION_DAYS", "30")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.PartitionsMonthsAhead != 3 {
+		t.Errorf("PartitionsMonthsAhead = %d, want 3", cfg.PartitionsMonthsAhead)
+	}
+	if cfg.PartitionsRetentionDays != 30 {
+		t.Errorf("PartitionsRetentionDays = %d, want 30", cfg.PartitionsRetentionDays)
 	}
 }

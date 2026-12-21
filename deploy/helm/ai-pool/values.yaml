@@ -398,6 +398,35 @@ migrations:
   tolerations: []
   affinity: {}
 
+# === CronJob de manutenção de partições do usage_logs (issue #6, D9/D10) ===
+# Horário: `aipp --partitions-maintain` pré-cria partições mensais futuras e
+# aplica a retenção por DROP (90 dias). Idempotente — rodadas repetidas sem
+# pendências são no-op. Desligar (enabled=false) DEVOLVE a dívida: inserts de
+# meses sem partição voltam a cair silenciosamente na usage_logs_default.
+partitionsJob:
+  enabled: true
+  # Minuto 17: foge do topo da hora (:00), que concentra jobs de todo cluster.
+  schedule: "17 * * * *"
+  # Parâmetros do CLI (12-factor; mesmos defaults do internal/config).
+  monthsAhead: "2"    # pré-cria mês corrente + 2 seguintes
+  retentionDays: "90" # D9: DROP de partição após o intervalo terminar há 90d
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3   # mantém mais falhas que sucessos p/ diagnóstico
+  backoffLimit: 2
+  activeDeadlineSeconds: 300
+  # Recursos conservadores: DDL de catálogo + moves pontuais de rows.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+  # Placement (herda do Deployment se vazio — mesmo padrão do migration Job).
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
 # === Node placement (Deployment) ===
 nodeSelector: {}
 tolerations: []
