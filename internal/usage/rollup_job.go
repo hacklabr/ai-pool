@@ -12,16 +12,24 @@ import (
 // =============================================================================
 // RollupJob — goroutine periódica que agrega usage_logs em usage_rollups.
 //
-// Spec §3.4.2:
-//   - Agrega a última hora FECHADA (não a hora corrente, que ainda está
-//     recebendo inserts).
-//   - UpsertRollups é idempotente (ON CONFLICT DO UPDATE) — rodar de novo
-//     para a mesma hora apenas soma incrementalmente.
+// Spec §3.4.2 (semântica corrigida na issue #47):
+//   - Cada tick agrega a janela [primeira hora não consolidada, agora) e o
+//     UpsertRollups SUBSTITUI os agregados (col = EXCLUDED.col): re-agregar a
+//     mesma janela não soma — o bucket final reflete exatamente os usage_logs
+//     da janela, independente de quantos ticks o re-escreveram.
+//   - Guarda de lacuna: a janela começa na primeira hora SEM rollup
+//     (max(bucket_hour) + 1h, watermark via LastRolledUpClosedHour), limitada
+//     à última hora fechada. Absorve lag do collector no minuto final da hora
+//     fechada e recupera horas perdidas após downtime ≥ 1h.
 //   - Rollups alimentam o dashboard com KPI de cached_tokens.
 //
-// Frequência (spec): a cada hora para a hora fechada. Mas para reduzir
-// latência do dashboard, fazemos tick a cada 5min agregando a última hora
-// fechada. UpsertRollups é idempotente — agregações repetidas somam corretamente.
+// Frequência: tick a cada 1min. A hora corrente (parcial) entra na janela a
+// cada tick e é reescrita por substituição conforme novos logs chegam — o
+// dashboard vê dados recentes sem esperar a hora virar, sem inflar totais.
+//
+// Histórico anterior ao primeiro tick não é retro-agregado pelo job: use o CLI
+// one-shot `aipp --rebuild-rollups` para reconstruir usage_rollups a partir de
+// usage_logs (pós-restore, pós-correção de rollups inflados).
 //
 // Lifecycle: inicia no main (Start), para no shutdown (cancel ctx).
 // =============================================================================
@@ -30,6 +38,9 @@ import (
 type RollupJobPort interface {
 	AggregateHourFromLogs(ctx context.Context, orgID int64, from, to pgtype.Timestamptz) ([]postgres.RollupRow, error)
 	UpsertRollups(ctx context.Context, rows []postgres.RollupRow) error
+	// LastRolledUpClosedHour devolve o bucket mais recente já consolidado em
+	// usage_rollups anterior a `before` (inválido/NULL se não houver nenhum).
+	LastRolledUpClosedHour(ctx context.Context, orgID int64, before pgtype.Timestamptz) (pgtype.Timestamptz, error)
 }
 
 // RollupJob roda agregação periódica.
@@ -81,7 +92,9 @@ func (j *RollupJob) Start(ctx context.Context) {
 }
 
 // RunOnce executa uma rodada de agregação (exposta para testes).
-// Agrega a última hora FECHADA (do início da hora anterior ao início da hora atual).
+// Agrega a janela [primeira hora não consolidada, agora) — guarda de lacuna
+// via LastRolledUpClosedHour, limitada à última hora fechada — e persiste por
+// substituição.
 func (j *RollupJob) RunOnce(ctx context.Context) error {
 	return j.runOnce(ctx)
 }
@@ -90,14 +103,35 @@ func (j *RollupJob) runOnce(ctx context.Context) error {
 	now := j.now().UTC()
 	// Início da hora atual = floor(now, 1h).
 	currentHourStart := now.Truncate(time.Hour)
-	// Início da hora anterior = fechada (pronta para agregar).
+	// Início da hora anterior = fechada (pronta para consolidar).
 	prevHourStart := currentHourStart.Add(-time.Hour)
+	prevHourTS := pgtype.Timestamptz{Time: prevHourStart, Valid: true}
 
-	from := pgtype.Timestamptz{Time: prevHourStart, Valid: true}
-	// Agrega até AGORA — inclui a hora CORRENTE (parcial). Como UpsertRollups é
-	// idempotente (ON CONFLICT DO UPDATE), a hora corrente é atualizada a cada
-	// tick conforme novos logs chegam, e o "Meu uso"/dashboard vê dados recentes
-	// sem esperar a hora virar.
+	// Guarda de lacuna (issue #47): começa na primeira hora SEM rollup
+	// (watermark + 1h), limitada à última hora fechada — nunca pula a hora
+	// fechada (que pode ter recebido logs após o último tick) e nunca
+	// re-agrega história já consolidada. Após downtime ≥ 1h, a primeira
+	// janela recupera todas as horas faltantes de uma vez.
+	from := prevHourTS
+	lastClosed, err := j.repo.LastRolledUpClosedHour(ctx, j.orgID, prevHourTS)
+	if err != nil {
+		j.logger.Warn("rollup: LastRolledUpClosedHour failed", "err", err)
+		return err
+	}
+	if lastClosed.Valid {
+		// Buckets são alinhados à hora (date_trunc); a primeira hora sem
+		// rollup é a seguinte ao watermark.
+		firstMissing := lastClosed.Time.UTC().Truncate(time.Hour).Add(time.Hour)
+		if firstMissing.Before(prevHourStart) {
+			from = pgtype.Timestamptz{Time: firstMissing, Valid: true}
+		}
+	}
+
+	// Agrega até AGORA — inclui a hora CORRENTE (parcial). Como UpsertRollups
+	// SUBSTITUI os agregados (col = EXCLUDED.col), a hora fechada é reescrita
+	// com o total final e a hora corrente é reescrita a cada tick conforme
+	// novos logs chegam: o "Meu uso"/dashboard vê dados recentes sem esperar
+	// a hora virar e sem inflar totais.
 	to := pgtype.Timestamptz{Time: now, Valid: true}
 
 	rows, err := j.repo.AggregateHourFromLogs(ctx, j.orgID, from, to)

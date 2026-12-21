@@ -185,8 +185,18 @@ func (r *UsageLogRepo) AggregateHourFromLogs(ctx context.Context, orgID int64, f
 	return out, rows.Err()
 }
 
-// UpsertRollups persiste agregados em usage_rollups com upsert incremental
-// (ON CONFLICT DO UPDATE) — idempotente: re-agregar a mesma hora soma corretamente.
+// UpsertRollups persiste agregados em usage_rollups com upsert por
+// SUBSTITUIÇÃO (ON CONFLICT DO UPDATE SET col = EXCLUDED.col): cada linha
+// gravada passa a refletir EXATAMENTE a agregação da janela informada. Como
+// consequência, re-executar a mesma agregação é idempotente — o total final
+// nunca depende de quantas vezes o RollupJob re-escreveu o bucket (issue #47;
+// o formato aditivo anterior re-somava a janela a cada tick e inflava o
+// dashboard dezenas de vezes).
+//
+// O caller (RollupJob) agrega a janela [primeira hora não consolidada, agora)
+// a cada tick: a hora fechada é reescrita com o total final (absorvendo lag do
+// collector no minuto final) e a hora corrente é reescrita conforme novos logs
+// chegam.
 //
 // A PK composta (organization_id, user_id, provider_id, model, bucket_hour)
 // garante unicidade por bucket horário.
@@ -202,13 +212,13 @@ func (r *UsageLogRepo) UpsertRollups(ctx context.Context, rows []RollupRow) erro
 		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 		ON CONFLICT (organization_id, user_id, provider_id, model, bucket_hour)
 		DO UPDATE SET
-			request_count     = usage_rollups.request_count     + EXCLUDED.request_count,
-			prompt_tokens     = usage_rollups.prompt_tokens     + EXCLUDED.prompt_tokens,
-			completion_tokens = usage_rollups.completion_tokens + EXCLUDED.completion_tokens,
-			cached_tokens     = usage_rollups.cached_tokens     + EXCLUDED.cached_tokens,
-			total_tokens      = usage_rollups.total_tokens      + EXCLUDED.total_tokens,
-			error_count       = usage_rollups.error_count       + EXCLUDED.error_count,
-			total_latency_ms  = usage_rollups.total_latency_ms  + EXCLUDED.total_latency_ms,
+			request_count     = EXCLUDED.request_count,
+			prompt_tokens     = EXCLUDED.prompt_tokens,
+			completion_tokens = EXCLUDED.completion_tokens,
+			cached_tokens     = EXCLUDED.cached_tokens,
+			total_tokens      = EXCLUDED.total_tokens,
+			error_count       = EXCLUDED.error_count,
+			total_latency_ms  = EXCLUDED.total_latency_ms,
 			updated_at        = now()`
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {

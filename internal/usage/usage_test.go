@@ -381,17 +381,23 @@ func TestEventToRecord_NilCachedTokensDefaultsZero(t *testing.T) {
 // RollupJob — teste do interval e formato de janela.
 // =============================================================================
 
-// mockRollupRepo captura AggregateHourFromLogs/UpsertRollups.
+// mockRollupRepo captura AggregateHourFromLogs/UpsertRollups e devolve o
+// watermark configurado em lastClosed (guarda de lacuna, issue #47).
 type mockRollupRepo struct {
 	aggregateCalls atomic.Int64
+	aggregateFrom  pgtype.Timestamptz // janela `from` da última chamada
+	aggregateTo    pgtype.Timestamptz // janela `to` da última chamada
 	upsertRows     []postgres.RollupRow
 	upsertCalls    atomic.Int64
 	returnRows     []postgres.RollupRow
 	errOnAggregate error
+	lastClosed     pgtype.Timestamptz // watermark devolvido por LastRolledUpClosedHour
 }
 
-func (m *mockRollupRepo) AggregateHourFromLogs(_ context.Context, _ int64, _, _ pgtype.Timestamptz) ([]postgres.RollupRow, error) {
+func (m *mockRollupRepo) AggregateHourFromLogs(_ context.Context, _ int64, from, to pgtype.Timestamptz) ([]postgres.RollupRow, error) {
 	m.aggregateCalls.Add(1)
+	m.aggregateFrom = from
+	m.aggregateTo = to
 	if m.errOnAggregate != nil {
 		return nil, m.errOnAggregate
 	}
@@ -402,6 +408,10 @@ func (m *mockRollupRepo) UpsertRollups(_ context.Context, rows []postgres.Rollup
 	m.upsertCalls.Add(1)
 	m.upsertRows = rows
 	return nil
+}
+
+func (m *mockRollupRepo) LastRolledUpClosedHour(_ context.Context, _ int64, _ pgtype.Timestamptz) (pgtype.Timestamptz, error) {
+	return m.lastClosed, nil
 }
 
 func TestRollupJob_RunOnce_NoData(t *testing.T) {
@@ -442,6 +452,57 @@ func TestRollupJob_RunOnce_WithData(t *testing.T) {
 	}
 	if repo.upsertRows[0].CachedTokens != 30 {
 		t.Errorf("cached = %d, want 30", repo.upsertRows[0].CachedTokens)
+	}
+}
+
+// TestRollupJob_RunOnce_GapGuardWindow valida a janela da guarda de lacuna
+// (issue #47): from = min(primeira hora sem rollup, última hora fechada).
+func TestRollupJob_RunOnce_GapGuardWindow(t *testing.T) {
+	// Clock congelado em 10:30 UTC → hora corrente 10:00, hora fechada 09:00.
+	frozen := time.Date(2026, 12, 21, 10, 30, 0, 0, time.UTC)
+	prevHourStart := frozen.Truncate(time.Hour).Add(-time.Hour) // 09:00
+
+	tests := []struct {
+		name       string
+		lastClosed pgtype.Timestamptz
+		wantFrom   time.Time
+	}{
+		{
+			name:       "sem rollups (fresh) — from é a última hora fechada",
+			lastClosed: pgtype.Timestamptz{},
+			wantFrom:   prevHourStart,
+		},
+		{
+			name:       "steady state (watermark = hora fechada) — from é a última hora fechada",
+			lastClosed: pgtype.Timestamptz{Time: prevHourStart, Valid: true},
+			wantFrom:   prevHourStart,
+		},
+		{
+			name:       "downtime de 2h (watermark 3h atrás) — from é a primeira hora faltante",
+			lastClosed: pgtype.Timestamptz{Time: prevHourStart.Add(-3 * time.Hour), Valid: true},
+			wantFrom:   prevHourStart.Add(-2 * time.Hour),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &mockRollupRepo{
+				lastClosed: tt.lastClosed,
+				returnRows: []postgres.RollupRow{{OrganizationID: 1, UserID: 1, ProviderID: 1, Model: "m",
+					BucketHour: pgtype.Timestamptz{Time: tt.wantFrom, Valid: true}}},
+			}
+			j := NewRollupJob(repo, 1, time.Minute, slogDiscard())
+			j.now = func() time.Time { return frozen }
+
+			if err := j.RunOnce(context.Background()); err != nil {
+				t.Fatalf("err = %v", err)
+			}
+			if got := repo.aggregateFrom.Time.UTC(); !got.Equal(tt.wantFrom) {
+				t.Errorf("from = %v, want %v", got, tt.wantFrom)
+			}
+			if got := repo.aggregateTo.Time.UTC(); !got.Equal(frozen) {
+				t.Errorf("to = %v, want %v (hora parcial incluída)", got, frozen)
+			}
+		})
 	}
 }
 
