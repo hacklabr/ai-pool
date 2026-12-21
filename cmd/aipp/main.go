@@ -78,6 +78,14 @@ func main() {
 		// janela de manutenção — o dashboard vê a tabela vazia até o commit da
 		// transação única.
 		rebuildRollups = flag.Bool("rebuild-rollups", false, "rebuild usage_rollups from usage_logs (last 90 days) and exit (exit 0 on success, 1 on failure)")
+
+		// partitionsMaintain: UMA rodada de manutenção das partições mensais
+		// de usage_logs (issue #6, D9/D10) — garante partições do mês corrente
+		// + AIPP_PARTITIONS_MONTHS_AHEAD à frente e aplica retenção (DROP de
+		// partições cujo intervalo terminou há mais de
+		// AIPP_PARTITIONS_RETENTION_DAYS dias + purga da DEFAULT). Idempotente.
+		// Chamado pelo CronJob K8s horário (deploy/helm/.../partitions-cronjob.yaml).
+		partitionsMaintain = flag.Bool("partitions-maintain", false, "ensure future usage_logs partitions and drop ones older than AIPP_PARTITIONS_RETENTION_DAYS, then exit (exit 0 on success, 1 on failure, 2 on invalid config)")
 	)
 	flag.Parse()
 
@@ -108,6 +116,12 @@ func main() {
 	// manutenção.
 	if *rebuildRollups {
 		os.Exit(runRebuildRollups(cfg, logger))
+	}
+
+	// === Modo CLI: partitions-maintain (CronJob K8s, issue #6/D9/D10) ===
+	// Uma rodada de ensure + retenção de partições de usage_logs e sai.
+	if *partitionsMaintain {
+		os.Exit(runPartitionsMaintain(cfg, logger))
 	}
 
 	// === Modo CLI: bootstrap-admin ===
@@ -781,6 +795,74 @@ func runSyncModels(cfg *config.Config, logger *slog.Logger) int {
 
 	fmt.Fprint(os.Stderr, report.String())
 	logger.Info("--sync-models: done")
+	return 0
+}
+
+// runPartitionsMaintain é o handler do subcomando `aipp --partitions-maintain`
+// (issue #6; D9/D10 em DECISIONS.md). Executa UMA rodada de manutenção das
+// partições mensais de usage_logs e sai:
+//
+//  1. EnsureFuturePartitions: cria (se faltam) as partições do mês corrente +
+//     AIPP_PARTITIONS_MONTHS_AHEAD, movendo para elas rows que já caíram na
+//     DEFAULT (dança com LOCK ACCESS EXCLUSIVE; ver partitions_repo.go).
+//  2. DropOldPartitions: derrupa partições cujo fim do intervalo está há mais
+//     de AIPP_PARTITIONS_RETENTION_DAYS dias (D9) e purga rows órfãs da
+//     DEFAULT anteriores à janela. usage_logs_default nunca é derrupada.
+//
+// Exit codes (alinhados com runMigrateOnly):
+//
+//	0 — rodada concluída (inclusive quando nada havia a fazer; idempotente).
+//	1 — falha estrutural: DB indisponível ou erro de manutenção.
+//	2 — config inválida (DATABASE_URL ausente).
+//
+// É chamado pelo CronJob Kubernetes horário (partitions-cronjob.yaml,
+// concurrencyPolicy: Forbid — nunca duas rodadas em paralelo).
+func runPartitionsMaintain(cfg *config.Config, logger *slog.Logger) int {
+	if cfg.DBDSN == "" {
+		logger.Error("--partitions-maintain: DATABASE_URL (or DB_DSN) is required")
+		return 2
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	pool, err := postgres.NewPool(ctx, cfg)
+	if err != nil {
+		logger.Error("--partitions-maintain: postgres connect failed", "err", err)
+		return 1
+	}
+	defer pool.Close()
+
+	usageRepo := postgres.NewUsageLogRepo(pool)
+
+	ensured, err := usageRepo.EnsureFuturePartitions(ctx, cfg.PartitionsMonthsAhead)
+	if err != nil {
+		logger.Error("--partitions-maintain: ensure partitions failed", "err", err)
+		return 1
+	}
+	// Partições e contagens não são segredos — seguros para log estruturado.
+	logger.Info("--partitions-maintain: ensure done",
+		"months_ahead", cfg.PartitionsMonthsAhead,
+		"created", ensured.Created,
+		"already_exist", ensured.AlreadyExist,
+		"rows_moved_from_default", ensured.RowsMoved,
+	)
+
+	dropped, err := usageRepo.DropOldPartitions(ctx, cfg.PartitionsRetentionDays)
+	if err != nil {
+		logger.Error("--partitions-maintain: drop old partitions failed", "err", err)
+		return 1
+	}
+	logger.Info("--partitions-maintain: retention done",
+		"retention_days", cfg.PartitionsRetentionDays,
+		"dropped", dropped.Dropped,
+		"skipped", dropped.Skipped,
+		"rows_purged_from_default", dropped.RowsPurged,
+	)
+
+	fmt.Fprintf(os.Stderr,
+		"OK: partitions maintained (created=%d, dropped=%d, rows_moved=%d, rows_purged=%d).\n",
+		len(ensured.Created), len(dropped.Dropped), ensured.RowsMoved, dropped.RowsPurged)
 	return 0
 }
 

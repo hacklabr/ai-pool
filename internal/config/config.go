@@ -135,6 +135,14 @@ type Config struct {
 	KeyWaitEnabled bool          // AIPP_KEY_WAIT_ENABLED (default true)
 	KeyWaitCap     time.Duration // AIPP_KEY_WAIT_CAP (default 5m; deve ser > 0)
 
+	// Manutenção de partições do usage_logs (issue #6, D9/D10):
+	// PartitionsMonthsAhead é quantos meses à frente (além do corrente) o
+	// ensure pré-cria partições mensais; PartitionsRetentionDays é a janela
+	// de retenção (dias) para DROP de partições antigas + purga da DEFAULT.
+	// Consumidos por `aipp --partitions-maintain` (CronJob K8s horário).
+	PartitionsMonthsAhead   int // AIPP_PARTITIONS_MONTHS_AHEAD (default 2; >= 0)
+	PartitionsRetentionDays int // AIPP_PARTITIONS_RETENTION_DAYS (default 90; >= 1)
+
 	// Organização default (multi-tenant ready)
 	DefaultOrgID int64
 
@@ -218,6 +226,10 @@ func Load() (*Config, error) {
 		// request (Go duration, "5m"); o da chave vem do cadastro.
 		KeyWaitEnabled: getbool("AIPP_KEY_WAIT_ENABLED", true),
 		KeyWaitCap:     getduration("AIPP_KEY_WAIT_CAP", 5*time.Minute),
+
+		// Manutenção de partições do usage_logs (issue #6, D9/D10).
+		PartitionsMonthsAhead:   getenvInt("AIPP_PARTITIONS_MONTHS_AHEAD", 2),
+		PartitionsRetentionDays: getenvInt("AIPP_PARTITIONS_RETENTION_DAYS", 90),
 
 		DefaultOrgID: getenvInt64("DEFAULT_ORG_ID", 1),
 
@@ -304,6 +316,16 @@ func (c *Config) Validate() error {
 	// inválida não passar a valer quando o interruptor for ligado.
 	if c.KeyWaitCap <= 0 {
 		return errors.New("config: AIPP_KEY_WAIT_CAP must be > 0")
+	}
+	// Manutenção de partições (issue #6, D9/D10): monthsAhead negativo não
+	// tem significado (negativos são tratados como 0 no ensure, mas aqui já
+	// normalizamos); retenção < 1 dia derrubaria partições do mês fechado
+	// imediatamente — proibido.
+	if c.PartitionsMonthsAhead < 0 {
+		return errors.New("config: AIPP_PARTITIONS_MONTHS_AHEAD must be >= 0")
+	}
+	if c.PartitionsRetentionDays < 1 {
+		return errors.New("config: AIPP_PARTITIONS_RETENTION_DAYS must be >= 1")
 	}
 	return nil
 }
