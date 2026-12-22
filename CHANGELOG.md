@@ -5,6 +5,24 @@ Todas as mudanças notáveis deste projeto estão documentadas neste arquivo.
 O formato segue o [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) e o projeto
 adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.0] - 2026-12-22
+
+### Added
+- **Botão "antecipar renovação" (gift reset da Z.ai) no painel de chaves** (#88):
+  quando a leitura de uso é da Z.ai e há reset bancado disponível para a janela
+  5h ou semanal (endpoint `customer-package-reset/list` do provedor), o bloco
+  "cota no provedor" mostra um botão por janela que consome o gift
+  (`customer-package-reset/use`) e zera a janela na hora, antecipando a
+  renovação natural. A escolha do registro é do servidor (o mais próximo de
+  expirar; a UI nunca manda `recordId`); botão desabilitado com a janela fresca
+  (folga ≥ 95% — o gift é não-renovável), urgência quando expira em <1h e
+  expiração no tooltip. Após o consumo a cota é relida e a chave
+  `auto_disabled` por `quota_exceeded` é reativada pela guarda da reativação
+  manual (`no_plan` recusa) quando não sobrou janela esgotada; consumo
+  auditado (`provider_key.gift_reset_use`). Kimi não tem reset bancado
+  (verificado no openchamber): sem botão e sem consulta
+- Chart **0.6.0**
+
 ## [0.19.1] - 2026-12-22
 
 ### Fixed

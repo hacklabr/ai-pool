@@ -25,7 +25,7 @@ type: application
 #        a imagem live via lookup e `helm upgrade` não a sobrescreve; quem publica
 #        a imagem é a CI (kubectl set image na tag). O hook de migrations segue
 #        usando image.tag (imagem NOVA, para aplicar o schema antes do bump).
-version: 0.5.0
+version: 0.6.0
 
 # appVersion = versão da aplicação empacotada (binário Go).
 # Deve casar com a tag da imagem Docker referenciada em values.yaml (image.tag).
