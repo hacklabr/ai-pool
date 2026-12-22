@@ -128,6 +128,11 @@ func TestKeyQuotaRoute_KeyReturnOOB(t *testing.T) {
 			if !strings.Contains(oob, `hx-swap-oob="true"`) {
 				t.Fatalf("área sem hx-swap-oob: %s", oob)
 			}
+			for _, want := range []string{`data-status="auto_disabled"`, fmt.Sprintf(`data-no-plan="%t"`, tc.wantNoPlan)} {
+				if !strings.Contains(oob, want) {
+					t.Errorf("OOB sem hook de sincronização %q: %s", want, oob)
+				}
+			}
 			hasNotice := strings.Contains(oob, "⚠ sem plano de código ativo no provedor — sem reativação automática")
 			if hasNotice != tc.wantNoPlan {
 				t.Errorf("aviso no_plan = %v, want %v; área=%s", hasNotice, tc.wantNoPlan, oob)

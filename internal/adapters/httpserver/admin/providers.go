@@ -186,6 +186,14 @@ type keyListItem struct {
 	Return           keyReturnView `json:"-"`
 }
 
+// Unavailable identifica as linhas recolhidas por padrão na página de chaves.
+// Demais auto-desativações continuam visíveis: representam pendência operacional
+// ou retorno potencial, ainda que a chave não esteja momentaneamente no pool.
+func (k keyListItem) Unavailable() bool {
+	return k.Status == string(domain.KeyStatusManualDisabled) ||
+		(k.Status == string(domain.KeyStatusAutoDisabled) && k.NoPlan)
+}
+
 // createKeyRequest payload de POST /api/web/admin/keys.
 //
 // NOTA: em F4, o valor é tratado como plaintext e guardado direto (DEV_MODE).

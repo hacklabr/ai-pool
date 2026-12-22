@@ -1,148 +1,176 @@
 {{define "pages/keys.html"}}{{template "layouts/base.html" .}}{{end}}
 
-{{define "page-content"}}{{$c := .Content}}<div class="o-stack u-my-6">
-  <div class="o-page-header">
+{{define "page-content"}}{{$c := .Content}}<div class="o-stack u-my-6 c-keys-page">
+  <div class="o-page-header c-keys-header">
     <div>
       <h1>Chaves de provedores</h1>
       <p class="u-text-muted u-text-sm">Gestão de chaves com {{len $c.Keys}} cadastradas.</p>
     </div>
-    <div class="u-text-sm u-text-muted o-cluster" aria-live="polite">
-      <span class="c-status-badge c-status-badge--success">ativa</span>
-      <span class="c-status-badge c-status-badge--neutral">manual</span>
-      <span class="c-status-badge c-status-badge--warning">auto-desativada</span>
-    </div>
-    <button class="c-button" @click="$dispatch('open-modal', {id: 'modal-new-key'})">
-      + Nova chave
-    </button>
-    <button class="c-button c-button--ghost"
-            hx-post="/api/web/admin/keys/test-all"
-            hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
-            hx-confirm="Testar TODAS as chaves? Será feito um /chat/completions (max_tokens=1) por chave. Chaves com falha de auth ou sem cota serão DESATIVADAS."
-            hx-disabled-elt="this"
-            hx-on::after-request="if(event.detail.successful){try{sessionStorage.setItem('aipp.quota.refresh','1')}catch(e){}alert('Teste concluído. A página será recarregada.');location.reload()}else{const s=event.detail.xhr.status;let m='Falha no teste em lote (HTTP '+s+')';try{const d=JSON.parse(event.detail.xhr.responseText);if(d.error&&d.error.message){m=d.error.message}}catch(e){}alert(m)}">
-      Testar todas
-    </button>
-    {{if $c.Keys}}
-      <button type="button" id="refresh-quotas" class="c-button c-button--ghost"
-              title="Lê novamente a cota de todas as chaves, sem testar conexões">
-        Atualizar cotas
+    <div class="c-keys-header__actions">
+      <button class="c-button" @click="$dispatch('open-modal', {id: 'modal-new-key'})">
+        + Nova chave
       </button>
-    {{end}}
+      <button class="c-button c-button--ghost"
+              hx-post="/api/web/admin/keys/test-all"
+              hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
+              hx-confirm="Testar TODAS as chaves? Será feito um /chat/completions (max_tokens=1) por chave. Chaves com falha de auth ou sem cota serão DESATIVADAS."
+              hx-disabled-elt="this"
+              hx-on::after-request="if(event.detail.successful){try{sessionStorage.setItem('aipp.quota.refresh','1')}catch(e){}alert('Teste concluído. A página será recarregada.');location.reload()}else{const s=event.detail.xhr.status;let m='Falha no teste em lote (HTTP '+s+')';try{const d=JSON.parse(event.detail.xhr.responseText);if(d.error&&d.error.message){m=d.error.message}}catch(e){}alert(m)}">
+        Testar todas
+      </button>
+      {{if $c.Keys}}
+        <button type="button" id="refresh-quotas" class="c-button c-button--ghost"
+                title="Lê novamente a cota de todas as chaves, sem testar conexões">
+          Atualizar cotas
+        </button>
+      {{end}}
+    </div>
   </div>
 
-  {{/* Legenda dos 4 estados visuais */}}
-  <div class="c-card">
-    <div class="c-card__body c-key-legend u-text-sm">
-      <strong>Estados:</strong>
+  {{/* Legenda recolhível: o padrão deixa a tabela como elemento principal. */}}
+  <details class="c-key-legend u-text-sm">
+    <summary><strong>Estados e sinais</strong><span class="u-text-muted">consultar legenda</span></summary>
+    <div class="c-key-legend__items">
       <span class="c-key-legend__item"><span class="c-status-badge c-status-badge--success">Ativa</span><span>no pool, candidata a LRU.</span></span>
       <span class="c-key-legend__item"><span class="c-status-badge c-status-badge--neutral">Manual</span><span>admin desativou; só admin reativa.</span></span>
       <span class="c-key-legend__item"><span class="c-status-badge c-status-badge--warning">Auto-desativada</span><span>sistema desativou; reativa na data agendada — ou o admin desativa de vez.</span></span>
       {{/* Ocupada (RF-21): não é um status — é a chave no limite de requisições simultâneas do provedor, com fila de espera por vaga. */}}
       <span class="c-key-legend__item"><span class="c-status-badge c-status-badge--warning">Ocupada</span><span>no limite de requisições simultâneas do provedor; quem chega espera numa fila por vaga.</span></span>
     </div>
-  </div>
+  </details>
 
   {{if $c.Keys}}
-    <div class="o-stack">
-      {{range $k := $c.Keys}}
-        <div class="c-key-row c-key-row--{{$k.Status}}" id="key-row-{{$k.ID}}">
-          {{/* Cabeçalho: rótulo + provedor. À direita, o status e — para chave
-               auto-desativada — a data de retorno em destaque. */}}
-          <div class="c-key-row__head">
-            <span class="c-key-row__label">{{$k.Label}}</span>
-            {{/* Selo "ocupada" (RF-21): recusa de concorrência do provedor valendo — tom de alerta, como "subutilizada". */}}
-            {{if $k.Saturated}}<span class="c-status-badge c-status-badge--warning">ocupada</span>{{end}}
-            <span class="c-key-row__provider">{{providerSlug $k.ProviderID $c.Providers}} · created {{fmtTimeRel $k.CreatedAt}}</span>
-          </div>
-          {{template "partials/key_return.html" $k.Return}}
-          {{/* Grupo de meta: uso 7d, user agent, plano e uso estimado do ciclo. */}}
-          <div class="c-key-row__meta-group">
-            {{$u := index $c.KeyUsage $k.ID}}
-            <div class="c-key-row__meta">{{fmtNumber $u.RequestCount}} req · {{fmtNumber $u.TotalTokens}} tokens · {{fmtNumber $u.CachedTokens}} em cache (7d)</div>
-            {{if $k.UserAgentOverride}}
-              <div class="c-key-row__meta">UA: {{$k.UserAgentOverride}}</div>
-            {{end}}
-            {{if $k.PlanName}}
-              <div class="c-key-row__meta">plano: <strong>{{$k.PlanName}}</strong>{{if $k.PlanRenewalDate}} · renova em {{$k.PlanRenewalDate}}{{end}}</div>
-            {{end}}
-            {{/* Uso do plano por ciclo (issue #20, RF-02/RF-04) */}}
-            {{if $k.PlanRenewalDate}}{{$p := index $c.PlanUsage $k.ID}}{{if $p.PlanConfigured}}
-              <div class="c-key-row__meta">
-                uso do plano:
-                semanal {{if $p.WeeklyPctText}}<strong>{{$p.WeeklyPctText}}</strong> <span class="u-text-muted">({{$p.WeeklyConfidenceText}})</span> · {{fmtNumber $p.WeeklyTokens}} tokens · fim {{fmtTime $p.WeeklyEnd}}{{else}}<span class="u-text-muted">sem cota</span>{{end}}
-                 ·
-                mensal {{if $p.MonthlyPctText}}<strong>{{$p.MonthlyPctText}}</strong> <span class="u-text-muted">({{$p.MonthlyConfidenceText}})</span> · {{fmtNumber $p.MonthlyTokens}} tokens · fim {{fmtTime $p.MonthlyEnd}} ({{fmtTimeUntil $p.MonthlyEnd}}){{else}}<span class="u-text-muted">cadastre a cota do plano</span>{{end}}
-                {{if $p.Underutilized}}<span class="c-status-badge c-status-badge--warning">subutilizada</span>{{end}}
-              </div>
-            {{end}}{{end}}
-          </div>
-          {{/* Cota real no provedor (RF-14): o contêiner é o alvo do HTMX; o
-               fragmento (partials/key_quota.html) substitui o bloco de carga. */}}
-          <div class="c-key-row__quota" id="key-quota-{{$k.ID}}" hx-get="/web/admin/keys/{{$k.ID}}/quota" hx-trigger="load" hx-swap="innerHTML">
-            <div class="c-quota c-quota--loading">
-              <div class="c-quota__head">
-                <p class="c-quota__heading"><span class="c-quota__title">cota no provedor</span></p>
-              </div>
-              <div class="c-quota__loading"><span class="c-quota__spinner" aria-hidden="true"></span><span>lendo cota…</span></div>
-            </div>
-          </div>
-          {{/* Rodapé: motivo (quando houver) à esquerda, ações à direita. */}}
-          <div class="c-key-row__foot">
-            {{if $k.DisabledReason}}
-              <div class="c-key-row__meta u-text-muted">motivo: {{keyDisabledReasonLabel $k.DisabledReason}}{{if gt $k.ErrorCount 0}} · {{$k.ErrorCount}} erros{{end}}</div>{{/* (#60 B) */}}
-            {{end}}
-            {{/* Ocupação (RF-21): "N em curso · M na fila" quando há algo em curso ou esperando vaga. */}}
-            {{if $k.Occupancy}}
-              <div class="c-key-row__meta u-text-muted">{{$k.Occupancy}}</div>
-            {{end}}
-            <div class="c-key-row__actions">
-              <button class="c-button c-button--ghost c-button--sm"
-                      hx-post="/api/web/admin/keys/{{$k.ID}}/test"
-                      hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
-                      hx-confirm="Testar chave '{{$k.Label}}'? Será feito um /chat/completions (max_tokens=1) e o status atualizado conforme a resposta."
-                      hx-disabled-elt="this"
-                      hx-on::after-request="if(event.detail.successful){try{const d=JSON.parse(event.detail.xhr.responseText);alert(d.message||'Teste concluído.');location.reload()}catch(e){alert('Teste concluído.');location.reload()}}else{const s=event.detail.xhr.status;let m='Falha no teste (HTTP '+s+')';try{const d=JSON.parse(event.detail.xhr.responseText);if(d.error&&d.error.message){m=d.error.message}}catch(e){}alert(m)}">
-                Testar
-              </button>
-              {{/* "Desativar" vale para a chave ativa e também para a
-                   auto-desativada (RF-22, #68): o admin tira do pool de vez uma
-                   chave que o sistema desativou, sem esperar a data agendada. */}}
-              {{if or (eq $k.Status "enabled") (eq $k.Status "auto_disabled")}}
-                <button class="c-button c-button--ghost c-button--sm"
-                        hx-post="/api/web/admin/keys/{{$k.ID}}/force-disable"
-                        hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
-                        hx-confirm="Desativar manualmente a chave '{{$k.Label}}'?"
-                        hx-on::after-request="if(event.detail.successful){location.reload()}else{alert('Falha ao desativar ('+event.detail.xhr.status+')')}">
-                  Desativar
-                </button>
-              {{end}}
-              {{/* "Forçar reativação" para a auto-desativada (lado a lado com
-                   "Desativar") e para a desativada manualmente; sujeita à guarda
-                   da chave sem plano (#60). */}}
-              {{if or (eq $k.Status "auto_disabled") (eq $k.Status "manual_disabled")}}
-                <button class="c-button c-button--warning c-button--sm"
-                        hx-post="/api/web/admin/keys/{{$k.ID}}/force-enable"
-                        hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
-                        hx-confirm="Forçar reativação da chave '{{$k.Label}}'? Erros serão zerados."
-                        hx-on::after-request="if(event.detail.successful){location.reload()}else{const s=event.detail.xhr.status;let m='Falha ao reativar (HTTP '+s+')';try{const d=JSON.parse(event.detail.xhr.responseText);if(d.error&&d.error.message){m=d.error.message}}catch(e){}alert(m)}">
-                  Forçar reativação
-                </button>
-              {{end}}
-              <button class="c-button c-button--ghost c-button--sm"
-                      @click="$dispatch('open-modal', {id: 'modal-edit-key-{{$k.ID}}'})">
-                Editar
-              </button>
-              <button class="c-button c-button--ghost c-button--sm c-button--danger"
-                      hx-delete="/api/web/admin/keys/{{$k.ID}}"
-                      hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
-                      hx-confirm="Deletar permanentemente a chave '{{$k.Label}}'?"
-                      hx-on::after-request="if(event.detail.successful){location.reload()}else{alert('Falha ao deletar ('+event.detail.xhr.status+')')}">
-                Deletar
-              </button>
-            </div>
-          </div>
-        </div>
-      {{end}}
+    <div class="c-key-list-toolbar">
+      <label class="c-key-list-toolbar__toggle">
+        <input type="checkbox" id="show-unavailable">
+        <span>Mostrar indisponíveis (<span id="unavailable-count">{{$c.UnavailableCount}}</span>)</span>
+      </label>
+      <span class="u-text-xs u-text-muted">Chaves sem plano ou desativadas manualmente ficam recolhidas.</span>
+    </div>
+
+    <div class="c-key-table">
+      <table class="c-key-table__table">
+        <caption>Chaves cadastradas, estado, uso dos últimos sete dias e cota no provedor</caption>
+        <colgroup>
+          <col class="c-key-table__col-key">
+          <col class="c-key-table__col-status">
+          <col class="c-key-table__col-usage">
+          <col class="c-key-table__col-quota">
+          <col class="c-key-table__col-actions">
+        </colgroup>
+        <thead>
+          <tr>
+            <th scope="col">Chave</th>
+            <th scope="col">Estado</th>
+            <th scope="col">Uso (7d)</th>
+            <th scope="col">Cota no provedor</th>
+            <th scope="col">Ações</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range $k := $c.Keys}}
+            <tr class="c-key-row c-key-row--{{$k.Status}}" id="key-row-{{$k.ID}}" data-unavailable="{{if $k.Unavailable}}true{{else}}false{{end}}">
+              <td class="c-key-row__identity" data-label="Chave">
+                <div class="c-key-row__head">
+                  <span class="c-key-row__label">{{$k.Label}}</span>
+                  {{if $k.Saturated}}<span class="c-status-badge c-status-badge--warning">ocupada</span>{{end}}
+                </div>
+                <div class="c-key-row__provider">{{providerSlug $k.ProviderID $c.Providers}} · criada {{fmtTimeRel $k.CreatedAt}}</div>
+              </td>
+              <td class="c-key-row__state" data-label="Estado">
+                {{template "partials/key_return.html" $k.Return}}
+                {{if $k.DisabledReason}}
+                  <p class="c-key-row__meta c-key-row__reason">motivo: {{keyDisabledReasonLabel $k.DisabledReason}}{{if gt $k.ErrorCount 0}} · {{$k.ErrorCount}} erros{{end}}</p>
+                {{end}}
+                {{if $k.Occupancy}}<p class="c-key-row__meta">{{$k.Occupancy}}</p>{{end}}
+              </td>
+              <td class="c-key-row__usage" data-label="Uso (7d)">
+                {{$u := index $c.KeyUsage $k.ID}}
+                <div class="c-key-row__usage-primary"><strong>{{fmtNumber $u.RequestCount}} req</strong><span>{{fmtNumber $u.TotalTokens}} tokens</span></div>
+                <div class="c-key-row__meta">{{fmtNumber $u.CachedTokens}} em cache</div>
+                {{if $k.UserAgentOverride}}<div class="c-key-row__meta">UA: {{$k.UserAgentOverride}}</div>{{end}}
+                {{if $k.PlanName}}<div class="c-key-row__meta">plano: <strong>{{$k.PlanName}}</strong></div>{{end}}
+                {{/* O detalhe do ciclo fica disponível sem alongar todas as linhas. */}}
+                {{if $k.PlanRenewalDate}}{{$p := index $c.PlanUsage $k.ID}}{{if $p.PlanConfigured}}
+                  <details class="c-key-row__plan">
+                    <summary>Uso do plano{{if $p.Underutilized}} <span class="c-status-badge c-status-badge--warning">subutilizada</span>{{end}}</summary>
+                    <div class="c-key-row__plan-body">
+                      <span>renova em {{$k.PlanRenewalDate}}</span>
+                      <span>uso do plano:</span>
+                      <span>semanal {{if $p.WeeklyPctText}}<strong>{{$p.WeeklyPctText}}</strong> ({{$p.WeeklyConfidenceText}}) · {{fmtNumber $p.WeeklyTokens}} tokens · fim {{fmtTime $p.WeeklyEnd}}{{else}}sem cota{{end}}</span>
+                      <span>mensal {{if $p.MonthlyPctText}}<strong>{{$p.MonthlyPctText}}</strong> ({{$p.MonthlyConfidenceText}}) · {{fmtNumber $p.MonthlyTokens}} tokens · fim {{fmtTime $p.MonthlyEnd}} ({{fmtTimeUntil $p.MonthlyEnd}}){{else}}cadastre a cota do plano{{end}}</span>
+                    </div>
+                  </details>
+                {{end}}{{end}}
+              </td>
+              <td class="c-key-row__quota-cell" data-label="Cota no provedor">
+                {{/* O contêiner permanece dentro do td para as trocas HTMX e OOB. */}}
+                <div class="c-key-row__quota" id="key-quota-{{$k.ID}}" hx-get="/web/admin/keys/{{$k.ID}}/quota" hx-trigger="load" hx-swap="innerHTML">
+                  <div class="c-quota c-quota--loading">
+                    <div class="c-quota__head">
+                      <p class="c-quota__heading"><span class="c-quota__title">cota no provedor</span></p>
+                    </div>
+                    <div class="c-quota__loading"><span class="c-quota__spinner" aria-hidden="true"></span><span>lendo cota…</span></div>
+                  </div>
+                </div>
+              </td>
+              <td class="c-key-row__actions" data-label="Ações">
+                <div class="c-key-actions" x-data="{ open: false }" @click.outside="open = false"
+                     @keydown.escape="open = false; $refs.trigger.focus()">
+                  <button type="button" class="c-key-actions__trigger" x-ref="trigger"
+                          @click="open = !open"
+                          @keydown.arrow-down.prevent="open = true; $nextTick(() => $refs.menu.querySelector('button').focus())"
+                          :aria-expanded="open" aria-controls="key-actions-{{$k.ID}}">
+                    Ações <span aria-hidden="true">⌄</span>
+                  </button>
+                  <div class="c-key-actions__menu" id="key-actions-{{$k.ID}}" x-ref="menu"
+                       x-show="open" x-cloak>
+                    <button type="button" class="c-key-actions__item"
+                            hx-post="/api/web/admin/keys/{{$k.ID}}/test"
+                            hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
+                            hx-confirm="Testar chave '{{$k.Label}}'? Será feito um /chat/completions (max_tokens=1) e o status atualizado conforme a resposta."
+                            hx-disabled-elt="this"
+                            hx-on::after-request="if(event.detail.successful){try{const d=JSON.parse(event.detail.xhr.responseText);alert(d.message||'Teste concluído.');location.reload()}catch(e){alert('Teste concluído.');location.reload()}}else{const s=event.detail.xhr.status;let m='Falha no teste (HTTP '+s+')';try{const d=JSON.parse(event.detail.xhr.responseText);if(d.error&&d.error.message){m=d.error.message}}catch(e){}alert(m)}">
+                      Testar
+                    </button>
+                    {{/* Desativar também vale para auto-desativada (RF-22, #68). */}}
+                    {{if or (eq $k.Status "enabled") (eq $k.Status "auto_disabled")}}
+                      <button type="button" class="c-key-actions__item"
+                              hx-post="/api/web/admin/keys/{{$k.ID}}/force-disable"
+                              hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
+                              hx-confirm="Desativar manualmente a chave '{{$k.Label}}'?"
+                              hx-on::after-request="if(event.detail.successful){location.reload()}else{alert('Falha ao desativar ('+event.detail.xhr.status+')')}">
+                        Desativar
+                      </button>
+                    {{end}}
+                    {{if or (eq $k.Status "auto_disabled") (eq $k.Status "manual_disabled")}}
+                      <button type="button" class="c-key-actions__item"
+                              hx-post="/api/web/admin/keys/{{$k.ID}}/force-enable"
+                              hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
+                              hx-confirm="Forçar reativação da chave '{{$k.Label}}'? Erros serão zerados."
+                              hx-on::after-request="if(event.detail.successful){location.reload()}else{const s=event.detail.xhr.status;let m='Falha ao reativar (HTTP '+s+')';try{const d=JSON.parse(event.detail.xhr.responseText);if(d.error&&d.error.message){m=d.error.message}}catch(e){}alert(m)}">
+                        Forçar reativação
+                      </button>
+                    {{end}}
+                    <button type="button" class="c-key-actions__item"
+                            @click="open = false; $dispatch('open-modal', {id: 'modal-edit-key-{{$k.ID}}'})">
+                      Editar
+                    </button>
+                    <div class="c-key-actions__divider" role="separator"></div>
+                    <button type="button" class="c-key-actions__item c-key-actions__item--danger"
+                            hx-delete="/api/web/admin/keys/{{$k.ID}}"
+                            hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
+                            hx-confirm="Deletar permanentemente a chave '{{$k.Label}}'?"
+                            hx-on::after-request="if(event.detail.successful){location.reload()}else{alert('Falha ao deletar ('+event.detail.xhr.status+')')}">
+                      Deletar
+                    </button>
+                  </div>
+                </div>
+              </td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
     </div>
   {{else}}
     <div class="c-empty-state">
@@ -158,6 +186,29 @@
          hx-trigger="load". O botão usa o mesmo endpoint, sem testar chaves. */}}
     <script>
       (function () {
+        // O OOB de key_return também sincroniza a classificação visual da linha.
+        // O HTMX 2 dispara o evento no novo div após a troca; nenhum script é
+        // devolvido pelo fragmento e o checkbox nativo continua controlando a
+        // visibilidade via CSS, sem uma segunda fonte de estado no Alpine.
+        document.addEventListener('htmx:oobAfterSwap', (event) => {
+          const returnElement = event.target;
+          if (!(returnElement instanceof Element) || !returnElement.matches('.c-key-row__status[data-status][data-no-plan]')) return;
+          const row = returnElement.closest('.c-key-row');
+          if (!row) return;
+
+          const status = returnElement.dataset.status;
+          const noPlan = returnElement.dataset.noPlan === 'true';
+          row.dataset.unavailable = String(status === 'manual_disabled' || (status === 'auto_disabled' && noPlan));
+          if (['enabled', 'manual_disabled', 'auto_disabled', 'backoff'].includes(status)) {
+            Array.from(row.classList).filter((name) => name.startsWith('c-key-row--')).forEach((name) => row.classList.remove(name));
+            row.classList.add('c-key-row--' + status);
+          }
+
+          const count = document.querySelectorAll('.c-key-row[data-unavailable="true"]').length;
+          const countElement = document.getElementById('unavailable-count');
+          if (countElement) countElement.textContent = String(count);
+        });
+
         const refreshFlag = 'aipp.quota.refresh';
         const quotaContainers = () => Array.from(document.querySelectorAll('.c-key-row__quota[hx-get]'));
 

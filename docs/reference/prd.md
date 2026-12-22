@@ -1,6 +1,6 @@
 # PRD — AI Provider Pool (documento vivo)
 
-> Criado em: 2026-08-13 · Última revisão: 2026-12-22 (round R24 — hotfix #87: RF-23 grava `baseURL` = `<pool>/api` no configure-opencode; round R20 — script de configuração do cliente a partir de conta existente; requisições simultâneas RF-20 a RF-22 e cota mensal da assinatura Kimi em revisões anteriores)
+> Criado em: 2026-08-13 · Última revisão: 2026-12-22 (round R25 — tabela compacta de chaves, menu de ações e revelação de indisponíveis; round R24 — hotfix #87: RF-23 grava `baseURL` = `<pool>/api` no configure-opencode; round R20 — script de configuração do cliente a partir de conta existente; requisições simultâneas RF-20 a RF-22 e cota mensal da assinatura Kimi em revisões anteriores)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo de referência: descreve **como o produto é hoje**, derivado do código.
 > Fontes: `README.md`, `DECISIONS.md`, `ROADMAP.md`, `internal/`, `web/`, `migrations/`.
@@ -125,14 +125,18 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
 
 ### RF-05 — Painel admin (server-rendered)
 - Telas: login (multi-step com slots MFA/OAuth reservados), dashboard, usuários,
-  detalhe de usuário, provedores, modelos, chaves (4 estados visuais + selo
+  detalhe de usuário, provedores, modelos, chaves (tabela compacta com 4 estados visuais + selo
   **"ocupada"** com requisições em curso e na fila + campo **"espera máxima por
-  vaga"** por chave, RF-21 + "Desativar" também em chave auto-desativada,
-  RF-22 + force enable/disable + motivo **"cota mensal da assinatura
+  vaga"** por chave, RF-21 + menu **"Ações"** com "Desativar" também em chave
+  auto-desativada, RF-22 + force enable/disable + motivo **"cota mensal da assinatura
   esgotada"** com a data de renovação do plano e aviso "⚠ sem data de renovação
   do plano" quando falta a âncora (#72) + o bloco **"cota no provedor"** por chave, com
   barras de medição, faixas de cor e motivo em PT-BR, carregado sob demanda —
   RF-14), tokens, meus tokens, meu uso, auditoria.
+- **Visualização de chaves:** a tabela omite inicialmente chaves `manual_disabled`
+  e `auto_disabled` por `no_plan`; o controle **"Mostrar indisponíveis (N)"**
+  revela essas linhas sem excluir registros nem alterar seu estado. Chaves
+  auto-desativadas por outros motivos continuam visíveis.
 - RBAC `admin`/`user`: `/web/admin/*` e `/api/web/admin/*` exigem role admin;
   `/web/me/*` e `/web/dashboard` para qualquer role (user vê só o próprio uso).
 - Sessão cookie `aipp_sess` HttpOnly + SameSite=Lax + Secure (prod), TTL 12 h;
@@ -315,7 +319,7 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   "…coding plan"), a chave autentica, não há cota para ler: é a única classe que
   desativa a chave (RF-18), não resposta malformada. Formato desconhecido é erro
   explícito, nunca zero.
-- **Painel:** cada cartão da tela de chaves carrega, sob demanda (HTMX
+- **Painel:** cada linha da tabela de chaves carrega, sob demanda (HTMX
   `hx-trigger="load"`), o bloco **"cota no provedor"** (`partials/key_quota.html`)
   por `GET /web/admin/keys/{id}/quota` (sessão + papel admin, grupo de páginas);
   `?refresh=1` ignora a última leitura em memória. O bloco traz cabeçalho
@@ -346,16 +350,17 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   esgotada, ela é reativada pela mesma guarda da reativação manual (`no_plan`
   recusa); o consumo é auditado (`provider_key.gift_reset_use`). Provedores sem
   reset bancado (Kimi) não mostram o botão nem consultam a listagem.
-- **Cartão de chave (RF-14/#60):** cabeçalho com o status e, para
-  `auto_disabled`, a data de retorno em destaque ("↻ volta …", "↻ reativação
-  pendente", ou "sem data de reativação agendada"); rodapé com o motivo em
-  PT-BR (`keyDisabledReasonLabel`: "cota do plano esgotada", "sem plano de
-  código ativo", "autenticação recusada", "desativada manualmente"…) e as
-  ações. O botão **"Atualizar cotas"** relê a cota de todas as chaves
+- **Linha de chave (RF-14/#60/R25):** a identificação e o uso ficam em colunas
+  compactas; a célula de estado apresenta o selo e, para `auto_disabled`, a
+  data de retorno ("↻ volta …", "↻ reativação pendente", ou "sem data de
+  reativação agendada"), além do motivo em PT-BR (`keyDisabledReasonLabel`:
+  "cota do plano esgotada", "sem plano de código ativo", "autenticação
+  recusada", "desativada manualmente"…). As operações ficam no menu **"Ações"**.
+  O botão **"Atualizar cotas"** relê a cota de todas as chaves
   (`?refresh=1`, sem testar conexões); **"Testar todas"** grava uma flag
   (`sessionStorage`) que faz a página recarregar já com a cota nova de cada
   chave. A **legenda de estados** ("Estados:" com os selos Ativa / Manual /
-  Auto-desativada e as explicações) ocupa uma única linha quebrável
+  Auto-desativada e as explicações) usa apresentação compacta e quebrável
   (`.c-key-legend`).
 - **Última leitura em memória** (`store.MemoryQuotaView`, porta
   `domain.QuotaView`): `Put` só substitui por leitura mais recente; `Get` é

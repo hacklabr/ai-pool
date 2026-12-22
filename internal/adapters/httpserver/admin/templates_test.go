@@ -360,8 +360,127 @@ func TestTemplateRenderer_Keys_ActionButtonsByStatus(t *testing.T) {
 	}
 }
 
-// keyRowHTML devolve o HTML do cartão de uma chave: da âncora id="key-row-<id>"
-// até o início do próximo cartão ou, na última, do primeiro modal.
+// TestKeysUnavailablePredicate define o único predicado usado pela contagem e
+// pelas linhas: manual sempre fica recolhida; auto-disabled só com no_plan.
+func TestKeysUnavailablePredicate(t *testing.T) {
+	content := keysContent{Keys: []keyListItem{
+		{ID: 1, Status: string(domain.KeyStatusEnabled)},
+		{ID: 2, Status: string(domain.KeyStatusManualDisabled)},
+		{ID: 3, Status: string(domain.KeyStatusAutoDisabled), NoPlan: true},
+		{ID: 4, Status: string(domain.KeyStatusAutoDisabled), NoPlan: false},
+		{ID: 5, Status: string(domain.KeyStatusAutoDisabled), NoPlan: true},
+	}}
+	want := []bool{false, true, true, false, true}
+	for i, key := range content.Keys {
+		if got := key.Unavailable(); got != want[i] {
+			t.Errorf("chave %d: Unavailable() = %v, want %v", key.ID, got, want[i])
+		}
+	}
+	if got := content.UnavailableCount(); got != 3 {
+		t.Errorf("UnavailableCount() = %d, want 3", got)
+	}
+}
+
+// TestTemplateRenderer_Keys_UnavailableRowsAndDisclosures valida a estrutura da
+// R25 com o renderer real: linhas indisponíveis continuam no DOM sob controle
+// CSS do checkbox e cada linha tem um disclosure Alpine naturalmente tabbable.
+func TestTemplateRenderer_Keys_UnavailableRowsAndDisclosures(t *testing.T) {
+	r, err := NewTemplateRenderer(webassets.TemplatesFS())
+	if err != nil {
+		t.Fatalf("NewTemplateRenderer failed: %v", err)
+	}
+	content := keysContent{
+		Keys: []keyListItem{
+			{ID: 1, ProviderID: 3, Label: "ativa", Status: "enabled"},
+			{ID: 2, ProviderID: 3, Label: "manual", Status: "manual_disabled", DisabledReason: ptrS("manual")},
+			{ID: 3, ProviderID: 3, Label: "sem plano", Status: "auto_disabled", NoPlan: true},
+			{ID: 4, ProviderID: 3, Label: "cota", Status: "auto_disabled", DisabledReason: ptrS("quota_exceeded")},
+		},
+		Providers: map[int64]string{3: "zai"},
+		KeyUsage:  map[int64]postgres.KeyUsageRow{},
+		PlanUsage: map[int64]keyPlanUsage{},
+	}
+	for i := range content.Keys {
+		content.Keys[i].Return = newKeyReturnView(content.Keys[i], nil, false)
+		content.Keys[i].Return.NoPlan = content.Keys[i].NoPlan
+	}
+	data := pageData{
+		Title: "Chaves", ActiveNav: "keys", CSRFToken: "csrf",
+		User:    &sessionContext{UserID: 1, OrgID: 1, Username: "admin", Role: "admin"},
+		Content: content,
+	}
+	var out strings.Builder
+	if err := r.pages["pages/keys.html"].ExecuteTemplate(&out, "layouts/base.html", data); err != nil {
+		t.Fatalf("render keys failed: %v", err)
+	}
+	html := out.String()
+	for _, want := range []string{
+		`class="o-stack u-my-6 c-keys-page"`,
+		`type="checkbox" id="show-unavailable"`,
+		`Mostrar indisponíveis (<span id="unavailable-count">2</span>)`,
+		`<table class="c-key-table__table">`,
+		`<th scope="col">Chave</th>`,
+		`<th scope="col">Estado</th>`,
+		`<th scope="col">Uso (7d)</th>`,
+		`<th scope="col">Cota no provedor</th>`,
+		`<th scope="col">Ações</th>`,
+		`document.addEventListener('htmx:oobAfterSwap'`,
+		`returnElement.matches('.c-key-row__status[data-status][data-no-plan]')`,
+		`returnElement.dataset.noPlan === 'true'`,
+		`row.dataset.unavailable = String(status === 'manual_disabled' || (status === 'auto_disabled' && noPlan))`,
+		`document.querySelectorAll('.c-key-row[data-unavailable="true"]').length`,
+		`countElement.textContent = String(count)`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("estrutura da tabela sem %q", want)
+		}
+	}
+	for _, id := range []int64{2, 3} {
+		row := keyRowHTML(t, html, id)
+		for _, want := range []string{`data-unavailable="true"`} {
+			if !strings.Contains(row, want) {
+				t.Errorf("linha indisponível %d sem %q", id, want)
+			}
+		}
+	}
+	for _, id := range []int64{1, 4} {
+		row := keyRowHTML(t, html, id)
+		if !strings.Contains(row, `data-unavailable="false"`) || strings.Contains(row, `x-show="showUnavailable"`) {
+			t.Errorf("linha %d deveria permanecer visível por padrão: %s", id, row)
+		}
+	}
+	for id := int64(1); id <= 4; id++ {
+		row := keyRowHTML(t, html, id)
+		for _, want := range []string{
+			`x-data="{ open: false }"`,
+			`@click.outside="open = false"`,
+			`@keydown.escape="open = false; $refs.trigger.focus()"`,
+			`:aria-expanded="open"`,
+			fmt.Sprintf(`aria-controls="key-actions-%d"`, id),
+			`$refs.menu.querySelector('button').focus()`,
+			`c-key-actions__item--danger`,
+			fmt.Sprintf(`id="key-quota-%d"`, id),
+			fmt.Sprintf(`id="key-return-%d"`, id),
+			fmt.Sprintf(`data-status="%s"`, content.Keys[id-1].Status),
+			fmt.Sprintf(`data-no-plan="%t"`, content.Keys[id-1].NoPlan),
+		} {
+			if !strings.Contains(row, want) {
+				t.Errorf("linha %d sem %q", id, want)
+			}
+		}
+		for _, forbidden := range []string{`aria-haspopup="menu"`, `role="menu"`, `role="menuitem"`} {
+			if strings.Contains(row, forbidden) {
+				t.Errorf("disclosure da linha %d não deveria usar semântica ARIA de menu: %s", id, forbidden)
+			}
+		}
+		if strings.Contains(row, "c-button--warning") {
+			t.Errorf("reativação da linha %d não deveria usar botão âmbar", id)
+		}
+	}
+}
+
+// keyRowHTML devolve o HTML da linha de uma chave: da âncora id="key-row-<id>"
+// até o início da próxima linha ou, na última, do primeiro modal.
 func keyRowHTML(t *testing.T, out string, keyID int64) string {
 	t.Helper()
 	marker := fmt.Sprintf(`id="key-row-%d"`, keyID)
