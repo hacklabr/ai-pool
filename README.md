@@ -115,9 +115,11 @@ essa opção segura). A pergunta existe porque o segredo de um token não pode
 ser recuperado: ele só existe na máquina onde foi criado (o servidor guarda
 apenas o hash). Em seguida grava o provider `llm-pool` no `opencode.json` —
 layout V1 ou V2 conforme a versão do OpenCode instalada, com o catálogo de
-modelos validado e **backup prévio** do arquivo (requer `jq`). Se o pool
-responder algo inesperado, o script aborta **sem alterar** o config; ao
-terminar, encerra a sessão no servidor.
+modelos validado e **backup prévio** do arquivo (requer `jq`). O `baseURL`
+gravado é `<pool>/api`, o mesmo valor que o script de convite escreve
+(login/logout usam a raiz `<pool>/web/*`; tokens e models, `<pool>/api/*`).
+Se o pool responder algo inesperado, o script aborta **sem alterar** o
+config; ao terminar, encerra a sessão no servidor.
 
 ## Catálogo de modelos sempre atualizado
 

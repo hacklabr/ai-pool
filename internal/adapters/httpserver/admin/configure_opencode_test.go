@@ -28,9 +28,9 @@ func TestRenderConfigureOpencodeScript(t *testing.T) {
 		"'https://pool.example.com'",
 		"$POOL_URL/web/login",
 		"csrf_token",
-		"$POOL_URL/api/web/me/tokens",
+		"$API_URL/web/me/tokens",
 		"X-CSRF-Token",
-		"$POOL_URL/api/models?format=",
+		"$API_URL/models?format=",
 		"opencode-v2",
 		"/dev/tty",
 		".bak-",
@@ -48,6 +48,56 @@ func TestRenderConfigureOpencodeScript(t *testing.T) {
 		if !strings.Contains(s, want) {
 			t.Errorf("script missing %q", want)
 		}
+	}
+}
+
+// TestRenderConfigureOpencodeScript_BaseURLAPI: regressão do #87 — o
+// baseURL gravado no config do OpenCode é <pool>/api (mesmo valor que o
+// script de convite escreve, via API_URL="${POOL_URL}/api"), usado nas
+// chamadas /api/* de tokens/models e nos 4 blocos jq do configure_provider;
+// login/logout permanecem na raiz ($POOL_URL/web/*, sem /api — roteado pelo
+// composeHandler). Todas as asserções falham sobre o template anterior,
+// que usava a base crua ($POOL_URL) no --arg base_url e /api no path.
+func TestRenderConfigureOpencodeScript_BaseURLAPI(t *testing.T) {
+	script, err := renderConfigureOpencodeScript(configureOpencodeScriptData{
+		PoolURL: "https://pool.example.com",
+	})
+	if err != nil {
+		t.Fatalf("renderConfigureOpencodeScript: %v", err)
+	}
+	s := string(script)
+
+	// Positivas: só existem no script com o fix aplicado.
+	for _, want := range []string{
+		`API_URL="${POOL_URL}/api"`,
+		`--arg base_url "$API_URL"`,
+		`"$API_URL/models?format=$1"`,
+		`"$API_URL/web/me/tokens"`,
+		`"$API_URL/web/me/tokens/$EXISTING_ID"`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("script missing %q", want)
+		}
+	}
+
+	// Negativa: a base crua não pode mais chegar ao jq (era a causa do 404
+	// em <pool>/chat/completions — o config tinha baseURL sem /api).
+	if strings.Contains(s, `--arg base_url "$POOL_URL"`) {
+		t.Error(`script must not pass the raw base: --arg base_url "$POOL_URL"`)
+	}
+
+	// Login/logout seguem na raiz: presentes com $POOL_URL e ausentes em
+	// $API_URL (que inclui /api e não roteia /web/*).
+	for _, want := range []string{
+		`"$POOL_URL/web/login"`,
+		`"$POOL_URL/web/logout"`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("script missing %q (login/logout stay at the root)", want)
+		}
+	}
+	if strings.Contains(s, `"$API_URL/web/login"`) || strings.Contains(s, `"$API_URL/web/logout"`) {
+		t.Error("login/logout must not move to $API_URL (/web/* is routed without /api)")
 	}
 }
 
