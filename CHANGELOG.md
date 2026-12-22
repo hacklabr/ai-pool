@@ -5,6 +5,44 @@ Todas as mudanças notáveis deste projeto estão documentadas neste arquivo.
 O formato segue o [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) e o projeto
 adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-12-22
+
+### Added
+- **Automação de partições do `usage_logs`** (#6): novo comando one-shot
+  `aipp --partitions-maintain` pré-cria as partições mensais do mês corrente + 2
+  (`AIPP_PARTITIONS_MONTHS_AHEAD`, default 2), migrando para a partição nova as
+  rows que já caíram na `usage_logs_default` (transação única com lock exclusivo,
+  ids preservados, rollback seguro em qualquer passo), e aplica a retenção de
+  90 dias por DROP de partição (`AIPP_PARTITIONS_RETENTION_DAYS`, default 90).
+  A DEFAULT nunca é derrubada; nomes fora da convenção `usage_logs_YYYY_MM`
+  nunca são dropados sem revisão humana
+- Chart **0.5.0**: CronJob horário `<release>-partitions`
+  (`17 * * * *`, `concurrencyPolicy: Forbid`) rodando o comando acima com a
+  mesma imagem do app (helper `ai-pool.image.migration`), gateado por
+  `partitionsJob.enabled` (default `true`) — encerra a dívida operacional
+  crítica de gestão de partições (architecture.md §8.1, ADR-0022)
+- Comando **`aipp --rebuild-rollups`** (#47): reconstrói `usage_rollups`
+  inteiramente a partir de `usage_logs` (TRUNCATE + única `INSERT…SELECT`
+  agregada sobre a janela de retenção de 90 dias, em uma transação) — correção
+  histórica para rollups inflados ou pós-restore de backup (ADR-0021)
+
+### Fixed
+- **Rollups de uso inflados até ~168×** (#47): o `RollupJob` re-agregava a janela
+  `[hora fechada, agora)` a cada minuto com upsert ADITIVO
+  (`col = col + EXCLUDED.col`) — cada tick re-somava a hora fechada inteira + a
+  parcial (dump de produção: 262.502 requests nos logs × 44.252.579 nos rollups;
+  amostra horária 31 × 2.501). O upsert agora SUBSTITUI (`col = EXCLUDED.col`) e
+  a janela começa na primeira hora não consolidada (guarda de lacuna via
+  watermark de horas fechadas): re-agregar nunca soma, a hora corrente continua
+  aparecendo no dashboard em tempo real e downtime ≥ 1h se recupera no primeiro
+  tick seguinte, sem duplicar. Pós-rebuild verificado 1:1 contra os logs
+  (0 horas divergentes)
+
+### Changed
+- Referências atualizadas ao novo comportamento: architecture.md (§5, §7, §8),
+  PRD (partições saem do fora-de-escopo) e jornadas (procedimento manual →
+  CronJob); decisões registradas em **ADR-0021** e **ADR-0022**
+
 ## [0.18.1] - 2026-12-21
 
 ### Fixed
