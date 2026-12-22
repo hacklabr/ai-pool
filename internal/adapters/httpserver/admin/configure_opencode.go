@@ -33,14 +33,18 @@ import (
 //      válido → V2; caso contrário V1 — mesma regra do convite, ADR-0018).
 //      Falha HTTP no fetch aborta sem tocar no config.
 //   4. Faz backup prévio do config quando ele existe, grava o provider
-//      'llm-pool' (mesma escrita jq do convite: V1 provider/options/npm e
-//      V2 providers/settings/package, preservando o restante do arquivo) e
-//      faz logout best-effort ao terminar.
+//      'llm-pool' com baseURL = <pool>/api (mesma escrita jq do convite:
+//      V1 provider/options/npm e V2 providers/settings/package,
+//      preservando o restante do arquivo) e faz logout best-effort ao
+//      terminar.
 //
 // Rota pública por construção: o script não carrega nenhum segredo — as
 // credenciais são digitadas no terminal e o token de API nasce na sessão.
 // O único valor interpolado é POOL_URL (AIPP_PUBLIC_URL, com fallback
-// scheme+Host), escapado com shellQuote (mesmo padrão do invite).
+// scheme+Host), escapado com shellQuote (mesmo padrão do invite); o script
+// deriva API_URL="${POOL_URL}/api" — usada nas chamadas /api/* (tokens,
+// models) e como baseURL gravado no config (<pool>/api, mesmo valor que o
+// convite escreve). Login/logout seguem na raiz ($POOL_URL/web/*).
 // =============================================================================
 
 // handleConfigureOpencodeScript serve o script bash de configuração do
@@ -77,10 +81,14 @@ set -euo pipefail
 # (login). Para criar conta nova, use o script de convite do pool.
 # Requer jq. Pede usuário e senha no terminal; cria/garante um token ativo
 # 'opencode' e grava o provider 'llm-pool' no config do OpenCode (layout V1
-# ou V2 conforme a versão instalada — ADR-0018), com backup prévio.
+# ou V2 conforme a versão instalada — ADR-0018) com baseURL = <pool>/api
+# (mesmo valor que o convite grava) e backup prévio.
 # -----------------------------------------------------------------------------
 
 POOL_URL={{shellQuote .PoolURL}}
+# Endpoints /api/* (tokens, models) e o baseURL gravado no config do
+# OpenCode — mesmo valor que o script de convite escreve (<pool>/api).
+API_URL="${POOL_URL}/api"
 CONFIG_FILE="${OPENCODE_CONFIG:-${HOME}/.config/opencode/opencode.json}"
 
 if ! command -v jq >/dev/null 2>&1; then
@@ -144,7 +152,7 @@ fi
 # -----------------------------------------------------------------------------
 # Garante um token ativo para o OpenCode.
 # -----------------------------------------------------------------------------
-TOKENS=$(curl -fsS -b "$JAR" "$POOL_URL/api/web/me/tokens") \
+TOKENS=$(curl -fsS -b "$JAR" "$API_URL/web/me/tokens") \
   || { echo "Erro: falha ao listar os tokens da conta. Abortando." >&2; exit 1; }
 
 # Ativo existente com o nome 'opencode' (revogado não conta).
@@ -169,12 +177,12 @@ if [ -n "$EXISTING" ]; then
   echo
 
   if [ "$CHOICE" = '1' ]; then
-    curl -fsS -b "$JAR" -X DELETE "$POOL_URL/api/web/me/tokens/$EXISTING_ID" \
+    curl -fsS -b "$JAR" -X DELETE "$API_URL/web/me/tokens/$EXISTING_ID" \
       -H "X-CSRF-Token: $CSRF" >/dev/null \
       || { echo "Erro: falha ao revogar o token '$EXISTING_NAME'. Abortando." >&2; exit 1; }
     echo "Token '$EXISTING_NAME' revogado."
     # Lista fresca para calcular o nome do token novo.
-    TOKENS=$(curl -fsS -b "$JAR" "$POOL_URL/api/web/me/tokens") \
+    TOKENS=$(curl -fsS -b "$JAR" "$API_URL/web/me/tokens") \
       || { echo "Erro: falha ao re-listar os tokens da conta. Abortando." >&2; exit 1; }
   fi
   # Qualquer resposta diferente de 1 (inclusive Enter) = opção 2: mantém o
@@ -194,7 +202,7 @@ fi
 
 echo ""
 echo "Criando token '$TOKEN_NAME'..."
-CREATE_BODY=$(curl -fsS -b "$JAR" -X POST "$POOL_URL/api/web/me/tokens" \
+CREATE_BODY=$(curl -fsS -b "$JAR" -X POST "$API_URL/web/me/tokens" \
   -H "X-CSRF-Token: $CSRF" \
   -H "Content-Type: application/json" \
   -d "{\"name\":\"$TOKEN_NAME\"}") \
@@ -220,7 +228,7 @@ if command -v opencode >/dev/null 2>&1; then
 fi
 
 fetch_models() {
-  curl -fsS -H "Authorization: Bearer $API_TOKEN" "$POOL_URL/api/models?format=$1"
+  curl -fsS -H "Authorization: Bearer $API_TOKEN" "$API_URL/models?format=$1"
 }
 valid_models() {
   echo "$1" | jq -e 'type == "object" and .object != "list" and length > 0' >/dev/null
@@ -292,7 +300,7 @@ configure_provider() {
     if [ -f "$config_file" ]; then
       echo "Atualizando $config_file (schema OpenCode V2)"
       jq --arg provider_name "llm-pool" \
-         --arg base_url "$POOL_URL" \
+         --arg base_url "$API_URL" \
          --arg api_key "$API_TOKEN" \
          --argjson models "$models" \
          'del(.provider[$provider_name]) |
@@ -305,7 +313,7 @@ configure_provider() {
     else
       echo "Criando $config_file (schema OpenCode V2)"
       jq -n --arg provider_name "llm-pool" \
-            --arg base_url "$POOL_URL" \
+            --arg base_url "$API_URL" \
             --arg api_key "$API_TOKEN" \
             --argjson models "$models" \
             '{"$schema": "https://opencode.ai/config.json",
@@ -322,7 +330,7 @@ configure_provider() {
   if [ -f "$config_file" ]; then
     echo "Atualizando $config_file"
     jq --arg provider_name "llm-pool" \
-       --arg base_url "$POOL_URL" \
+       --arg base_url "$API_URL" \
        --arg api_key "$API_TOKEN" \
        --argjson models "$models" \
        '.provider[$provider_name] = {
@@ -334,7 +342,7 @@ configure_provider() {
   else
     echo "Criando $config_file"
     jq -n --arg provider_name "llm-pool" \
-          --arg base_url "$POOL_URL" \
+          --arg base_url "$API_URL" \
           --arg api_key "$API_TOKEN" \
           --argjson models "$models" \
           '{provider: {($provider_name): {

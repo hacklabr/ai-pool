@@ -1,6 +1,6 @@
 # PRD — AI Provider Pool (documento vivo)
 
-> Criado em: 2026-08-13 · Última revisão: 2026-12-17 (round R20 — RF-23, script de configuração do cliente a partir de conta existente; requisições simultâneas RF-20 a RF-22 e cota mensal da assinatura Kimi em revisões anteriores)
+> Criado em: 2026-08-13 · Última revisão: 2026-12-22 (round R24 — hotfix #87: RF-23 grava `baseURL` = `<pool>/api` no configure-opencode; round R20 — script de configuração do cliente a partir de conta existente; requisições simultâneas RF-20 a RF-22 e cota mensal da assinatura Kimi em revisões anteriores)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo de referência: descreve **como o produto é hoje**, derivado do código.
 > Fontes: `README.md`, `DECISIONS.md`, `ROADMAP.md`, `internal/`, `web/`, `migrations/`.
@@ -634,7 +634,11 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   (`opencode.json.bak-<timestamp>`), grava o provider `llm-pool` com a
   mesma escrita jq do convite (V1 `provider`/`options`/`npm` e V2
   `providers`/`settings`/`package`, preservando o restante do arquivo) e
-  faz logout best-effort (`POST /web/logout`) ao terminar.
+  faz logout best-effort (`POST /web/logout`) ao terminar. O `baseURL`
+  gravado é `<pool>/api` — mesmo valor que o convite escreve (o script
+  deriva `API_URL="${POOL_URL}/api"` e a usa nos endpoints `/api/*` de
+  tokens e models); login/logout seguem na raiz (`<pool>/web/*`, sem
+  `/api`, como roteia o `composeHandler`).
 
 ## 3. Requisitos não-funcionais
 
