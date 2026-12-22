@@ -51,6 +51,21 @@ type QuotaWindow struct {
 	Remaining *float64
 }
 
+// QuotaGiftReset é um reset bancado de janela de cota (Z.ai GLM Coding
+// Plan): o provedor concede resets que o titular pode aplicar para zerar a
+// janela na hora, antecipando a renovação natural. Consumir é irreversível e
+// o gift expira se não for usado — por isso a UI mostra a expiração e só
+// habilita o consumo quando a janela já está cara.
+//
+// O gift vive FORA da fotografia (QuotaSnapshot): ele vem de outro endpoint
+// do provedor e é lido sob demanda pelo painel — a leitura de cota usada no
+// roteamento não faz essa chamada extra.
+type QuotaGiftReset struct {
+	RecordID  int64     // identificador do gift na API do provedor
+	ExpireAt  time.Time // após isso o gift não é mais utilizável
+	GrantType string    // escopo da concessão ("GLOBAL" na prática); "" quando o provedor não informa
+}
+
 // QuotaSnapshot é a fotografia da cota de uma chave num instante.
 type QuotaSnapshot struct {
 	KeyID, ProviderID ID

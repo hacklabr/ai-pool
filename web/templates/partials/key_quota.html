@@ -10,6 +10,9 @@
     windows → uma linha compacta por janela: rótulo · barra decorativa curta
               (largura = --pct, único estilo inline) · % usado (número
               proeminente, role="meter") · créditos usados/total · "renova …"
+              · botão de gift reset (só quando o provedor informa um reset
+              bancado disponível; desabilitado com a janela fresca)
+    giftmsg → desfecho de um consumo de gift (POST do botão)
     error   → texto do erro no tom do view-model (warning / muted / neutro)
 */}}
 {{define "partials/key_quota.html"}}<div class="c-quota{{if .ErrorText}} c-quota--error{{end}}">
@@ -48,8 +51,18 @@
         {{if or $w.DetailText $w.ResetAt}}
           <span class="c-quota__detail">{{if $w.DetailText}}<span>{{$w.DetailText}}</span>{{end}}{{if $w.ResetAt}}<span>{{if $w.DetailText}} · {{end}}renova {{fmtTimeUntil $w.ResetAt}} ({{fmtTime $w.ResetAt}})</span>{{end}}</span>
         {{end}}
+        {{if $w.Gift}}<button type="button"
+                class="c-button c-button--ghost c-button--sm c-quota__gift{{if $w.Gift.Urgent}} c-quota__gift--urgent{{end}}"
+                {{if $w.Gift.Disabled}}disabled title="Janela ainda fresca — o gift é não-renovável; espere a janela encarecer"{{else}}title="Usar reset bancado: zera esta janela agora ({{$w.Gift.ExpireText}})"{{end}}
+                aria-label="Antecipar renovação da janela {{$w.Label}}{{if $w.Gift.Disabled}} (desabilitado: janela fresca){{end}}"
+                {{if not $w.Gift.Disabled}}hx-post="/api/web/admin/keys/{{$.KeyID}}/quota/gift-reset"
+                hx-vals='{"window": "{{$w.Kind}}"}'
+                hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
+                hx-target="#key-quota-{{$.KeyID}}"
+                hx-swap="innerHTML"{{end}}>🎁</button>{{end}}
       </li>
       {{end}}
     </ul>
   {{end}}
+  {{if .GiftMessage}}<p class="c-quota__giftmsg{{if .GiftMessageTone}} c-quota__giftmsg--{{.GiftMessageTone}}{{end}}">{{.GiftMessage}}</p>{{end}}
 </div>{{if .Return}}{{template "partials/key_return.html" .Return}}{{end}}{{end}}

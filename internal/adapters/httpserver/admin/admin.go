@@ -132,6 +132,10 @@ type App struct {
 	// chave desativada pelo teste (429) pela leitura da cota real (RF-15).
 	// nil-safe: sem o corretor, a data provisória fica valendo.
 	quotaUnlock QuotaUnlockScheduler
+	// giftResetService lê e consome os resets bancados de janela (gift reset
+	// da Z.ai) para o botão "antecipar renovação" do trecho de cota.
+	// nil-safe: sem o serviço, o botão não aparece e o POST responde aviso.
+	giftResetService KeyGiftResetService
 	// Thresholds de subutilização (issue #20, RF-04) — defaults 30%/2 dias;
 	// injetados via SetUnderutilizationThresholds a partir da config.
 	underutilizationThresholdPct float64
@@ -447,6 +451,10 @@ func (a *App) Handler() http.Handler {
 	adminGrp.HandleFunc("DELETE /api/web/admin/keys/{id}", a.handleAdminDeleteKey)
 	adminGrp.HandleFunc("POST /api/web/admin/keys/{id}/force-disable", a.handleAdminForceDisableKey)
 	adminGrp.HandleFunc("POST /api/web/admin/keys/{id}/force-enable", a.handleAdminForceEnableKey)
+	// Gift reset (reset bancado da Z.ai): consome o gift da janela informada
+	// e devolve o fragmento de cota atualizado (HTML pro HTMX; o desfecho —
+	// sucesso ou falha — vai renderizado dentro do fragmento).
+	adminGrp.HandleFunc("POST /api/web/admin/keys/{id}/quota/gift-reset", a.handleAdminKeyQuotaGiftReset)
 	// Teste de chaves: chama o provedor com /chat/completions (max_tokens=1)
 	// e atualiza o status da chave conforme a resposta (enabled/auto_disabled).
 	adminGrp.HandleFunc("POST /api/web/admin/keys/{id}/test", a.handleAdminTestKey)
