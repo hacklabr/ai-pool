@@ -5,6 +5,17 @@ Todas as mudanças notáveis deste projeto estão documentadas neste arquivo.
 O formato segue o [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) e o projeto
 adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.1] - 2026-12-22
+
+### Fixed
+- **`configure-opencode.sh` gravava `baseURL` sem `/api`** (#87): provider do
+  OpenCode ficava inacessível (404 em `/chat/completions` na raiz). O script
+  agora grava `baseURL = <pool>/api` — mesmo valor do convite (regressão
+  introduzida na v0.18.0, #79). **Quem rodou o script da v0.18.0 corrige
+  re-executando-o uma vez** (`curl -fsSL <pool>/setup/configure-opencode.sh | bash`)
+  — ele sobrescreve o provider inteiro; até lá, o `update-models.sh` também
+  falha sobre o config antigo (lê o `baseURL` dele).
+
 ## [0.19.0] - 2026-12-22
 
 ### Added
