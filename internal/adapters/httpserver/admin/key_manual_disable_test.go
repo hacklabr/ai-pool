@@ -35,6 +35,11 @@ type fakeKeyStore struct {
 	lastOrgID   domain.OrganizationID
 	lastKeyID   domain.ID
 
+	// Reactivate (gift reset, reativação manual): contagem e últimos argumentos.
+	reactivations int
+	reactOrgID    domain.OrganizationID
+	reactKeyID    domain.ID
+
 	// UpdateMetadata (edição): contagem e últimos argumentos recebidos.
 	updCalls   int
 	updLabel   string
@@ -68,7 +73,9 @@ func (f *fakeKeyStore) UpdateMetadata(_ context.Context, orgID domain.Organizati
 
 func (f *fakeKeyStore) Delete(context.Context, domain.OrganizationID, domain.ID) error { return nil }
 
-func (f *fakeKeyStore) Reactivate(context.Context, domain.OrganizationID, domain.ID) error {
+func (f *fakeKeyStore) Reactivate(_ context.Context, orgID domain.OrganizationID, keyID domain.ID) error {
+	f.reactivations++
+	f.reactOrgID, f.reactKeyID = orgID, keyID
 	return nil
 }
 

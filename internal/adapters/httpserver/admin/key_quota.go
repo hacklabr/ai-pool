@@ -38,22 +38,41 @@ type keyQuotaView struct {
 	ErrorText  string // não vazio: só o erro é exibido
 	ErrorTone  string // tom do erro: "" (neutro) | "warning" | "muted"
 	PlanLabel  string
+	Source     string // origem da fotografia ("zai" | "kimi"); porta a consulta de gifts
 	ReadAtText string // "HH:MM" no fuso local
 	Windows    []keyQuotaWindowView
 	Return     *keyReturnView // área OOB do cartão; nil mantém resposta antiga
+	// CSRFToken da sessão: alimenta o hx-headers do botão de gift reset
+	// (mutação HTMX). Vazio em respostas sem sessão (defensivo).
+	CSRFToken string
+	// GiftMessage é o desfecho de um consumo de gift (POST do botão):
+	// sucesso ou falha, exibido dentro do fragmento. Vazio nas respostas do
+	// GET — o carregamento comum não relata nada sobre gift.
+	GiftMessage     string
+	GiftMessageTone string // "success" | "error"
+}
+
+// keyQuotaGiftView é o reset bancado disponível para uma janela, já com os
+// estados calculados no servidor (a UI não decide nada).
+type keyQuotaGiftView struct {
+	ExpireText string // "expira 23/01 14:32"
+	Urgent     bool   // expira em menos de uma hora (o gift está queimando)
+	Disabled   bool   // janela ainda fresca: consumir seria desperdício
 }
 
 // keyQuotaWindowView é uma janela de cota já formatada para exibição.
 type keyQuotaWindowView struct {
 	Label      string
-	UsedText   string // "42" / "12.5" (percentual, sem o sinal) — vazio se o provedor não informa
-	HasPct     bool   // o provedor informa percentual: UsedPct/Band/BarPct são válidos
+	Kind       domain.QuotaWindowKind // estável entre provedores; alimenta o hx-vals do gift
+	UsedText   string                 // "42" / "12.5" (percentual, sem o sinal) — vazio se o provedor não informa
+	HasPct     bool                   // o provedor informa percentual: UsedPct/Band/BarPct são válidos
 	UsedPct    float64
 	Band       string // quotaBandNormal / quotaBandAttention / quotaBandCritical — "" sem percentual
 	BarPct     string // "42.5" — largura da barra (--pct) e aria-valuenow, limitada a 100
 	Exhausted  bool   // UsedPct >= 100
 	DetailText string // "1.200 / 5.000 credits" — vazio sem valores absolutos
 	ResetAt    *time.Time
+	Gift       *keyQuotaGiftView // reset bancado disponível; nil = sem botão
 }
 
 // Faixas visuais da janela de cota (cor do número e da barra no cartão):
@@ -110,7 +129,11 @@ func (a *App) handleAdminKeyQuota(w http.ResponseWriter, r *http.Request) {
 		vm = newKeyQuotaErrorView(id, err)
 	} else {
 		vm = newKeyQuotaView(id, snap)
+		// Reset bancado disponível (Z.ai): melhor esforço — falha na listagem
+		// só esconde o botão, nunca derruba o fragmento de cota.
+		a.attachGiftResets(r.Context(), domain.OrganizationID(sess.OrgID), domain.ID(id), &vm)
 	}
+	vm.CSRFToken = sess.CSRFToken
 	// O serviço já registrou o desfecho desta leitura; a área OOB usa esse
 	// estado e o DisabledUntil atual para manter o topo do cartão coerente.
 	a.attachKeyReturnOOB(r, &vm)
@@ -209,6 +232,7 @@ func newKeyQuotaView(keyID int64, snap domain.QuotaSnapshot) keyQuotaView {
 	vm := keyQuotaView{
 		KeyID:     keyID,
 		PlanLabel: snap.PlanLabel,
+		Source:    snap.Source,
 	}
 	if !snap.ReadAt.IsZero() {
 		vm.ReadAtText = snap.ReadAt.Local().Format("15:04")
@@ -232,6 +256,7 @@ func newKeyQuotaView(keyID int64, snap domain.QuotaSnapshot) keyQuotaView {
 func newKeyQuotaWindowView(w domain.QuotaWindow) keyQuotaWindowView {
 	v := keyQuotaWindowView{
 		Label:      w.Label,
+		Kind:       w.Kind,
 		DetailText: formatQuotaDetail(w),
 		ResetAt:    w.ResetAt,
 	}

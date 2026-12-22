@@ -16,6 +16,11 @@
 // Interpretadores: zai.go (Z.ai) e kimi.go (Kimi), sobre os helpers de
 // decodificação de parse.go. Ambos já vêm na tabela default de NewRegistry.
 //
+// Extensão opcional de resets bancados (zai_gift.go): a Z.ai também expõe a
+// listagem e o consumo de "gift resets" — só o host dela tem linha na tabela
+// de gifts; ListGiftResets/UseGiftReset em host sem linha devolvem
+// not_supported.
+//
 // Segurança: a chave vai só no header Authorization; o logger injetado
 // recebe apenas host, status e duração — nunca a chave, a URL nem o corpo;
 // e a chave é removida da mensagem de erro caso o provedor a ecoe.
@@ -135,6 +140,7 @@ func WithHost(host, usageURL string, read ReadFunc) Option {
 type Registry struct {
 	client  *http.Client
 	hosts   map[string]hostEntry
+	gifts   map[string]giftEntry // resets bancados por host (só a Z.ai tem linha)
 	timeout time.Duration
 	maxBody int64
 	logger  *slog.Logger
@@ -156,6 +162,7 @@ func NewRegistry(client *http.Client, opts ...Option) *Registry {
 	r := &Registry{
 		client:  client,
 		hosts:   defaultHosts(),
+		gifts:   defaultGifts(),
 		timeout: DefaultTimeout,
 		maxBody: DefaultMaxBody,
 		logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),

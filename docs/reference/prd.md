@@ -332,6 +332,20 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   "erro do provedor: <motivo>" — a mensagem dele, já sanitizada e sem a chave,
   truncada em 80 runas; sem mensagem, "provedor indisponível". Nunca 0%.
   Sem DB, o fragmento diz "leitura de cota não configurada".
+- **Antecipar renovação (gift reset, Z.ai):** quando a leitura de uso é da Z.ai
+  e há reset bancado disponível para a janela 5h ou semanal (endpoint
+  `customer-package-reset/list` do provedor), o bloco mostra um botão 🎁 por
+  janela que consome o gift (`POST /api/web/admin/keys/{id}/quota/gift-reset`,
+  sessão + CSRF + papel admin) e zera a janela na hora, antecipando a renovação
+  natural — o desfecho (sucesso ou falha) vai renderizado dentro do fragmento,
+  com a cota relida. A escolha do registro é do SERVIDOR (o gift mais próximo
+  de expirar entre os disponíveis; a UI nunca manda `recordId`). O botão fica
+  desabilitado com a janela fresca (folga ≥ 95% — o gift é não-renovável e
+  expira) e ganha tom de urgência quando expira em menos de 1 h. Após o consumo,
+  se a chave estava `auto_disabled` por `quota_exceeded` e não sobrou janela
+  esgotada, ela é reativada pela mesma guarda da reativação manual (`no_plan`
+  recusa); o consumo é auditado (`provider_key.gift_reset_use`). Provedores sem
+  reset bancado (Kimi) não mostram o botão nem consultam a listagem.
 - **Cartão de chave (RF-14/#60):** cabeçalho com o status e, para
   `auto_disabled`, a data de retorno em destaque ("↻ volta …", "↻ reativação
   pendente", ou "sem data de reativação agendada"); rodapé com o motivo em

@@ -682,6 +682,38 @@
 .c-quota__window--critical .c-quota__pct { color: var(--color-danger-text); }
 .c-quota__window--critical .c-quota__bar { background-color: var(--color-danger); }
 
+/* Botão de gift reset (reset bancado da Z.ai): glifo só, mesmo formato do ↻.
+ * Tom padrão verde (há um gift disponível e a janela o pode usar); expirando
+ * em menos de uma hora (--urgent) vira âmbar — o gift está queimando. */
+.c-quota__gift {
+  --button-padding-x: var(--spacing-2);
+  min-width: 1.5rem;
+  min-height: 1.5rem;
+  line-height: 1;
+  color: var(--color-success-text);
+}
+.c-quota__gift:hover:not(:disabled) {
+  background-color: var(--color-success-bg);
+  color: var(--color-success-text);
+}
+.c-quota__gift--urgent { color: var(--color-warning-text); }
+.c-quota__gift--urgent:hover:not(:disabled) {
+  background-color: var(--color-warning-bg);
+  color: var(--color-warning-text);
+}
+.c-quota__gift:disabled { cursor: not-allowed; opacity: 0.45; }
+
+/* Desfecho de um consumo de gift (POST do botão): uma linha após a lista de
+ * janelas, verde no sucesso e vermelho na falha — o tom "muted" (serviço não
+ * configurado) usa o cinza neutro. */
+.c-quota__giftmsg {
+  font-size: var(--font-size-sm);
+  line-height: var(--line-height-normal);
+  color: var(--color-success-text);
+}
+.c-quota__giftmsg--error { color: var(--color-danger-text); }
+.c-quota__giftmsg--muted { color: var(--color-text-muted); }
+
 /* Selo "esgotada": o mesmo pill do c-status-badge, com o texto no tom AA. */
 .c-quota__badge { color: var(--color-danger-text); }
 

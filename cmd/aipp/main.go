@@ -383,6 +383,9 @@ func main() {
 			if quotaUnlock != nil {
 				adminApp.SetQuotaUnlockCorrector(quotaUnlock)
 			}
+			// Gift reset (reset bancado da Z.ai): mesma instância do serviço —
+			// a composição chave→decifra→provedor fica no serviço de cota.
+			adminApp.SetGiftResetService(quotaService)
 		}
 		// F8: injeta templates HTML (embed.FS do pacote web) e estáticos.
 		// Em caso de erro de parse, loga mas NÃO derruba o startup — handlers
