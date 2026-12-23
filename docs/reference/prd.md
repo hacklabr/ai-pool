@@ -1,6 +1,6 @@
 # PRD — AI Provider Pool (documento vivo)
 
-> Criado em: 2026-08-13 · Última revisão: 2026-12-23 (round R26 — colunas fixas de cota 5h/semanal/mensal e ações OOB; round R25 — tabela compacta de chaves, menu de ações e revelação de indisponíveis; round R24 — hotfix #87: RF-23 grava `baseURL` = `<pool>/api` no configure-opencode; round R20 — script de configuração do cliente a partir de conta existente; requisições simultâneas RF-20 a RF-22 e cota mensal da assinatura Kimi em revisões anteriores)
+> Criado em: 2026-08-13 · Última revisão: 2026-12-23 (round R27 — mesclagem das janelas Kimi nova e legada; round R26 — colunas fixas de cota 5h/semanal/mensal e ações OOB; round R25 — tabela compacta de chaves, menu de ações e revelação de indisponíveis; round R24 — hotfix #87: RF-23 grava `baseURL` = `<pool>/api` no configure-opencode; round R20 — script de configuração do cliente a partir de conta existente; requisições simultâneas RF-20 a RF-22 e cota mensal da assinatura Kimi em revisões anteriores)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo de referência: descreve **como o produto é hoje**, derivado do código.
 > Fontes: `README.md`, `DECISIONS.md`, `ROADMAP.md`, `internal/`, `web/`, `migrations/`.
@@ -304,9 +304,9 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   semanal, `nextResetTime` em milissegundos, `data.level` = nome do plano);
   `api.kimi.com` → `GET https://api.kimi.com/coding/v1/usages` (resposta real
   híbrida: `usages.limit_5h`/`limit_7d` — sem `limit_month_total` nas contas
-  do pool — junto com o formato antigo `usage` + `limits[]`; só o `usages`
-  vira janela quando rende alguma, e o formato antigo é lido apenas quando
-  `usages` não rende nada). A chave vai só no
+  do pool — junto com o formato antigo `usage` + `limits[]`; as janelas novas
+  prevalecem por tipo e o formato antigo preenche somente os tipos ausentes,
+  sendo usado sozinho quando `usages` não rende nada). A chave vai só no
   header `Authorization: Bearer`, é zeroizada depois da leitura e é removida de
   qualquer mensagem de erro ecoada pelo provedor.
 - **Falhas classificadas** (`domain.QuotaErrorKind`, mesmos valores do rótulo

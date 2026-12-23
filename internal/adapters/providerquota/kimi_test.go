@@ -2,6 +2,7 @@ package providerquota
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -201,6 +202,39 @@ func TestParseKimi_FormatoAntigo(t *testing.T) {
 			}
 			if snap.Source != "kimi" {
 				t.Errorf("Source = %q, want kimi", snap.Source)
+			}
+			assertWindows(t, snap.Windows, c.wants)
+		})
+	}
+}
+
+func TestParseKimi_RespostaHibrida(t *testing.T) {
+	migratedWithLegacyWeekly := strings.Replace(kimiMigratedFixture, `"limits":`,
+		`"usage":{"limit":"100","used":"100","remaining":"0","resetTime":"2026-10-09T06:21:48.514003Z"},"limits":`, 1)
+	cases := []struct {
+		name  string
+		body  string
+		wants []wantWindow
+	}{
+		{"5h e mensal novos com usage semanal legado", migratedWithLegacyWeekly, []wantWindow{
+			{kind: domain.QuotaWindow5h, label: "5h", duration: 5 * time.Hour, pct: f(49.5422), reset: ts(time.Date(2026, 10, 8, 11, 50, 22, 0, time.UTC))},
+			{kind: domain.QuotaWindowMonthly, label: "mensal", pct: f(26.36), reset: ts(time.Date(2026, 10, 18, 0, 0, 0, 0, time.UTC))},
+			{kind: domain.QuotaWindowWeekly, label: "semanal", pct: f(100), reset: ts(time.Date(2026, 10, 9, 6, 21, 48, 514003000, time.UTC))},
+		}},
+		{"novo prevalece em duplicata e legado preenche semanal", `{
+			"usage":{"limit":"100","used":"100","resetTime":"2026-12-24T06:21:48.514003Z"},
+			"limits":[{"window":{"duration":5,"timeUnit":"TIME_UNIT_HOUR"},"detail":{"limit":"100","used":"10"}}],
+			"usages":{"limit_5h":{"used_ratio":0.75,"reset_time":"2026-12-23T12:00:00Z"}}
+		}`, []wantWindow{
+			{kind: domain.QuotaWindow5h, label: "5h", duration: 5 * time.Hour, pct: f(75), reset: ts(time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC))},
+			{kind: domain.QuotaWindowWeekly, label: "semanal", pct: f(100), reset: ts(time.Date(2026, 12, 24, 6, 21, 48, 514003000, time.UTC))},
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			snap, err := parseKimi(http.StatusOK, []byte(c.body))
+			if err != nil {
+				t.Fatalf("parseKimi: %v", err)
 			}
 			assertWindows(t, snap.Windows, c.wants)
 		})

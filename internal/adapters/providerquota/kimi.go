@@ -21,9 +21,9 @@ import (
 //     usages.limit_7d e usages.limit_month_total, cada um
 //     {used_ratio (0..1), reset_time}. O endpoint real devolve o `usages` JUNTO
 //     com o formato antigo (usage + limits[] repetem a 5h e a semanal de forma
-//     mais grosseira; nem todo plano tem limit_month_total): quando `usages` é
-//     um objeto com janela, o resto é ignorado. Se `usages` não render
-//     nenhuma janela, o formato antigo é tentado.
+//     mais grosseira; nem todo plano tem limit_month_total): janelas de
+//     `usages` prevalecem por tipo e o formato antigo preenche só os tipos
+//     ausentes. Se `usages` não render nenhuma janela, usa-se só o antigo.
 //   - antigo: usage {limit, used, remaining, resetTime} (janela semanal) e
 //     limits[] com window {duration, timeUnit} + detail {limit, used,
 //     remaining, resetTime}.
@@ -92,8 +92,8 @@ var kimiRatioSpecs = []kimiRatioSpec{
 //   - status 401/403 → auth_failed; qualquer outro ≠ 200 → provider_error;
 //   - corpo 200 com {"error": …} → auth_failed (credencial/permissão) ou
 //     provider_error, com a mensagem do provedor sanitizada;
-//   - formato novo quando `usages` rende alguma janela; senão o formato
-//     antigo (`usage` + `limits[]`);
+//   - janelas novas primeiro; o formato antigo (`usage` + `limits[]`) preenche
+//     os tipos ausentes, sem substituir nem duplicar janelas novas;
 //   - sem janela com payload vazio ({}, ou usage/limits/usages todos nulos
 //     ou vazios) → no_plan "resposta vazia do provedor";
 //   - sem janela com conteúdo que não se reconhece → malformed_response.
@@ -115,6 +115,18 @@ func parseKimi(status int, body []byte) (*domain.QuotaSnapshot, error) {
 	windows := kimiRatioWindows(root["usages"])
 	if len(windows) == 0 {
 		windows = kimiLegacyWindows(root)
+	} else {
+		seen := make(map[domain.QuotaWindowKind]struct{}, len(windows))
+		for _, window := range windows {
+			seen[window.Kind] = struct{}{}
+		}
+		for _, legacy := range kimiLegacyWindows(root) {
+			if _, exists := seen[legacy.Kind]; exists {
+				continue
+			}
+			windows = append(windows, legacy)
+			seen[legacy.Kind] = struct{}{}
+		}
 	}
 	if len(windows) == 0 {
 		if kimiEmptyUsage(root) {
