@@ -1,6 +1,6 @@
 # PRD — AI Provider Pool (documento vivo)
 
-> Criado em: 2026-08-13 · Última revisão: 2026-12-23 (round R27 — mesclagem das janelas Kimi nova e legada; round R26 — colunas fixas de cota 5h/semanal/mensal e ações OOB; round R25 — tabela compacta de chaves, menu de ações e revelação de indisponíveis; round R24 — hotfix #87: RF-23 grava `baseURL` = `<pool>/api` no configure-opencode; round R20 — script de configuração do cliente a partir de conta existente; requisições simultâneas RF-20 a RF-22 e cota mensal da assinatura Kimi em revisões anteriores)
+> Criado em: 2026-08-13 · Última revisão: 2026-12-23 (round R28 — reconciliação dos contadores Kimi zerados com a mesma janela legada; round R27 — mesclagem das janelas Kimi nova e legada; round R26 — colunas fixas de cota 5h/semanal/mensal e ações OOB; round R25 — tabela compacta de chaves, menu de ações e revelação de indisponíveis; round R24 — hotfix #87: RF-23 grava `baseURL` = `<pool>/api` no configure-opencode; round R20 — script de configuração do cliente a partir de conta existente; requisições simultâneas RF-20 a RF-22 e cota mensal da assinatura Kimi em revisões anteriores)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo de referência: descreve **como o produto é hoje**, derivado do código.
 > Fontes: `README.md`, `DECISIONS.md`, `ROADMAP.md`, `internal/`, `web/`, `migrations/`.
@@ -305,8 +305,14 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   `api.kimi.com` → `GET https://api.kimi.com/coding/v1/usages` (resposta real
   híbrida: `usages.limit_5h`/`limit_7d` — sem `limit_month_total` nas contas
   do pool — junto com o formato antigo `usage` + `limits[]`; as janelas novas
-  prevalecem por tipo e o formato antigo preenche somente os tipos ausentes,
-  sendo usado sozinho quando `usages` não rende nada). A chave vai só no
+  prevalecem por tipo, exceto 5h/semanal nova com percentual 0 e legado do mesmo
+  tipo com percentual positivo: se ambos os resets existirem e divergirem no
+  máximo 2 segundos, a janela legada é usada inteira; reset ausente ou divergente
+  mantém a nova, e mensal/outros nunca fazem essa troca. O formato antigo preenche
+  os demais tipos ausentes, mas uma semanal legada zerada não é acrescentada a um
+  plano novo sem semanal; se positiva, continua preenchendo. Quando `usages` não
+  rende nenhuma janela, o legado é usado sozinho e integralmente, inclusive zeros
+  e duplicatas). A chave vai só no
   header `Authorization: Bearer`, é zeroizada depois da leitura e é removida de
   qualquer mensagem de erro ecoada pelo provedor.
 - **Falhas classificadas** (`domain.QuotaErrorKind`, mesmos valores do rótulo

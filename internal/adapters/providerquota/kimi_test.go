@@ -229,6 +229,66 @@ func TestParseKimi_RespostaHibrida(t *testing.T) {
 			{kind: domain.QuotaWindow5h, label: "5h", duration: 5 * time.Hour, pct: f(75), reset: ts(time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC))},
 			{kind: domain.QuotaWindowWeekly, label: "semanal", pct: f(100), reset: ts(time.Date(2026, 12, 24, 6, 21, 48, 514003000, time.UTC))},
 		}},
+		{"5h novo zero usa legado positivo com reset um segundo depois", `{
+			"limits":[{"window":{"duration":5,"timeUnit":"TIME_UNIT_HOUR"},"detail":{"limit":"100","used":"88","resetTime":"2026-12-23T12:00:01Z"}}],
+			"usages":{"limit_5h":{"used_ratio":0,"reset_time":"2026-12-23T12:00:00Z"}}
+		}`, []wantWindow{
+			{kind: domain.QuotaWindow5h, label: "5h", duration: 5 * time.Hour, pct: f(88), reset: ts(time.Date(2026, 12, 23, 12, 0, 1, 0, time.UTC))},
+		}},
+		{"semanal novo zero usa usage legado positivo com reset equivalente", `{
+			"usage":{"limit":"100","used":"29","remaining":"85","resetTime":"2026-12-23T12:00:01Z"},
+			"usages":{"limit_7d":{"used_ratio":0,"reset_time":"2026-12-23T12:00:00Z"}}
+		}`, []wantWindow{
+			{kind: domain.QuotaWindowWeekly, label: "semanal", pct: f(29), reset: ts(time.Date(2026, 12, 23, 12, 0, 1, 0, time.UTC))},
+		}},
+		{"reset divergente mantém zero novo", `{
+			"limits":[{"window":{"duration":5,"timeUnit":"TIME_UNIT_HOUR"},"detail":{"limit":"100","used":"88","resetTime":"2026-12-23T12:00:03Z"}}],
+			"usages":{"limit_5h":{"used_ratio":0,"reset_time":"2026-12-23T12:00:00Z"}}
+		}`, []wantWindow{
+			{kind: domain.QuotaWindow5h, label: "5h", duration: 5 * time.Hour, pct: f(0), reset: ts(time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC))},
+		}},
+		{"reset novo ausente mantém zero novo", `{
+			"limits":[{"window":{"duration":5,"timeUnit":"TIME_UNIT_HOUR"},"detail":{"limit":"100","used":"88","resetTime":"2026-12-23T12:00:00Z"}}],
+			"usages":{"limit_5h":{"used_ratio":0,"reset_time":null}}
+		}`, []wantWindow{
+			{kind: domain.QuotaWindow5h, label: "5h", duration: 5 * time.Hour, pct: f(0)},
+		}},
+		{"reset legado ausente mantém zero novo", `{
+			"usage":{"limit":"100","used":"29","resetTime":null},
+			"usages":{"limit_7d":{"used_ratio":0,"reset_time":"2026-12-23T12:00:00Z"}}
+		}`, []wantWindow{
+			{kind: domain.QuotaWindowWeekly, label: "semanal", duration: 7 * 24 * time.Hour, pct: f(0), reset: ts(time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC))},
+		}},
+		{"plano novo não ganha semanal de placeholder legado zero", `{
+			"usage":{"limit":"100","used":"0","remaining":"100","resetTime":"2026-12-23T12:00:00Z"},
+			"usages":{
+				"limit_5h":{"used_ratio":0.1,"reset_time":"2026-12-23T12:00:00Z"},
+				"limit_month_total":{"used_ratio":0.2,"reset_time":"2027-01-01T00:00:00Z"}
+			}
+		}`, []wantWindow{
+			{kind: domain.QuotaWindow5h, label: "5h", duration: 5 * time.Hour, pct: f(10), reset: ts(time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC))},
+			{kind: domain.QuotaWindowMonthly, label: "mensal", pct: f(20), reset: ts(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))},
+		}},
+		{"placeholder semanal zero não bloqueia legado semanal positivo posterior", `{
+			"usage":{"limit":"100","used":"0","remaining":"100","resetTime":"2026-12-23T12:00:00Z"},
+			"limits":[{"window":{"duration":7,"timeUnit":"TIME_UNIT_DAY"},"detail":{"limit":"100","used":"35","resetTime":"2026-12-23T12:00:00Z"}}],
+			"usages":{"limit_5h":{"used_ratio":0.1,"reset_time":"2026-12-23T12:00:00Z"}}
+		}`, []wantWindow{
+			{kind: domain.QuotaWindow5h, label: "5h", duration: 5 * time.Hour, pct: f(10), reset: ts(time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC))},
+			{kind: domain.QuotaWindowWeekly, label: "semanal", duration: 7 * 24 * time.Hour, pct: f(35), reset: ts(time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC))},
+		}},
+		{"semanal novo e legado zerados preserva janela nova válida", `{
+			"usage":{"limit":"100","used":"0","remaining":"100","resetTime":"2026-12-23T12:00:00Z"},
+			"usages":{"limit_7d":{"used_ratio":0,"reset_time":"2026-12-23T12:00:00Z"}}
+		}`, []wantWindow{
+			{kind: domain.QuotaWindowWeekly, label: "semanal", duration: 7 * 24 * time.Hour, pct: f(0), reset: ts(time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC))},
+		}},
+		{"mensal novo zero nunca usa legado positivo", `{
+			"limits":[{"window":{"duration":30,"timeUnit":"TIME_UNIT_DAY"},"detail":{"limit":"100","used":"88","resetTime":"2026-12-23T12:00:00Z"}}],
+			"usages":{"limit_month_total":{"used_ratio":0,"reset_time":"2026-12-23T12:00:00Z"}}
+		}`, []wantWindow{
+			{kind: domain.QuotaWindowMonthly, label: "mensal", pct: f(0), reset: ts(time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC))},
+		}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
