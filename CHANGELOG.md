@@ -5,6 +5,16 @@ Todas as mudanças notáveis deste projeto estão documentadas neste arquivo.
 O formato segue o [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) e o projeto
 adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.2] - 2026-12-23
+
+### Fixed
+- **Percentuais zerados incorretamente pela API da Kimi** (#90): quando uma
+  janela nova de 5h/semanal informa zero, o contador legado da mesma janela é
+  positivo e os resets coincidem (tolerância de serialização de 2s), o painel usa
+  o contador legado. Resets divergentes não são misturados; plano novo sem
+  `limit_7d` não ganha semanal a partir de placeholder legado zerado. Zero real
+  continua sendo exibido quando a janela é válida
+
 ## [0.22.1] - 2026-12-23
 
 ### Fixed
