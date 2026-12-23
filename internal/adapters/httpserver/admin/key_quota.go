@@ -15,10 +15,9 @@ import (
 // =============================================================================
 // Cota real no painel de chaves (RF-14).
 //
-// Cada cartão da página de chaves carrega, sob demanda (HTMX, hx-trigger="load"),
-// um trecho de tela com a cota real lida na API de uso do provedor: janelas
-// (5h, semanal, mensal e as demais que o provedor informar), % usado, quando
-// renova, plano e horário da leitura. A lógica de leitura vive em
+// Cada linha da página de chaves tem um loader sob demanda (HTMX load + swap
+// none). Uma leitura devolve OOB para as colunas 5h/semanal/mensal, ações de
+// cota e retorno; demais janelas não são expostas nesse view-model. A lógica de leitura vive em
 // internal/quota; aqui ficam apenas a porta consumer-side, o handler HTTP e o
 // view-model do partial.
 //
@@ -39,9 +38,10 @@ type keyQuotaView struct {
 	ErrorTone  string // tom do erro: "" (neutro) | "warning" | "muted"
 	PlanLabel  string
 	Source     string // origem da fotografia ("zai" | "kimi"); porta a consulta de gifts
-	ReadAtText string // "HH:MM" no fuso local
-	Windows    []keyQuotaWindowView
-	Return     *keyReturnView // área OOB do cartão; nil mantém resposta antiga
+	ReadAtText string // "HH:MM" no fuso local; exibido somente no menu
+	Cells      []keyQuotaCellView
+	OutOfBand  bool
+	Return     *keyReturnView // área OOB da linha; nil mantém resposta antiga
 	// CSRFToken da sessão: alimenta o hx-headers do botão de gift reset
 	// (mutação HTMX). Vazio em respostas sem sessão (defensivo).
 	CSRFToken string
@@ -50,6 +50,20 @@ type keyQuotaView struct {
 	// GET — o carregamento comum não relata nada sobre gift.
 	GiftMessage     string
 	GiftMessageTone string // "success" | "error"
+}
+
+// keyQuotaCellView é uma das três colunas fixas. Window é nil quando o
+// provedor não informou aquela janela; ErrorText mantém ausência e falhas
+// acessíveis sem transformar o percentual em zero.
+type keyQuotaCellView struct {
+	KeyID     int64
+	Kind      domain.QuotaWindowKind
+	Label     string
+	Window    *keyQuotaWindowView
+	ErrorText string
+	ErrorTone string
+	Loading   bool
+	OutOfBand bool
 }
 
 // keyQuotaGiftView é o reset bancado disponível para uma janela, já com os
@@ -67,23 +81,25 @@ type keyQuotaWindowView struct {
 	UsedText   string                 // "42" / "12.5" (percentual, sem o sinal) — vazio se o provedor não informa
 	HasPct     bool                   // o provedor informa percentual: UsedPct/Band/BarPct são válidos
 	UsedPct    float64
-	Band       string // quotaBandNormal / quotaBandAttention / quotaBandCritical — "" sem percentual
-	BarPct     string // "42.5" — largura da barra (--pct) e aria-valuenow, limitada a 100
+	Band       string // quotaBandNormal / attention / high / critical — "" sem percentual
+	BarPct     string // percentual acessível, limitado a 100
 	Exhausted  bool   // UsedPct >= 100
 	DetailText string // "1.200 / 5.000 credits" — vazio sem valores absolutos
 	ResetAt    *time.Time
 	Gift       *keyQuotaGiftView // reset bancado disponível; nil = sem botão
 }
 
-// Faixas visuais da janela de cota (cor do número e da barra no cartão):
-// normal abaixo de 70% usado, atenção a partir de 70%, crítica a partir de
-// 95%. A partir de 100% a janela ganha o selo "esgotada".
+// Faixas visuais calculadas sobre o percentual já arredondado: normal <70,
+// atenção <85, alta <95 e crítica >=95. A partir de 100 a célula mostra a
+// renovação abaixo do percentual.
 const (
 	quotaBandNormal    = "normal"
 	quotaBandAttention = "attention"
+	quotaBandHigh      = "high"
 	quotaBandCritical  = "critical"
 
 	quotaBandAttentionPct = 70.0
+	quotaBandHighPct      = 85.0
 	quotaBandCriticalPct  = 95.0
 )
 
@@ -99,7 +115,7 @@ const (
 // admin; GET não exige CSRF). `?refresh=1` ignora a última leitura em memória
 // e força uma leitura nova no provedor.
 //
-// Devolve um fragmento HTML (sem layout) para o HTMX trocar dentro do cartão.
+// Devolve um fragmento HTML sem conteúdo principal, só alvos OOB da linha.
 // Por isso os erros são renderizados DENTRO do fragmento, com texto em PT-BR —
 // o envelope JSON de erro vale só para os endpoints JSON.
 func (a *App) handleAdminKeyQuota(w http.ResponseWriter, r *http.Request) {
@@ -135,13 +151,14 @@ func (a *App) handleAdminKeyQuota(w http.ResponseWriter, r *http.Request) {
 	}
 	vm.CSRFToken = sess.CSRFToken
 	// O serviço já registrou o desfecho desta leitura; a área OOB usa esse
-	// estado e o DisabledUntil atual para manter o topo do cartão coerente.
+	// estado e o DisabledUntil atual para manter a célula de retorno coerente.
 	a.attachKeyReturnOOB(r, &vm)
 	a.renderKeyQuota(w, vm)
 }
 
 // renderKeyQuota escreve o partial como fragmento HTML.
 func (a *App) renderKeyQuota(w http.ResponseWriter, vm keyQuotaView) {
+	prepareKeyQuotaOOB(&vm)
 	if err := a.renderer.renderPartial(w, "partials/key_quota.html", vm); err != nil {
 		http.Error(w, "render error", http.StatusInternalServerError)
 	}
@@ -227,32 +244,71 @@ func providerErrorText(err error) string {
 	return "erro do provedor: " + qe.Msg
 }
 
-// newKeyQuotaView monta o view-model a partir da fotografia da cota.
-func newKeyQuotaView(keyID int64, snap domain.QuotaSnapshot) keyQuotaView {
-	vm := keyQuotaView{
+// newKeyQuotaPageView monta os placeholders da página: três células fixas e o
+// bloco de ações, ambos substituídos por OOB após uma única leitura por chave.
+func newKeyQuotaPageView(keyID int64, csrfToken string) keyQuotaView {
+	return keyQuotaView{
 		KeyID:     keyID,
-		PlanLabel: snap.PlanLabel,
-		Source:    snap.Source,
+		CSRFToken: csrfToken,
+		Cells: []keyQuotaCellView{
+			{KeyID: keyID, Kind: domain.QuotaWindow5h, Label: "5h", Loading: true},
+			{KeyID: keyID, Kind: domain.QuotaWindowWeekly, Label: "Semanal", Loading: true},
+			{KeyID: keyID, Kind: domain.QuotaWindowMonthly, Label: "Mensal", Loading: true},
+		},
+	}
+}
+
+// newKeyQuotaView monta somente as janelas representadas pelas colunas fixas.
+// MCP Tools e demais janelas não chegam ao view-model nem ao HTML.
+func newKeyQuotaView(keyID int64, snap domain.QuotaSnapshot) keyQuotaView {
+	vm := newKeyQuotaPageView(keyID, "")
+	vm.PlanLabel = snap.PlanLabel
+	vm.Source = snap.Source
+	for i := range vm.Cells {
+		vm.Cells[i].Loading = false
 	}
 	if !snap.ReadAt.IsZero() {
 		vm.ReadAtText = snap.ReadAt.Local().Format("15:04")
 	}
-	for _, w := range snap.Windows {
-		vm.Windows = append(vm.Windows, newKeyQuotaWindowView(w))
+	cells := map[domain.QuotaWindowKind]int{
+		domain.QuotaWindow5h:      0,
+		domain.QuotaWindowWeekly:  1,
+		domain.QuotaWindowMonthly: 2,
 	}
-	if len(vm.Windows) == 0 {
-		// O leitor nunca devolve fotografia sem janela; se devolver, não há
-		// número algum para mostrar.
+	found := 0
+	for _, w := range snap.Windows {
+		index, ok := cells[w.Kind]
+		if !ok {
+			continue
+		}
+		window := newKeyQuotaWindowView(w)
+		vm.Cells[index].Window = &window
+		found++
+	}
+	if found == 0 {
 		vm.ErrorText = "o provedor não informou janelas de cota"
 	}
 	return vm
 }
 
+// prepareKeyQuotaOOB garante células fixas inclusive em falhas de gift sem
+// fotografia e marca todos os fragmentos devolvidos como atualizações OOB.
+func prepareKeyQuotaOOB(vm *keyQuotaView) {
+	if len(vm.Cells) != 3 {
+		vm.Cells = newKeyQuotaPageView(vm.KeyID, vm.CSRFToken).Cells
+	}
+	vm.OutOfBand = true
+	for i := range vm.Cells {
+		vm.Cells[i].OutOfBand = true
+		vm.Cells[i].Loading = false
+		vm.Cells[i].ErrorText = vm.ErrorText
+		vm.Cells[i].ErrorTone = vm.ErrorTone
+	}
+}
+
 // newKeyQuotaWindowView formata uma janela. O percentual é arredondado a uma
-// casa decimal e ÉSSE número alimenta o texto, a faixa, a barra e o
-// aria-valuenow — a tela nunca se contradiz ("70%" verde com "atenção a
-// partir de 70"). A largura da barra é limitada a 100% (provedores podem
-// informar mais de 100).
+// casa decimal e ÉSSE número alimenta texto, faixa e aria-valuenow — a tela
+// nunca se contradiz nos limites. O valor acessível é limitado a 100%.
 func newKeyQuotaWindowView(w domain.QuotaWindow) keyQuotaWindowView {
 	v := keyQuotaWindowView{
 		Label:      w.Label,
@@ -277,6 +333,8 @@ func quotaBand(pct float64) string {
 	switch {
 	case pct >= quotaBandCriticalPct:
 		return quotaBandCritical
+	case pct >= quotaBandHighPct:
+		return quotaBandHigh
 	case pct >= quotaBandAttentionPct:
 		return quotaBandAttention
 	default:

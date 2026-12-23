@@ -14,7 +14,7 @@ type keyReturnSource interface {
 	GetByID(ctx context.Context, orgID domain.OrganizationID, id domain.ID) (*domain.ProviderKey, error)
 }
 
-// keyReturnView é o view-model único da área de status/retorno do cartão,
+// keyReturnView é o view-model único da área de status/retorno da linha,
 // usado tanto na página completa quanto na substituição fora de banda (OOB).
 type keyReturnView struct {
 	ID            int64
@@ -27,7 +27,7 @@ type keyReturnView struct {
 	OutOfBand        bool
 }
 
-// keyMonthlyNoRenewal diz se o cartão deve avisar que não há como calcular o
+// keyMonthlyNoRenewal diz se a linha deve avisar que não há como calcular o
 // retorno da cota mensal da assinatura (#72): a chave está auto-desativada, a
 // última recusa foi mensal (dica gravada = marcador do domínio) e a data de
 // renovação do plano não está preenchida. A data persistida nessa chave é a

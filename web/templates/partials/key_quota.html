@@ -1,68 +1,67 @@
 {{/*
-  Partial: cota real da chave no provedor (RF-14).
-  Fragmento devolvido por GET /web/admin/keys/{id}/quota e trocado pelo HTMX
-  dentro de div#key-quota-{id} (hx-swap="innerHTML"). Textos vêm pré-formatados
-  do view-model (keyQuotaView); datas usam os helpers fmtTime/fmtTimeUntil.
-  Erros aparecem como texto claro — nunca como 0%.
-
-  Bloco .c-quota:
-    head    → rótulo "cota no provedor" + plano (título pequeno) | "lido HH:MM" + botão ↻
-    windows → uma linha compacta por janela: rótulo · barra decorativa curta
-              (largura = --pct, único estilo inline) · % usado (número
-              proeminente, role="meter") · créditos usados/total · "renova …"
-              · botão de gift reset (só quando o provedor informa um reset
-              bancado disponível; desabilitado com a janela fresca)
-    giftmsg → desfecho de um consumo de gift (POST do botão)
-    error   → texto do erro no tom do view-model (warning / muted / neutro)
+  Cota real por janela (RF-14/R26). GET, refresh individual/global e gift reset
+  devolvem SOMENTE atualizações OOB: três células fixas, ações de cota no menu e
+  retorno da chave. O loader da linha usa hx-swap="none"; nenhuma coluna faz sua
+  própria leitura. MCP Tools e demais janelas são filtradas no view-model.
 */}}
-{{define "partials/key_quota.html"}}<div class="c-quota{{if .ErrorText}} c-quota--error{{end}}">
-  <div class="c-quota__head">
-    <p class="c-quota__heading">
-      <span class="c-quota__title">cota no provedor</span>
-      {{if .PlanLabel}}<span class="c-quota__plan">{{.PlanLabel}}</span>{{end}}
-    </p>
-    <div class="c-quota__tools">
-      {{if .ReadAtText}}<span class="c-quota__readat">lido {{.ReadAtText}}</span>{{end}}
-      {{if gt .KeyID 0}}<button type="button" class="c-button c-button--ghost c-button--sm c-quota__refresh"
-              title="Ler a cota de novo no provedor" aria-label="Atualizar cota no provedor"
-              hx-get="/web/admin/keys/{{.KeyID}}/quota?refresh=1"
-              hx-target="#key-quota-{{.KeyID}}"
-              hx-swap="innerHTML">↻</button>{{end}}
-    </div>
-  </div>
-  {{if .ErrorText}}
-    <p class="c-quota__error{{if .ErrorTone}} c-quota__error--{{.ErrorTone}}{{end}}">{{if ne .ErrorTone "muted"}}<span aria-hidden="true">⚠</span> {{end}}{{.ErrorText}}</p>
-  {{else if .Windows}}
-    <ul class="c-quota__windows">
-      {{range $w := .Windows}}
-      <li class="c-quota__window{{if $w.HasPct}} c-quota__window--{{$w.Band}}{{end}}">
-        <span class="c-quota__label">{{$w.Label}}</span>
-        {{if $w.HasPct}}<span class="c-quota__meter" aria-hidden="true"><span class="c-quota__bar" style="--pct: {{$w.BarPct}}%"></span></span>{{end}}
-        <span class="c-quota__value">
-          {{if $w.HasPct}}
-            <span class="c-quota__pct" role="meter" aria-valuemin="0" aria-valuemax="100"
-                  aria-valuenow="{{$w.BarPct}}" aria-valuetext="{{$w.UsedText}}%"
-                  aria-label="Cota {{$w.Label}} usada">{{$w.UsedText}}%</span>
-            {{if $w.Exhausted}}<span class="c-status-badge c-status-badge--danger c-quota__badge">esgotada</span>{{end}}
-          {{else}}
-            <span class="c-quota__pct c-quota__pct--none">sem percentual</span>
-          {{end}}
-        </span>
-        {{if or $w.DetailText $w.ResetAt}}
-          <span class="c-quota__detail">{{if $w.DetailText}}<span>{{$w.DetailText}}</span>{{end}}{{if $w.ResetAt}}<span>{{if $w.DetailText}} · {{end}}renova {{fmtTimeUntil $w.ResetAt}} ({{fmtTime $w.ResetAt}})</span>{{end}}</span>
-        {{end}}
-        {{if $w.Gift}}<button type="button"
-                class="c-button c-button--ghost c-button--sm c-quota__gift{{if $w.Gift.Urgent}} c-quota__gift--urgent{{end}}"
-                {{if $w.Gift.Disabled}}disabled title="Janela ainda fresca — o gift é não-renovável; espere a janela encarecer"{{else}}title="Usar reset bancado: zera esta janela agora ({{$w.Gift.ExpireText}})"{{end}}
-                aria-label="Antecipar renovação da janela {{$w.Label}}{{if $w.Gift.Disabled}} (desabilitado: janela fresca){{end}}"
-                {{if not $w.Gift.Disabled}}hx-post="/api/web/admin/keys/{{$.KeyID}}/quota/gift-reset"
-                hx-vals='{"window": "{{$w.Kind}}"}'
-                hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
-                hx-target="#key-quota-{{$.KeyID}}"
-                hx-swap="innerHTML"{{end}}>🎁</button>{{end}}
-      </li>
+{{define "partials/key_quota_cell.html"}}
+  {{$reason := ""}}
+  {{if .ErrorText}}{{$reason = .ErrorText}}{{else if not .Window}}{{$reason = printf "cota %s não informada pelo provedor" .Label}}{{else if not .Window.HasPct}}{{$reason = printf "cota %s sem percentual informado" .Label}}{{end}}
+  <div class="c-quota-cell{{if and .Window .Window.HasPct}} c-quota-cell--{{.Window.Band}}{{end}}{{if .ErrorText}} c-quota-cell--error{{end}}"
+       id="key-quota-{{.KeyID}}-{{.Kind}}"{{if and .ErrorText .ErrorTone}} data-tone="{{.ErrorTone}}"{{end}}{{if .OutOfBand}} hx-swap-oob="true"{{end}}{{if and $reason (not .Loading)}} title="{{$reason}}"{{end}}>
+    {{if .Loading}}
+      <span class="c-quota-cell__pct c-quota-cell__pct--loading" role="status" aria-label="Lendo cota {{.Label}}">…</span>
+    {{else if and .Window .Window.HasPct}}
+      <span class="c-quota-cell__pct" role="meter" aria-valuemin="0" aria-valuemax="100"
+            aria-valuenow="{{.Window.BarPct}}" aria-valuetext="{{.Window.UsedText}}%"
+            aria-label="Cota {{.Label}} usada">{{.Window.UsedText}}%</span>
+      {{if and .Window.Exhausted .Window.ResetAt}}
+        <time class="c-quota-cell__reset" datetime="{{.Window.ResetAt.UTC.Format "2006-01-02T15:04:05Z"}}">renova {{fmtTime .Window.ResetAt}}</time>
       {{end}}
-    </ul>
-  {{end}}
-  {{if .GiftMessage}}<p class="c-quota__giftmsg{{if .GiftMessageTone}} c-quota__giftmsg--{{.GiftMessageTone}}{{end}}">{{.GiftMessage}}</p>{{end}}
-</div>{{if .Return}}{{template "partials/key_return.html" .Return}}{{end}}{{end}}
+    {{else}}
+      <span class="c-quota-cell__pct c-quota-cell__pct--none" role="img" aria-label="{{$reason}}">—</span>
+      {{if and .ErrorText (ne .ErrorTone "muted")}}<span class="c-quota-cell__error-mark" aria-hidden="true">⚠</span>{{end}}
+    {{end}}
+  </div>
+{{end}}
+
+{{define "partials/key_quota_actions.html"}}
+  {{$view := .}}
+  <div class="c-key-actions__quota" id="key-quota-actions-{{.KeyID}}"{{if .OutOfBand}} hx-swap-oob="true"{{end}}>
+    {{if gt .KeyID 0}}
+      <button type="button" class="c-key-actions__item"
+              hx-get="/web/admin/keys/{{.KeyID}}/quota?refresh=1" hx-swap="none">
+        Ler cota novamente
+      </button>
+    {{end}}
+    {{if or .PlanLabel .ReadAtText}}
+      <p class="c-key-actions__quota-meta">{{.PlanLabel}}{{if and .PlanLabel .ReadAtText}} · {{end}}{{if .ReadAtText}}lido {{.ReadAtText}}{{end}}</p>
+    {{end}}
+    {{if .ErrorText}}<p class="c-key-actions__quota-error">{{.ErrorText}}</p>{{end}}
+    {{range $cell := .Cells}}
+      {{if $cell.Window}}{{if $cell.Window.Gift}}
+        <button type="button"
+                class="c-key-actions__item c-key-actions__quota-gift{{if $cell.Window.Gift.Urgent}} c-key-actions__quota-gift--urgent{{end}}"
+                {{if $cell.Window.Gift.Disabled}}
+                  disabled title="Janela ainda fresca — o reset é não-renovável; espere a janela encarecer · {{$cell.Window.Gift.ExpireText}}"
+                {{else}}
+                  title="Zera esta janela agora · {{$cell.Window.Gift.ExpireText}}"
+                  hx-post="/api/web/admin/keys/{{$view.KeyID}}/quota/gift-reset"
+                  hx-vals='{"window": "{{$cell.Kind}}"}'
+                  hx-headers='{"X-CSRF-Token": "{{$view.CSRFToken}}"}'
+                  hx-swap="none"
+                {{end}}
+                aria-label="Reset bancado {{if eq $cell.Kind "weekly"}}semanal{{else}}5h{{end}}{{if $cell.Window.Gift.Disabled}} (desabilitado: janela fresca){{end}}">
+          Reset bancado {{if eq $cell.Kind "weekly"}}semanal{{else}}5h{{end}}
+        </button>
+      {{end}}{{end}}
+    {{end}}
+    {{if .GiftMessage}}<p class="c-quota__giftmsg{{if .GiftMessageTone}} c-quota__giftmsg--{{.GiftMessageTone}}{{end}}" role="status">{{.GiftMessage}}</p>{{end}}
+  </div>
+{{end}}
+
+{{define "partials/key_quota.html"}}
+  {{range .Cells}}{{template "partials/key_quota_cell.html" .}}{{end}}
+  {{template "partials/key_quota_actions.html" .}}
+  {{if .Return}}{{template "partials/key_return.html" .Return}}{{end}}
+{{end}}

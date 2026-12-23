@@ -1,6 +1,6 @@
 # PRD — AI Provider Pool (documento vivo)
 
-> Criado em: 2026-08-13 · Última revisão: 2026-12-22 (round R25 — tabela compacta de chaves, menu de ações e revelação de indisponíveis; round R24 — hotfix #87: RF-23 grava `baseURL` = `<pool>/api` no configure-opencode; round R20 — script de configuração do cliente a partir de conta existente; requisições simultâneas RF-20 a RF-22 e cota mensal da assinatura Kimi em revisões anteriores)
+> Criado em: 2026-08-13 · Última revisão: 2026-12-23 (round R26 — colunas fixas de cota 5h/semanal/mensal e ações OOB; round R25 — tabela compacta de chaves, menu de ações e revelação de indisponíveis; round R24 — hotfix #87: RF-23 grava `baseURL` = `<pool>/api` no configure-opencode; round R20 — script de configuração do cliente a partir de conta existente; requisições simultâneas RF-20 a RF-22 e cota mensal da assinatura Kimi em revisões anteriores)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo de referência: descreve **como o produto é hoje**, derivado do código.
 > Fontes: `README.md`, `DECISIONS.md`, `ROADMAP.md`, `internal/`, `web/`, `migrations/`.
@@ -130,9 +130,9 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   vaga"** por chave, RF-21 + menu **"Ações"** com "Desativar" também em chave
   auto-desativada, RF-22 + force enable/disable + motivo **"cota mensal da assinatura
   esgotada"** com a data de renovação do plano e aviso "⚠ sem data de renovação
-  do plano" quando falta a âncora (#72) + o bloco **"cota no provedor"** por chave, com
-  barras de medição, faixas de cor e motivo em PT-BR, carregado sob demanda —
-  RF-14), tokens, meus tokens, meu uso, auditoria.
+  do plano" quando falta a âncora (#72) + colunas fixas de cota **5h**, **Semanal**
+  e **Mensal** por chave, com percentuais, quatro faixas de cor e motivo acessível,
+  carregadas por uma única leitura sob demanda — RF-14), tokens, meus tokens, meu uso, auditoria.
 - **Visualização de chaves:** a tabela omite inicialmente chaves `manual_disabled`
   e `auto_disabled` por `no_plan`; o controle **"Mostrar indisponíveis (N)"**
   revela essas linhas sem excluir registros nem alterar seu estado. Chaves
@@ -319,17 +319,19 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   "…coding plan"), a chave autentica, não há cota para ler: é a única classe que
   desativa a chave (RF-18), não resposta malformada. Formato desconhecido é erro
   explícito, nunca zero.
-- **Painel:** cada linha da tabela de chaves carrega, sob demanda (HTMX
-  `hx-trigger="load"`), o bloco **"cota no provedor"** (`partials/key_quota.html`)
-  por `GET /web/admin/keys/{id}/quota` (sessão + papel admin, grupo de páginas);
-  `?refresh=1` ignora a última leitura em memória. O bloco traz cabeçalho
-  (plano, "lido HH:MM", botão ↻) e **uma linha compacta por janela**: rótulo,
-  barra de medição curta (até 12 rem) com faixa de cor (normal < 70%; atenção
-  ≥ 70%; crítica ≥ 95%), percentual arredondado a uma casa em destaque
-  (`role="meter"`), selo "esgotada" a partir de 100% e valores usado/total +
-  "renova …". Erros aparecem como texto claro com tom visual (`warning` quando
-  pede ação — autenticação recusada ou erro do provedor; `muted` quando não há
-  o que fazer — provedor sem leitura):
+- **Painel:** cada linha tem UM loader sob demanda (HTMX `hx-trigger="load"`,
+  `hx-swap="none"`) para `GET /web/admin/keys/{id}/quota` (sessão + papel admin,
+  grupo de páginas); `?refresh=1` ignora a última leitura em memória. Uma leitura
+  atualiza por OOB as células fixas `key-quota-{id}-5h`, `-weekly`, `-monthly`,
+  as ações de cota no menu e o retorno. Cada célula mostra somente o percentual
+  arredondado a uma casa (`role="meter"`), sem barra, créditos, plano ou horário:
+  verde <70%, amarelo ≥70% e <85%, laranja ≥85% e <95%, vermelho ≥95%. A faixa usa
+  o número ARREDONDADO. A partir de 100%, a renovação aparece abaixo do percentual.
+  Ausência de percentual ou de janela mostra `—`, nunca 0%, com motivo em
+  `title`/`aria-label`; MCP Tools e janelas `other` não entram no view-model nem no
+  HTML. Erros aparecem de forma acessível nas três células e no menu, com tom
+  (`warning` quando pede ação — autenticação recusada ou erro do provedor; `muted`
+  quando não há o que fazer — provedor sem leitura):
   "sem leitura de cota para este provedor", "autenticação recusada pelo
   provedor", "resposta do provedor não reconhecida", "falha de rede", "sem plano
   de código ativo no provedor" (RF-18) e, no erro do provedor,
@@ -338,11 +340,12 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   Sem DB, o fragmento diz "leitura de cota não configurada".
 - **Antecipar renovação (gift reset, Z.ai):** quando a leitura de uso é da Z.ai
   e há reset bancado disponível para a janela 5h ou semanal (endpoint
-  `customer-package-reset/list` do provedor), o bloco mostra um botão 🎁 por
-  janela que consome o gift (`POST /api/web/admin/keys/{id}/quota/gift-reset`,
-  sessão + CSRF + papel admin) e zera a janela na hora, antecipando a renovação
-  natural — o desfecho (sucesso ou falha) vai renderizado dentro do fragmento,
-  com a cota relida. A escolha do registro é do SERVIDOR (o gift mais próximo
+  `customer-package-reset/list` do provedor), o menu **"Ações"** mostra **"Reset
+  bancado 5h"** ou **"Reset bancado semanal"**, que consome o gift
+  (`POST /api/web/admin/keys/{id}/quota/gift-reset`, sessão + CSRF + papel admin,
+  `hx-swap="none"`) e zera a janela na hora, antecipando a renovação natural — o
+  desfecho vai no menu e a resposta OOB relê as três colunas, o retorno e as ações.
+  A escolha do registro é do SERVIDOR (o gift mais próximo
   de expirar entre os disponíveis; a UI nunca manda `recordId`). O botão fica
   desabilitado com a janela fresca (folga ≥ 95% — o gift é não-renovável e
   expira) e ganha tom de urgência quando expira em menos de 1 h. Após o consumo,
@@ -350,14 +353,15 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   esgotada, ela é reativada pela mesma guarda da reativação manual (`no_plan`
   recusa); o consumo é auditado (`provider_key.gift_reset_use`). Provedores sem
   reset bancado (Kimi) não mostram o botão nem consultam a listagem.
-- **Linha de chave (RF-14/#60/R25):** a identificação e o uso ficam em colunas
+- **Linha de chave (RF-14/#60/R25–R26):** a identificação e o uso ficam em colunas
   compactas; a célula de estado apresenta o selo e, para `auto_disabled`, a
   data de retorno ("↻ volta …", "↻ reativação pendente", ou "sem data de
   reativação agendada"), além do motivo em PT-BR (`keyDisabledReasonLabel`:
   "cota do plano esgotada", "sem plano de código ativo", "autenticação
   recusada", "desativada manualmente"…). As operações ficam no menu **"Ações"**.
-  O botão **"Atualizar cotas"** relê a cota de todas as chaves
-  (`?refresh=1`, sem testar conexões); **"Testar todas"** grava uma flag
+  O item **"Ler cota novamente"** relê uma chave sem reload; o botão global
+  **"Atualizar cotas"** relê todas (`?refresh=1`, sem testar conexões) usando os
+  loaders permanentes; **"Testar todas"** grava uma flag
   (`sessionStorage`) que faz a página recarregar já com a cota nova de cada
   chave. A **legenda de estados** ("Estados:" com os selos Ativa / Manual /
   Auto-desativada e as explicações) usa apresentação compacta e quebrável

@@ -180,8 +180,11 @@ func TestKeyQuotaRoute_SemOutcomeViewNaoEmiteOOB(t *testing.T) {
 	h := newKeyQuotaTestApp(t, domain.RoleAdmin, &fakeKeyQuotaService{snap: sampleSnapshot()})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, newAdminGetRequest("/web/admin/keys/7/quota"))
-	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "key-return-") || strings.Contains(rec.Body.String(), "hx-swap-oob") {
-		t.Errorf("sem outcome view a resposta deveria ser só cota; status=%d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "key-return-") {
+		t.Errorf("sem outcome view não deveria anexar retorno; status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `id="key-quota-7-5h"`) || !strings.Contains(rec.Body.String(), "hx-swap-oob") {
+		t.Errorf("células e ações deveriam continuar OOB: %s", rec.Body.String())
 	}
 }
 

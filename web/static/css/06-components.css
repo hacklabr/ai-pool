@@ -370,11 +370,11 @@
   white-space: nowrap;
   border: 0;
 }
-.c-key-table__col-key { width: 19%; }
+.c-key-table__col-key { width: 23%; }
 .c-key-table__col-status { width: 20%; }
 .c-key-table__col-usage { width: 20%; }
-.c-key-table__col-quota { width: 30%; }
-.c-key-table__col-actions { width: 11%; }
+.c-key-table__col-quota { width: 9%; }
+.c-key-table__col-actions { width: 10%; }
 .c-key-table th,
 .c-key-table td {
   min-width: 0;
@@ -563,6 +563,9 @@
   .c-key-table .c-key-row > td:first-child { border-radius: var(--card-radius) var(--card-radius) 0 0; }
   .c-key-table .c-key-row__status,
   .c-key-table .c-key-row__return { align-items: flex-start; text-align: left; }
+  .c-key-table .c-key-row__quota-cell { text-align: left; }
+  .c-key-table .c-quota-cell { align-items: flex-start; justify-content: flex-start; }
+  .c-key-table .c-quota-cell__reset { text-align: left; }
   .c-key-actions { justify-self: start; }
   .c-key-actions__trigger,
   .c-key-actions__item { min-height: 2.75rem; }
@@ -612,269 +615,76 @@
   word-break: break-all;
 }
 
-/* === c-quota (cota real no provedor — bloco do cartão de chave) ========= */
-/* Fragmento trocado pelo HTMX dentro de div#key-quota-{id}. Textos vêm
- * pré-formatados do view-model; a faixa da janela (--normal / --attention /
- * --critical, pelo % usado) é um modifier que colore o número e a barra. A
- * largura da barra é a custom property --pct (0..100%) — único estilo inline.
- *
- * Estados sem dados (--loading, --error) dispensam o painel: só o rótulo e a
- * linha de texto, para não pesar o cartão. */
-.c-quota {
+/* === c-quota-cell (colunas fixas de cota — R26) ======================== */
+.c-key-row__quota-loader { display: none; }
+.c-key-table thead th:nth-child(4),
+.c-key-table thead th:nth-child(5),
+.c-key-table thead th:nth-child(6) {
+  padding-inline: var(--spacing-1);
+  text-align: center;
+}
+.c-key-table .c-key-row__quota-cell {
+  padding-inline: var(--spacing-1);
+  text-align: center;
+  vertical-align: middle;
+}
+.c-quota-cell {
+  position: relative;
   display: flex;
   flex-direction: column;
-  gap: var(--spacing-2);
-  padding: var(--spacing-3) var(--spacing-4);
-  background-color: var(--color-surface);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  transition: opacity var(--transition-fast);
-}
-
-.c-quota--loading,
-.c-quota--error {
-  background-color: transparent;
-  border-color: transparent;
-}
-
-/* Durante uma releitura (htmx.ajax com source = o contêiner #key-quota-{id})
- * o HTMX marca o contêiner com .htmx-request: o bloco escurece até a troca. */
-.htmx-request > .c-quota { opacity: 0.6; }
-
-.c-quota__head {
-  display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--spacing-2) var(--spacing-3);
-}
-
-.c-quota__heading {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--spacing-1) var(--spacing-2);
-  min-width: 0;
-  line-height: var(--line-height-normal);
-}
-
-.c-quota__title {
-  font-size: var(--font-size-xs);
-  font-weight: var(--font-weight-medium);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
+  justify-content: center;
+  min-height: 2rem;
   color: var(--color-text-muted);
 }
-
-/* Plano do provedor: título pequeno do bloco. */
-.c-quota__plan {
-  font-size: var(--font-size-sm);
+.c-quota-cell__pct {
+  color: inherit;
+  font-size: 1.375rem;
   font-weight: var(--font-weight-semibold);
-  color: var(--color-text);
-}
-
-.c-quota__tools {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-2);
-  margin-left: auto;
-}
-
-.c-quota__readat {
-  font-size: var(--font-size-xs);
-  color: var(--color-text-muted);
-  white-space: nowrap;
-}
-
-/* Botão só com o glifo ↻: alvo de pelo menos 24px de toque. */
-.c-quota__refresh {
-  --button-padding-x: var(--spacing-2);
-  min-width: 1.5rem;
-  min-height: 1.5rem;
-  line-height: 1;
-}
-
-.c-quota__loading,
-.c-quota__error {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-2);
-  min-height: 1.25rem;
-  font-size: var(--font-size-sm);
-  color: var(--color-text);
-}
-
-.c-quota__loading { color: var(--color-text-muted); }
-.c-quota__error--muted { color: var(--color-text-muted); }
-.c-quota__error--warning { color: var(--color-warning-text); font-weight: var(--font-weight-medium); }
-
-.c-quota__spinner {
-  flex-shrink: 0;
-  width: 1rem;
-  height: 1rem;
-  border-radius: var(--radius-full);
-  border: 2px solid var(--color-border-strong);
-  border-top-color: var(--color-text-muted);
-  animation: c-quota-spin 0.8s linear infinite;
-}
-
-@keyframes c-quota-spin {
-  to { transform: rotate(360deg); }
-}
-
-.c-quota__windows {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-2);
-}
-
-/* Uma linha compacta por janela: rótulo · medidor curto · número · detalhe.
- * O medidor pode encolher; o detalhe ocupa o restante e só migra para a linha
- * seguinte quando o seu mínimo não couber. */
-.c-quota__window {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--spacing-1) var(--spacing-3);
-}
-
-.c-quota__label {
-  flex: 0 0 auto;
-  min-width: 5rem;
-  font-size: var(--font-size-sm);
-  line-height: var(--line-height-normal);
-  color: var(--color-text-muted);
-  white-space: nowrap;
-}
-
-.c-quota__value {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--spacing-2);
-}
-
-/* O número é o destaque da linha — e é ele que expõe role="meter". */
-.c-quota__pct {
-  font-size: var(--font-size-lg);
-  font-weight: var(--font-weight-semibold);
-  line-height: var(--line-height-tight);
   font-variant-numeric: tabular-nums;
+  line-height: var(--line-height-tight);
   white-space: nowrap;
-  color: var(--color-text);
 }
-
-.c-quota__pct--none {
-  font-size: var(--font-size-xs);
+.c-quota-cell__pct--loading,
+.c-quota-cell__pct--none { color: var(--color-text-muted); font-weight: var(--font-weight-medium); }
+.c-quota-cell--normal { color: var(--color-success-text); }
+.c-quota-cell--attention { color: var(--color-warning-text); }
+.c-quota-cell--high { color: var(--color-orange-600); }
+.c-quota-cell--critical { color: var(--color-danger-text); }
+.c-quota-cell__reset {
+  margin-top: var(--spacing-1);
+  color: var(--color-danger-text);
+  font-size: 0.6875rem;
   font-weight: var(--font-weight-normal);
-  color: var(--color-text-muted);
+  line-height: 1.25;
+  overflow-wrap: normal;
+}
+.c-quota-cell__error-mark {
+  position: absolute;
+  top: 0;
+  right: 0;
+  color: var(--color-warning-text);
+  font-size: 0.625rem;
 }
 
-/* Barra decorativa curta: 12rem no máximo, sem esticar com o cartão; pode
- * encolher até 4rem quando a largura for apertada. O valor acessível está no
- * número ao lado. */
-.c-quota__meter {
-  display: block;
-  flex: 0 1 12rem;
-  width: 12rem;
-  min-width: 4rem;
-  max-width: 12rem;
-  height: var(--spacing-1);
-  border-radius: var(--radius-full);
-  background-color: var(--color-surface-hover);
-  overflow: hidden;
-}
-
-.c-quota__bar {
-  display: block;
-  width: var(--pct, 0%);
-  height: 100%;
-  border-radius: inherit;
-}
-
-.c-quota__detail {
-  flex: 1 1 10rem;
-  min-width: 8rem;
+/* Ações de cota vivem no disclosure e são substituídas junto com as células. */
+.c-key-actions__quota-meta,
+.c-key-actions__quota-error,
+.c-quota__giftmsg {
+  margin: 0;
+  padding: var(--spacing-1) var(--spacing-3) var(--spacing-2);
   font-size: var(--font-size-xs);
   line-height: var(--line-height-normal);
-  color: var(--color-text-muted);
   overflow-wrap: anywhere;
 }
-
-/* Faixas pelo % usado: número em tom de texto (contraste AA sobre a
- * superfície), barra no tom cheio do token semântico. */
-.c-quota__window--normal .c-quota__pct { color: var(--color-success-text); }
-.c-quota__window--normal .c-quota__bar { background-color: var(--color-success); }
-.c-quota__window--attention .c-quota__pct { color: var(--color-warning-text); }
-.c-quota__window--attention .c-quota__bar { background-color: var(--color-warning); }
-.c-quota__window--critical .c-quota__pct { color: var(--color-danger-text); }
-.c-quota__window--critical .c-quota__bar { background-color: var(--color-danger); }
-
-/* Botão de gift reset (reset bancado da Z.ai): glifo só, mesmo formato do ↻.
- * Tom padrão verde (há um gift disponível e a janela o pode usar); expirando
- * em menos de uma hora (--urgent) vira âmbar — o gift está queimando. */
-.c-quota__gift {
-  --button-padding-x: var(--spacing-2);
-  min-width: 1.5rem;
-  min-height: 1.5rem;
-  line-height: 1;
-  color: var(--color-success-text);
-}
-.c-quota__gift:hover:not(:disabled) {
-  background-color: var(--color-success-bg);
-  color: var(--color-success-text);
-}
-.c-quota__gift--urgent { color: var(--color-warning-text); }
-.c-quota__gift--urgent:hover:not(:disabled) {
-  background-color: var(--color-warning-bg);
-  color: var(--color-warning-text);
-}
-.c-quota__gift:disabled { cursor: not-allowed; opacity: 0.45; }
-
-/* Desfecho de um consumo de gift (POST do botão): uma linha após a lista de
- * janelas, verde no sucesso e vermelho na falha — o tom "muted" (serviço não
- * configurado) usa o cinza neutro. */
-.c-quota__giftmsg {
-  font-size: var(--font-size-sm);
-  line-height: var(--line-height-normal);
-  color: var(--color-success-text);
-}
+.c-key-actions__quota-meta { color: var(--color-text-muted); }
+.c-key-actions__quota-error { color: var(--color-warning-text); }
+.c-key-actions__quota-gift { color: var(--color-success-text); }
+.c-key-actions__quota-gift--urgent { color: var(--color-warning-text); }
+.c-key-actions__quota-gift:disabled { cursor: not-allowed; opacity: 0.5; }
+.c-quota__giftmsg { color: var(--color-success-text); }
 .c-quota__giftmsg--error { color: var(--color-danger-text); }
 .c-quota__giftmsg--muted { color: var(--color-text-muted); }
-
-/* Selo "esgotada": o mesmo pill do c-status-badge, com o texto no tom AA. */
-.c-quota__badge { color: var(--color-danger-text); }
-
-/* Na célula da tabela, a cota dispensa um segundo painel. Cada janela usa uma
- * grade estável para alinhar rótulo, barra, percentual e gift entre as chaves. */
-.c-key-table .c-quota {
-  gap: var(--spacing-1);
-  padding: 0;
-  background: transparent;
-  border: 0;
-  border-radius: 0;
-}
-.c-key-table .c-quota__head { justify-content: flex-start; gap: var(--spacing-1) var(--spacing-2); }
-.c-key-table .c-quota__title { display: none; }
-.c-key-table .c-quota__plan { font-size: var(--font-size-xs); }
-.c-key-table .c-quota__tools { gap: var(--spacing-1); margin-left: 0; }
-.c-key-table .c-quota__readat { font-size: var(--font-size-xs); }
-.c-key-table .c-quota__loading,
-.c-key-table .c-quota__error { min-height: 1.5rem; font-size: var(--font-size-xs); line-height: var(--line-height-normal); }
-.c-key-table .c-quota__windows { gap: var(--spacing-2); }
-.c-key-table .c-quota__window {
-  display: grid;
-  grid-template-columns: minmax(3.25rem, auto) minmax(2.5rem, 1fr) auto auto;
-  align-items: center;
-  gap: var(--spacing-1) var(--spacing-2);
-}
-.c-key-table .c-quota__label { min-width: 0; font-size: var(--font-size-xs); }
-.c-key-table .c-quota__meter { width: 100%; min-width: 2.5rem; max-width: 7rem; }
-.c-key-table .c-quota__value { gap: var(--spacing-1); }
-.c-key-table .c-quota__pct { font-size: var(--font-size-sm); }
-.c-key-table .c-quota__pct--none { font-size: var(--font-size-xs); white-space: normal; }
-.c-key-table .c-quota__detail { grid-column: 1 / -1; min-width: 0; font-size: var(--font-size-xs); }
-.c-key-table .c-quota__giftmsg { font-size: var(--font-size-xs); }
 
 /* === c-topbar ============================================================ */
 .c-topbar {

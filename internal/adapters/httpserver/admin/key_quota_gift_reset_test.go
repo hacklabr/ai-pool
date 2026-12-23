@@ -128,6 +128,9 @@ func TestGiftReset_GET_BotaoPorJanela(t *testing.T) {
 	if !strings.Contains(body, `"window": "weekly"`) {
 		t.Errorf("botão sem a janela no hx-vals: %s", body)
 	}
+	if !strings.Contains(body, `hx-swap="none"`) || !strings.Contains(body, `id="key-quota-actions-7"`) {
+		t.Errorf("gift deveria atualizar as ações por OOB sem conteúdo principal: %s", body)
+	}
 	if strings.Contains(body, `"window": "5h"`) {
 		t.Errorf("janela 5h sem gift não deve ter botão: %s", body)
 	}
@@ -147,7 +150,7 @@ func TestGiftReset_GET_JanelaFrescaDesabilitada(t *testing.T) {
 	h := a.Handler()
 
 	body := getQuotaFragment(h, 7).Body.String()
-	if !strings.Contains(body, "c-quota__gift") || !strings.Contains(body, "disabled") {
+	if !strings.Contains(body, "c-key-actions__quota-gift") || !strings.Contains(body, "disabled") {
 		t.Errorf("janela fresca deve renderizar botão desabilitado: %s", body)
 	}
 	if strings.Contains(body, "hx-post") {
@@ -166,7 +169,7 @@ func TestGiftReset_GET_UrgenteEGiftExpirando(t *testing.T) {
 	h := a.Handler()
 
 	body := getQuotaFragment(h, 7).Body.String()
-	if !strings.Contains(body, "c-quota__gift--urgent") {
+	if !strings.Contains(body, "c-key-actions__quota-gift--urgent") {
 		t.Errorf("gift expirando deve ganhar urgência: %s", body)
 	}
 }
@@ -179,7 +182,7 @@ func TestGiftReset_GET_SemServicoSemBotao(t *testing.T) {
 	h := a.Handler()
 
 	body := getQuotaFragment(h, 7).Body.String()
-	if strings.Contains(body, "c-quota__gift") {
+	if strings.Contains(body, "c-key-actions__quota-gift") {
 		t.Errorf("sem serviço não deve haver botão de gift: %s", body)
 	}
 }
@@ -200,7 +203,7 @@ func TestGiftReset_GET_KimiNaoConsultaGift(t *testing.T) {
 	if gift.listCalls != 0 {
 		t.Errorf("kimi não deve consultar gifts: %d chamadas", gift.listCalls)
 	}
-	if strings.Contains(body, "c-quota__gift") {
+	if strings.Contains(body, "c-key-actions__quota-gift") {
 		t.Errorf("kimi não deve ter botão de gift: %s", body)
 	}
 }
@@ -227,6 +230,11 @@ func TestGiftReset_POST_ReativaChave(t *testing.T) {
 	}
 	if !strings.Contains(body, "c-quota__giftmsg--success") {
 		t.Errorf("desfecho deve ter tom de sucesso: %s", body)
+	}
+	for _, id := range []string{"key-quota-7-5h", "key-quota-7-weekly", "key-quota-7-monthly", "key-quota-actions-7"} {
+		if strings.Count(body, `id="`+id+`"`) != 1 || !strings.Contains(body, "hx-swap-oob") {
+			t.Errorf("gift deveria atualizar %s por OOB: %s", id, body)
+		}
 	}
 	if store.reactivations != 1 || store.reactKeyID != 7 {
 		t.Errorf("reativação não aplicada: %+v", store)

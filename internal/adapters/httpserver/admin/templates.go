@@ -287,6 +287,7 @@ func templateFuncMap() template.FuncMap {
 				return status
 			}
 		},
+		"keyQuotaPageView": newKeyQuotaPageView,
 		// keyDisabledReasonLabel traduz o motivo da desativação (disabled_reason
 		// cru do DB) para o painel. Aceita *string, string, nil e o tipo do
 		// domínio — o cartão de chave traz *string.

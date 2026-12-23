@@ -171,7 +171,7 @@ type keyListItem struct {
 	Saturated bool      `json:"saturated,omitempty"`
 	Waiters   int       `json:"waiters,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
-	// Occupancy é o texto do rodapé do cartão ("2 em curso · 1 na fila"),
+	// Occupancy é o texto da célula de estado ("2 em curso · 1 na fila"),
 	// montado a partir dos campos acima; vazio quando nada em curso.
 	Occupancy string `json:"-"`
 	// Campos somente da página: o desfecho no_plan, o aviso da cota mensal sem
@@ -180,7 +180,7 @@ type keyListItem struct {
 	NoPlan bool `json:"-"`
 	// MonthlyNoRenewal (#72): a última recusa foi a cota mensal da assinatura
 	// e a chave não tem data de renovação do plano — a data de retorno exibida
-	// é a provisória de sempre, e o cartão avisa que não há como calcular a
+	// é a provisória de sempre, e a linha avisa que não há como calcular a
 	// renovação mensal. Computado no servidor (keyMonthlyNoRenewal).
 	MonthlyNoRenewal bool          `json:"-"`
 	Return           keyReturnView `json:"-"`

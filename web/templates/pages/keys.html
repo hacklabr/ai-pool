@@ -56,6 +56,8 @@
           <col class="c-key-table__col-status">
           <col class="c-key-table__col-usage">
           <col class="c-key-table__col-quota">
+          <col class="c-key-table__col-quota">
+          <col class="c-key-table__col-quota">
           <col class="c-key-table__col-actions">
         </colgroup>
         <thead>
@@ -63,7 +65,9 @@
             <th scope="col">Chave</th>
             <th scope="col">Estado</th>
             <th scope="col">Uso (7d)</th>
-            <th scope="col">Cota no provedor</th>
+            <th scope="col">5h</th>
+            <th scope="col">Semanal</th>
+            <th scope="col">Mensal</th>
             <th scope="col">Ações</th>
           </tr>
         </thead>
@@ -103,16 +107,18 @@
                   </details>
                 {{end}}{{end}}
               </td>
-              <td class="c-key-row__quota-cell" data-label="Cota no provedor">
-                {{/* O contêiner permanece dentro do td para as trocas HTMX e OOB. */}}
-                <div class="c-key-row__quota" id="key-quota-{{$k.ID}}" hx-get="/web/admin/keys/{{$k.ID}}/quota" hx-trigger="load" hx-swap="innerHTML">
-                  <div class="c-quota c-quota--loading">
-                    <div class="c-quota__head">
-                      <p class="c-quota__heading"><span class="c-quota__title">cota no provedor</span></p>
-                    </div>
-                    <div class="c-quota__loading"><span class="c-quota__spinner" aria-hidden="true"></span><span>lendo cota…</span></div>
-                  </div>
-                </div>
+              {{$quota := keyQuotaPageView $k.ID $.CSRFToken}}
+              <td class="c-key-row__quota-cell" data-label="5h">
+                {{/* Uma única leitura alimenta as três células e as ações por OOB. */}}
+                <div class="c-key-row__quota-loader" id="key-quota-loader-{{$k.ID}}"
+                     hx-get="/web/admin/keys/{{$k.ID}}/quota" hx-trigger="load" hx-swap="none" aria-hidden="true"></div>
+                {{template "partials/key_quota_cell.html" (index $quota.Cells 0)}}
+              </td>
+              <td class="c-key-row__quota-cell" data-label="Semanal">
+                {{template "partials/key_quota_cell.html" (index $quota.Cells 1)}}
+              </td>
+              <td class="c-key-row__quota-cell" data-label="Mensal">
+                {{template "partials/key_quota_cell.html" (index $quota.Cells 2)}}
               </td>
               <td class="c-key-row__actions" data-label="Ações">
                 <div class="c-key-actions" x-data="{ open: false }" @click.outside="open = false"
@@ -125,6 +131,8 @@
                   </button>
                   <div class="c-key-actions__menu" id="key-actions-{{$k.ID}}" x-ref="menu"
                        x-show="open" x-cloak>
+                    {{template "partials/key_quota_actions.html" $quota}}
+                    <div class="c-key-actions__divider" role="separator"></div>
                     <button type="button" class="c-key-actions__item"
                             hx-post="/api/web/admin/keys/{{$k.ID}}/test"
                             hx-headers='{"X-CSRF-Token": "{{$.CSRFToken}}"}'
@@ -210,14 +218,15 @@
         });
 
         const refreshFlag = 'aipp.quota.refresh';
-        const quotaContainers = () => Array.from(document.querySelectorAll('.c-key-row__quota[hx-get]'));
+        const quotaContainers = () => Array.from(document.querySelectorAll('.c-key-row__quota-loader[hx-get]'));
 
         function refreshQuotas(trigger) {
           if (!window.htmx) return;
           const requests = quotaContainers().map((container) =>
             htmx.ajax('GET', container.getAttribute('hx-get') + '?refresh=1', {
+              source: container,
               target: container,
-              swap: 'innerHTML',
+              swap: 'none',
             })
           );
           if (!trigger) return;
@@ -241,7 +250,7 @@
 
         document.addEventListener('htmx:configRequest', (event) => {
           const element = event.detail.elt;
-          if (element && element.classList.contains('c-key-row__quota') && !event.detail.path.includes('refresh=')) {
+          if (element && element.classList.contains('c-key-row__quota-loader') && !event.detail.path.includes('refresh=')) {
             event.detail.path += '?refresh=1';
           }
         });
