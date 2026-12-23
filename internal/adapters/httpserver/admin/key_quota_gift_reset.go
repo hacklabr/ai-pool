@@ -13,7 +13,7 @@ import (
 )
 
 // =============================================================================
-// Botão "antecipar renovação" (gift reset) no trecho "cota no provedor".
+// Ações "Reset bancado" no menu Ações da chave.
 //
 // A Z.ai concede resets bancados de janela (5h/semanal) que o titular pode
 // consumir para zerar a janela na hora, antecipando a renovação natural. Este
@@ -69,7 +69,7 @@ const giftSourceZai = "zai"
 // demais provedores não têm reset bancado, e a consulta decifraria a chave
 // à toa só para receber not_supported.
 func (a *App) attachGiftResets(ctx context.Context, orgID domain.OrganizationID, keyID domain.ID, vm *keyQuotaView) {
-	if a.giftResetService == nil || len(vm.Windows) == 0 {
+	if a.giftResetService == nil || len(vm.Cells) == 0 {
 		return
 	}
 	if vm.Source != giftSourceZai {
@@ -81,8 +81,12 @@ func (a *App) attachGiftResets(ctx context.Context, orgID domain.OrganizationID,
 		return
 	}
 	now := time.Now()
-	for i := range vm.Windows {
-		gift, ok := gifts[vm.Windows[i].Kind]
+	for i := range vm.Cells {
+		window := vm.Cells[i].Window
+		if window == nil {
+			continue
+		}
+		gift, ok := gifts[window.Kind]
 		if !ok {
 			continue
 		}
@@ -93,10 +97,10 @@ func (a *App) attachGiftResets(ctx context.Context, orgID domain.OrganizationID,
 		// Janela fresca (folga >= 95%): botão visível mas desabilitado — o
 		// gift é escasso. Sem percentual informado não há como aferir, e o
 		// botão segue habilitado: a decisão de consumir é do admin.
-		if vm.Windows[i].HasPct && (100-vm.Windows[i].UsedPct) >= giftFreshRemainingPct {
+		if window.HasPct && (100-window.UsedPct) >= giftFreshRemainingPct {
 			v.Disabled = true
 		}
-		vm.Windows[i].Gift = v
+		window.Gift = v
 	}
 }
 
@@ -222,8 +226,8 @@ func (a *App) afterGiftReset(ctx context.Context, orgID domain.OrganizationID, k
 	return "gift aplicado: janela " + label + " renovada", &snap, false
 }
 
-// renderGiftResetOutcome devolve o fragmento de cota com um desfecho de falha
-// (mensagem na linha do gift). Melhor esforço: com fotografia em cache (leitura
+// renderGiftResetOutcome devolve os alvos OOB com um desfecho de falha no
+// menu. Melhor esforço: com fotografia em cache (leitura
 // não-force), o fragmento mostra a cota normalmente junto do aviso.
 func (a *App) renderGiftResetOutcome(r *http.Request, w http.ResponseWriter, sess *sessionContext, keyID int64, message, tone string) {
 	vm := keyQuotaView{KeyID: int64(keyID), CSRFToken: sess.CSRFToken}

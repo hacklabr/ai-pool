@@ -85,12 +85,11 @@ func sampleSnapshot() domain.QuotaSnapshot {
 	}
 }
 
-// TestKeyQuotaRoute_Sucesso valida o fragmento com janelas, percentuais,
-// renovação, plano, horário da leitura e o botão de atualizar.
+// TestKeyQuotaRoute_Sucesso valida uma leitura e os quatro alvos OOB: três
+// percentuais fixos e ações. Detalhes antigos não concorrem com as células.
 func TestKeyQuotaRoute_Sucesso(t *testing.T) {
 	svc := &fakeKeyQuotaService{snap: sampleSnapshot()}
 	h := newKeyQuotaTestApp(t, domain.RoleAdmin, svc)
-
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, newAdminGetRequest("/web/admin/keys/7/quota"))
 
@@ -106,69 +105,35 @@ func TestKeyQuotaRoute_Sucesso(t *testing.T) {
 	if svc.calls != 1 || svc.keyID != 7 || svc.orgID != 1 || svc.force {
 		t.Errorf("serviço chamado com calls=%d key=%d org=%d force=%v; want 1, 7, 1, false", svc.calls, svc.keyID, svc.orgID, svc.force)
 	}
-
 	body := rec.Body.String()
 	for _, want := range []string{
-		`cota no provedor`, // rótulo do bloco
-		`<span class="c-quota__plan">GLM Coding Lite</span>`,
-		`lido 10:05`,
-		// 5h: 42.5% → faixa normal, número como meter, barra pela custom property.
-		`c-quota__window c-quota__window--normal`,
-		`aria-label="Cota 5h usada">42.5%</span>`,
+		`id="key-quota-7-5h"`, `id="key-quota-7-weekly"`, `id="key-quota-7-monthly"`,
+		`id="key-quota-actions-7"`, `hx-swap-oob="true"`,
+		`c-quota-cell c-quota-cell--normal`, `aria-label="Cota 5h usada">42.5%</span>`,
 		`aria-valuenow="42.5"`, `aria-valuetext="42.5%"`,
-		`class="c-quota__bar" style="--pct: 42.5%"`,
-		`1.200.000 / 5.000.000 tokens`,
-		"renova", "15:00",
-		// semanal: 100% → crítica + selo esgotada + barra cheia.
-		`c-quota__window c-quota__window--critical`,
-		`aria-label="Cota semanal usada">100%</span>`,
-		`c-quota__badge">esgotada</span>`,
-		`style="--pct: 100%"`,
-		// mensal: 7% → normal.
-		`aria-label="Cota mensal usada">7%</span>`,
-		`style="--pct: 7%"`,
-		// MCP Tools: sem percentual → só texto, sem barra.
-		`c-quota__pct c-quota__pct--none">sem percentual</span>`,
-		`role="meter"`, `aria-hidden="true"`,
-		`hx-get="/web/admin/keys/7/quota?refresh=1"`,
-		`hx-target="#key-quota-7"`,
-		`hx-swap="innerHTML"`,
+		`c-quota-cell c-quota-cell--critical`, `aria-label="Cota Semanal usada">100%</span>`,
+		`class="c-quota-cell__reset"`, "renova", "03:00",
+		`aria-label="Cota Mensal usada">7%</span>`,
+		`GLM Coding Lite`, `lido 10:05`, `Ler cota novamente`,
+		`hx-get="/web/admin/keys/7/quota?refresh=1"`, `hx-swap="none"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("fragmento sem %q; body=%s", want, body)
 		}
 	}
-	// A amostra não tem janela em atenção (70..94,9).
-	if strings.Contains(body, "c-quota--attention") || strings.Contains(body, "ZgotmplZ") {
-		t.Errorf("fragmento com faixa inesperada ou valor não-escapado; body=%s", body)
-	}
-	// Janela sem percentual não tem barra nem meter.
-	mcp := body[strings.Index(body, "MCP Tools"):]
-	mcp = mcp[:strings.Index(mcp, "</li>")]
-	if strings.Contains(mcp, "c-quota__meter") || strings.Contains(mcp, "role=") {
-		t.Errorf("janela sem percentual não deveria ter barra/meter: %s", mcp)
-	}
-	// Cada janela é uma linha compacta: rótulo → medidor curto → percentual →
-	// detalhe, sem o wrapper vertical que deixava barra e texto em linhas próprias.
-	row5h := body[strings.Index(body, `<span class="c-quota__label">5h</span>`):]
-	row5h = row5h[:strings.Index(row5h, "</li>")]
-	previous := -1
-	for _, part := range []string{
-		`<span class="c-quota__label">5h</span>`,
-		`<span class="c-quota__meter"`,
-		`<span class="c-quota__value">`,
-		`<span class="c-quota__detail">`,
-	} {
-		at := strings.Index(row5h, part)
-		if at < 0 || at < previous {
-			t.Errorf("ordem da linha compacta quebrada em %q: %s", part, row5h)
+	for _, id := range []string{"key-quota-7-5h", "key-quota-7-weekly", "key-quota-7-monthly", "key-quota-actions-7"} {
+		if got := strings.Count(body, `id="`+id+`"`); got != 1 {
+			t.Errorf("id %s apareceu %d vezes, want 1", id, got)
 		}
-		previous = at
 	}
-	if strings.Contains(body, "c-quota__body") {
-		t.Errorf("wrapper vertical antigo não deveria mais ser renderizado: %s", body)
+	for _, forbidden := range []string{"MCP Tools", "c-quota__meter", "c-quota__bar", "1.200.000 / 5.000.000", "🎁", "↻", "ZgotmplZ"} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("fragmento não deveria conter %q: %s", forbidden, body)
+		}
 	}
-	// Sem layout: é um fragmento, não uma página.
+	if got := strings.Count(body, `role="meter"`); got != 3 {
+		t.Errorf("meters = %d, want 3", got)
+	}
 	if strings.Contains(body, "<!doctype html>") || strings.Contains(body, "<html") {
 		t.Error("resposta deveria ser um fragmento sem layout")
 	}
@@ -179,20 +144,23 @@ func TestKeyQuotaRoute_Formatacao(t *testing.T) {
 	reset := time.Now().Add(time.Hour)
 	vm := newKeyQuotaView(9, domain.QuotaSnapshot{
 		Windows: []domain.QuotaWindow{
-			{Label: "5h", UsedPct: ptrF(42), Used: ptrF(1200000), Total: ptrF(5000000), Unit: "tokens", ResetAt: &reset},
-			{Label: "semanal", UsedPct: ptrF(0.5), Used: ptrF(1234.5), Total: ptrF(9000)},
-			{Label: "mensal"},
+			{Kind: domain.QuotaWindow5h, Label: "5h", UsedPct: ptrF(42), Used: ptrF(1200000), Total: ptrF(5000000), Unit: "tokens", ResetAt: &reset},
+			{Kind: domain.QuotaWindowWeekly, Label: "semanal", UsedPct: ptrF(0.5), Used: ptrF(1234.5), Total: ptrF(9000)},
+			{Kind: domain.QuotaWindowMonthly, Label: "mensal"},
 		},
 	})
-	w := vm.Windows
-	if w[0].UsedText != "42" || w[0].DetailText != "1.200.000 / 5.000.000 tokens" {
-		t.Errorf("janela 0 = %q / %q", w[0].UsedText, w[0].DetailText)
+	if len(vm.Cells) != 3 {
+		t.Fatalf("células = %d, want 3", len(vm.Cells))
 	}
-	if w[1].UsedText != "0.5" || w[1].DetailText != "1234.5 / 9.000" {
-		t.Errorf("janela 1 = %q / %q", w[1].UsedText, w[1].DetailText)
+	w0, w1, w2 := vm.Cells[0].Window, vm.Cells[1].Window, vm.Cells[2].Window
+	if w0 == nil || w0.UsedText != "42" || w0.DetailText != "1.200.000 / 5.000.000 tokens" {
+		t.Errorf("janela 0 = %+v", w0)
 	}
-	if w[2].UsedText != "" || w[2].DetailText != "" {
-		t.Errorf("janela sem valores deveria ter textos vazios: %q / %q", w[2].UsedText, w[2].DetailText)
+	if w1 == nil || w1.UsedText != "0.5" || w1.DetailText != "1234.5 / 9.000" {
+		t.Errorf("janela 1 = %+v", w1)
+	}
+	if w2 == nil || w2.UsedText != "" || w2.DetailText != "" || w2.HasPct {
+		t.Errorf("janela sem valores deveria ter textos vazios: %+v", w2)
 	}
 	if vm.ErrorText != "" {
 		t.Errorf("ErrorText = %q, want vazio", vm.ErrorText)
@@ -213,10 +181,13 @@ func TestNewKeyQuotaView_Faixas(t *testing.T) {
 		{0, "0", quotaBandNormal, false, "0"},
 		{69.9, "69.9", quotaBandNormal, false, "69.9"},
 		{70, "70", quotaBandAttention, false, "70"},
-		{94.9, "94.9", quotaBandAttention, false, "94.9"},
+		{84.9, "84.9", quotaBandAttention, false, "84.9"},
+		{85, "85", quotaBandHigh, false, "85"},
+		{94.9, "94.9", quotaBandHigh, false, "94.9"},
 		{95, "95", quotaBandCritical, false, "95"},
 		{99.9, "99.9", quotaBandCritical, false, "99.9"},
 		{100, "100", quotaBandCritical, true, "100"},
+		{105, "105", quotaBandCritical, true, "100"},
 		{105.5, "105.5", quotaBandCritical, true, "100"},
 		{42.49713, "42.5", quotaBandNormal, false, "42.5"},
 		{69.96, "70", quotaBandAttention, false, "70"},
@@ -240,22 +211,34 @@ func TestNewKeyQuotaView_Faixas(t *testing.T) {
 	}
 }
 
-// TestNewKeyQuotaView_SemPercentual: janela sem percentual não ganha número,
-// faixa nem barra — só rótulo e detalhe.
-func TestNewKeyQuotaView_SemPercentual(t *testing.T) {
-	vm := newKeyQuotaView(7, domain.QuotaSnapshot{Windows: []domain.QuotaWindow{{Label: "MCP Tools"}}})
-	w := vm.Windows[0]
-	if w.HasPct || w.UsedText != "" || w.Band != "" || w.BarPct != "" || w.Exhausted {
-		t.Errorf("janela sem percentual deveria ser só texto: %+v", w)
+// TestNewKeyQuotaView_SemPercentualEMCP: janela conhecida sem percentual fica
+// vazia (nunca zero); MCP/outras janelas não entram no view-model renderizado.
+func TestNewKeyQuotaView_SemPercentualEMCP(t *testing.T) {
+	vm := newKeyQuotaView(7, domain.QuotaSnapshot{Windows: []domain.QuotaWindow{
+		{Kind: domain.QuotaWindowMonthly, Label: "mensal"},
+		{Kind: domain.QuotaWindowOther, Label: "MCP Tools", UsedPct: ptrF(99)},
+	}})
+	if len(vm.Cells) != 3 || vm.Cells[0].Window != nil || vm.Cells[1].Window != nil {
+		t.Fatalf("células fixas/janelas filtradas inesperadas: %+v", vm.Cells)
 	}
-	if w.Label != "MCP Tools" || vm.ErrorText != "" {
-		t.Errorf("rótulo/erro inesperados: %q / %q", w.Label, vm.ErrorText)
+	w := vm.Cells[2].Window
+	if w == nil || w.HasPct || w.UsedText != "" || w.Band != "" || w.BarPct != "" || w.Exhausted {
+		t.Errorf("janela sem percentual deveria ficar vazia: %+v", w)
+	}
+	for _, cell := range vm.Cells {
+		if cell.Window != nil && cell.Window.Label == "MCP Tools" {
+			t.Errorf("MCP chegou ao view-model: %+v", cell)
+		}
+	}
+	onlyMCP := newKeyQuotaView(7, domain.QuotaSnapshot{Windows: []domain.QuotaWindow{{Kind: domain.QuotaWindowOther, Label: "MCP Tools"}}})
+	if onlyMCP.ErrorText == "" {
+		t.Error("fotografia só com MCP deveria informar ausência de janelas úteis")
 	}
 }
 
 // TestNewKeyQuotaView_SemLeitura: fotografia sem ReadAt não exibe "lido 00:00".
 func TestNewKeyQuotaView_SemLeitura(t *testing.T) {
-	vm := newKeyQuotaView(7, domain.QuotaSnapshot{Windows: []domain.QuotaWindow{{Label: "5h", UsedPct: ptrF(1)}}})
+	vm := newKeyQuotaView(7, domain.QuotaSnapshot{Windows: []domain.QuotaWindow{{Kind: domain.QuotaWindow5h, Label: "5h", UsedPct: ptrF(1)}}})
 	if vm.ReadAtText != "" {
 		t.Errorf("ReadAtText = %q, want vazio sem ReadAt", vm.ReadAtText)
 	}
@@ -353,19 +336,20 @@ func TestKeyQuotaRoute_Erros(t *testing.T) {
 				t.Fatalf("status = %d, want 200 (erro dentro do fragmento); body=%s", rec.Code, rec.Body.String())
 			}
 			body := rec.Body.String()
-			// O bloco mantém o rótulo e vira o estado de erro com o tom da classe.
-			wantClass := `class="c-quota__error`
-			if c.wantTone != "" {
-				wantClass += ` c-quota__error--` + c.wantTone
-			}
-			wantClass += `"`
-			for _, want := range []string{"cota no provedor", `c-quota c-quota--error"`, wantClass, c.want} {
+			wantText := strings.TrimSuffix(c.want, "<")
+			for _, want := range []string{`c-quota-cell--error`, `c-key-actions__quota-error`, `title="` + wantText + `"`, `aria-label="` + wantText + `"`} {
 				if !strings.Contains(body, want) {
 					t.Errorf("fragmento deveria conter %q; body=%s", want, body)
 				}
 			}
-			if strings.Contains(body, "0%") || strings.Contains(body, "lido ") || strings.Contains(body, "c-quota__windows") {
-				t.Errorf("erro não deveria exibir percentual, horário de leitura nem janelas; body=%s", body)
+			if c.wantTone != "" && !strings.Contains(body, `data-tone="`+c.wantTone+`"`) {
+				t.Errorf("erro sem tom %q: %s", c.wantTone, body)
+			}
+			if got := strings.Count(body, `>—</span>`); got != 3 {
+				t.Errorf("células de erro com traço = %d, want 3", got)
+			}
+			if strings.Contains(body, "0%") || strings.Contains(body, "lido ") {
+				t.Errorf("erro não deveria exibir percentual zero nem horário; body=%s", body)
 			}
 			// Provedor sem leitura é só informativo: sem o ⚠ e em tom atenuado.
 			if c.wantTone == "muted" && strings.Contains(body, "⚠") {
@@ -465,9 +449,8 @@ func TestKeyQuotaRoute_SoGET(t *testing.T) {
 	}
 }
 
-// TestTemplateRenderer_RenderKeyQuotaPartial renderiza o partial diretamente
-// via renderPartial: bloco com plano e sem plano, as três faixas + esgotada,
-// janela sem percentual, erros por tom, headers e conteúdo.
+// TestTemplateRenderer_RenderKeyQuotaPartial renderiza com o mesmo preparo do
+// handler e confirma OOB, células fixas, ausência de plano e erros acessíveis.
 func TestTemplateRenderer_RenderKeyQuotaPartial(t *testing.T) {
 	r, err := NewTemplateRenderer(webassets.TemplatesFS())
 	if err != nil {
@@ -475,6 +458,7 @@ func TestTemplateRenderer_RenderKeyQuotaPartial(t *testing.T) {
 	}
 	render := func(vm keyQuotaView) string {
 		t.Helper()
+		prepareKeyQuotaOOB(&vm)
 		rec := httptest.NewRecorder()
 		if err := r.renderPartial(rec, "partials/key_quota.html", vm); err != nil {
 			t.Fatalf("renderPartial: %v", err)
@@ -485,73 +469,33 @@ func TestTemplateRenderer_RenderKeyQuotaPartial(t *testing.T) {
 		return rec.Body.String()
 	}
 
-	// Sucesso com plano: bloco completo, sem layout.
-	vm := newKeyQuotaView(7, sampleSnapshot())
-	body := render(vm)
-	if !strings.HasPrefix(body, `<div class="c-quota">`) {
-		t.Errorf("partial deveria começar com o bloco; body=%q", body[:min(len(body), 40)])
-	}
-	for _, want := range []string{`<span class="c-quota__plan">GLM Coding Lite</span>`, "lido 10:05", `c-quota__window--normal`, `c-quota__window--critical`, "esgotada"} {
+	body := render(newKeyQuotaView(7, sampleSnapshot()))
+	for _, want := range []string{"GLM Coding Lite", "lido 10:05", `c-quota-cell--normal`, `c-quota-cell--critical`, `hx-swap-oob="true"`, "Ler cota novamente"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("partial sem %q", want)
 		}
 	}
-	if strings.Contains(body, "layouts") || strings.Contains(body, "<html") {
-		t.Error("partial não deveria incluir layout")
-	}
-
-	// Sem plano: o título do bloco aparece sozinho (sem o título do plano).
-	if body := render(newKeyQuotaView(7, domain.QuotaSnapshot{Windows: []domain.QuotaWindow{{Label: "5h", UsedPct: ptrF(1)}}})); strings.Contains(body, "c-quota__plan") || !strings.Contains(body, "cota no provedor") {
-		t.Errorf("partial sem plano inesperado: %q", body)
-	}
-
-	// Três faixas nos limites (69,9 / 70 / 95) + esgotada + sem percentual.
-	body = render(newKeyQuotaView(7, domain.QuotaSnapshot{Windows: []domain.QuotaWindow{
-		{Label: "a", UsedPct: ptrF(69.9)},
-		{Label: "b", UsedPct: ptrF(70)},
-		{Label: "c", UsedPct: ptrF(95)},
-		{Label: "d", UsedPct: ptrF(100)},
-		{Label: "e"},
-	}}))
-	for _, want := range []string{
-		`class="c-quota__window c-quota__window--normal"`, `>69.9%</span>`,
-		`class="c-quota__window c-quota__window--attention"`, `>70%</span>`,
-		`class="c-quota__window c-quota__window--critical"`, `>95%</span>`,
-		`>100%</span>`, `c-quota__badge">esgotada</span>`,
-		`c-quota__pct--none">sem percentual</span>`,
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("partial de faixas sem %q; body=%s", want, body)
+	for _, forbidden := range []string{"<html", "MCP Tools", "c-quota__bar", "c-quota__meter"} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("partial não deveria conter %q", forbidden)
 		}
 	}
-	// Só a janela esgotada leva o selo; a janela sem percentual não tem meter.
-	if n := strings.Count(body, "esgotada"); n != 1 {
-		t.Errorf("selo esgotada %d vezes, want 1", n)
-	}
-	if n := strings.Count(body, `role="meter"`); n != 4 {
-		t.Errorf("role=meter em %d janelas, want 4", n)
+
+	withoutPlan := render(newKeyQuotaView(7, domain.QuotaSnapshot{Windows: []domain.QuotaWindow{{Kind: domain.QuotaWindow5h, Label: "5h", UsedPct: ptrF(1)}}}))
+	if strings.Contains(withoutPlan, "GLM Coding Lite") || strings.Count(withoutPlan, `id="key-quota-7-`) != 3 {
+		t.Errorf("partial sem plano/células fixas inesperado: %q", withoutPlan)
 	}
 
-	// Erros por tom (warning / muted / neutro); sem KeyID não há botão.
-	for _, c := range []struct {
-		tone, wantClass string
-	}{
-		{"warning", `class="c-quota__error c-quota__error--warning"`},
-		{"muted", `class="c-quota__error c-quota__error--muted"`},
-		{"", `class="c-quota__error"`},
-	} {
-		body = render(keyQuotaView{ErrorText: "falha de rede", ErrorTone: c.tone})
-		for _, want := range []string{`class="c-quota c-quota--error"`, "cota no provedor", c.wantClass} {
-			if !strings.Contains(body, want) {
-				t.Errorf("partial de erro (tom %q) sem %q; body=%s", c.tone, want, body)
-			}
+	for _, tone := range []string{"warning", "muted", ""} {
+		body = render(keyQuotaView{ErrorText: "falha de rede", ErrorTone: tone})
+		if strings.Count(body, `title="falha de rede"`) != 3 || strings.Count(body, `>—</span>`) != 3 || strings.Contains(body, "0%") {
+			t.Errorf("erro (tom %q) sem três células acessíveis: %s", tone, body)
 		}
 		if strings.Contains(body, "hx-get") {
 			t.Error("erro sem KeyID não deveria ter botão")
 		}
 	}
 
-	// Partial inexistente: erro explícito (não fragmento vazio silencioso).
 	if err := r.renderPartial(httptest.NewRecorder(), "partials/nao-existe.html", nil); err == nil {
 		t.Error("partial inexistente deveria dar erro")
 	}
@@ -592,18 +536,22 @@ func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 	}
 	out := buf.String()
 	for _, want := range []string{
-		`id="key-quota-5" hx-get="/web/admin/keys/5/quota" hx-trigger="load" hx-swap="innerHTML"`,
-		`id="key-quota-6" hx-get="/web/admin/keys/6/quota" hx-trigger="load" hx-swap="innerHTML"`,
-		// Bloco de carga: mesmo rótulo do fragmento, spinner + texto.
-		`class="c-key-row__quota" id="key-quota-5"`,
-		`c-quota c-quota--loading`,
-		`c-quota__spinner" aria-hidden="true"`,
-		"lendo cota…",
+		`id="key-quota-loader-5"`, `id="key-quota-loader-6"`,
+		`hx-get="/web/admin/keys/5/quota" hx-trigger="load" hx-swap="none"`,
+		`id="key-quota-5-5h"`, `id="key-quota-5-weekly"`, `id="key-quota-5-monthly"`,
+		`id="key-quota-actions-5"`, `Ler cota novamente`,
+		`aria-label="Lendo cota 5h"`, `aria-label="Lendo cota Semanal"`, `aria-label="Lendo cota Mensal"`,
 		"uso do plano:", // bloco estimado preservado
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("render keys: missing %q", want)
 		}
+	}
+	if got := strings.Count(out, `class="c-key-row__quota-loader"`); got != len(content.Keys) {
+		t.Errorf("loaders = %d, want um por chave (%d)", got, len(content.Keys))
+	}
+	if got := strings.Count(out, `hx-trigger="load"`); got != len(content.Keys) {
+		t.Errorf("leituras iniciais = %d, want %d", got, len(content.Keys))
 	}
 	// A legenda compacta é recolhível e mantém badge e explicação agrupados.
 	if !strings.Contains(out, `<details class="c-key-legend u-text-sm">`) {
@@ -625,7 +573,7 @@ func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 
 	// O contêiner de cota vem DEPOIS do bloco de uso estimado da mesma chave.
 	planBlock := strings.Index(out, "uso do plano:")
-	quotaHook := strings.Index(out, `id="key-quota-5"`)
+	quotaHook := strings.Index(out, `id="key-quota-loader-5"`)
 	if planBlock < 0 || quotaHook < planBlock {
 		t.Errorf("contêiner de cota (%d) deveria vir depois do bloco de uso estimado (%d)", quotaHook, planBlock)
 	}
@@ -640,8 +588,9 @@ func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 		`document.addEventListener('htmx:configRequest'`,
 		`event.detail.path += '?refresh=1'`,
 		`htmx.ajax('GET', container.getAttribute('hx-get') + '?refresh=1'`,
+		`source: container`,
 		`target: container`,
-		`swap: 'innerHTML'`,
+		`swap: 'none'`,
 		`id="refresh-quotas"`,
 		`trigger.setAttribute('aria-busy', 'true')`,
 		`Promise.allSettled(requests)`,
