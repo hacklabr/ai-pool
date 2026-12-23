@@ -4,7 +4,7 @@
   substituir div#key-return-{id} sem esperar um reload. Enquanto a última
   leitura for no_plan, o aviso substitui qualquer data persistida.
 */}}
-{{define "partials/key_return.html"}}<div class="c-key-row__status" id="key-return-{{.ID}}"{{if .OutOfBand}} hx-swap-oob="true"{{end}}>
+{{define "partials/key_return.html"}}<div class="c-key-row__status" id="key-return-{{.ID}}" data-status="{{.Status}}" data-no-plan="{{if .NoPlan}}true{{else}}false{{end}}"{{if .OutOfBand}} hx-swap-oob="true"{{end}}>
   <span class="c-status-badge {{keyStatusClass .Status}}">{{keyStatusLabel .Status}}</span>
   {{if .NoPlan}}
     <p class="c-key-row__return" role="status">

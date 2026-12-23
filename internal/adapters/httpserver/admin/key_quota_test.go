@@ -605,11 +605,9 @@ func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 			t.Errorf("render keys: missing %q", want)
 		}
 	}
-	// A legenda mantém badge e explicação no mesmo item; os quatro itens (os
-	// três estados + "ocupada", #67) usam a classe dedicada que os alinha em
-	// uma única linha com wrap.
-	if !strings.Contains(out, `class="c-card__body c-key-legend u-text-sm"`) {
-		t.Error("legenda de estados sem o modificador c-key-legend")
+	// A legenda compacta é recolhível e mantém badge e explicação agrupados.
+	if !strings.Contains(out, `<details class="c-key-legend u-text-sm">`) {
+		t.Error("legenda de estados sem o elemento details compacto")
 	}
 	if got := strings.Count(out, `class="c-key-legend__item"`); got != 4 {
 		t.Errorf("legenda tem %d itens agrupados, want 4", got)
@@ -682,18 +680,20 @@ func TestTemplateRenderer_RenderKeys_QuotaHook(t *testing.T) {
 		`<time class="c-key-row__return-at" datetime="` + until.UTC().Format("2006-01-02T15:04:05Z") + `">`,
 		`>` + until.Local().Format("02/01/2006 15:04") + `</time>`,
 		`motivo: cota do plano esgotada · 3 erros`,
-		`c-key-row__foot`,
+		`c-key-row__state`,
 		`c-key-row__actions`,
+		`c-key-actions__menu`,
 	} {
 		if !strings.Contains(row6, want) {
 			t.Errorf("cartão 6 sem %q; cartão=%s", want, row6)
 		}
 	}
-	if i := strings.Index(row6, "c-key-row__return-in"); i < 0 || i > strings.Index(row6, "c-key-row__meta-group") {
-		t.Errorf("linha de retorno deveria vir antes da meta (alto do cartão): %s", row6)
+	if i, j := strings.Index(row6, "c-key-row__return-in"), strings.Index(row6, "c-key-row__usage"); i < 0 || j < i {
+		t.Errorf("linha de retorno deveria estar no estado, antes do uso: %s", row6)
 	}
-	if i, j := strings.Index(row6, `id="key-quota-6"`), strings.Index(row6, "motivo:"); i < 0 || j < i {
-		t.Errorf("motivo deveria vir depois do bloco de cota (rodapé): %s", row6)
+	state := row6[strings.Index(row6, `class="c-key-row__state"`):strings.Index(row6, `class="c-key-row__usage"`)]
+	if !strings.Contains(state, "motivo: cota do plano esgotada · 3 erros") {
+		t.Errorf("motivo deveria permanecer junto ao estado: %s", state)
 	}
 	// Data vencida: o texto não diz "volta vencido".
 	content.Keys[1].DisabledUntil = ptrT(time.Now().Add(-time.Hour))

@@ -410,6 +410,18 @@ type keysContent struct {
 	PlanUsage    map[int64]keyPlanUsage         // key_id → uso do plano por ciclo (issue #20, RF-02)
 }
 
+// UnavailableCount alimenta o controle que revela as linhas recolhidas. O
+// predicado é o mesmo aplicado a cada linha, evitando divergência na contagem.
+func (c keysContent) UnavailableCount() int {
+	count := 0
+	for _, key := range c.Keys {
+		if key.Unavailable() {
+			count++
+		}
+	}
+	return count
+}
+
 // handlePageAdminKeys renderiza a gestão de chaves (a tela mais complexa).
 //
 // Lista todas as chaves agrupadas por provider, com 4 estados visuais:
