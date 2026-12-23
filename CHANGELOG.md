@@ -5,6 +5,14 @@ Todas as mudanças notáveis deste projeto estão documentadas neste arquivo.
 O formato segue o [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) e o projeto
 adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.1] - 2026-12-23
+
+### Fixed
+- **Cota semanal da Kimi ausente em respostas híbridas** (#90): o leitor mescla
+  os formatos novo e antigo por tipo de janela; 5h/mensal novos não impedem mais
+  que a semanal do bloco legado `usage` seja apresentada. O formato novo prevalece
+  em duplicatas e respostas totalmente novas/antigas preservam seu comportamento
+
 ## [0.22.0] - 2026-12-23
 
 ### Changed
