@@ -5,6 +5,18 @@ Todas as mudanças notáveis deste projeto estão documentadas neste arquivo.
 O formato segue o [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) e o projeto
 adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.0] - 2026-12-22
+
+### Changed
+- **Tela de chaves de provedores redesenhada** (#90): cartões substituídos por
+  tabela compacta com identidade, estado, uso e cotas alinhados; operações
+  reunidas em dropdown "Ações" acessível, preservando HTMX, CSRF e confirmações.
+  Chaves desativadas manualmente ou sem plano ativo ficam recolhidas por padrão,
+  com "Mostrar indisponíveis (N)" e contagem sincronizada após atualizações OOB;
+  demais chaves auto-desativadas continuam visíveis. Layout móvel, tema escuro e
+  cabeçalhos acessíveis revisados. Nenhum endpoint ou regra de negócio alterado
+- Chart **0.7.0**
+
 ## [0.20.0] - 2026-12-22
 
 ### Added
