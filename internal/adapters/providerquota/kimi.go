@@ -22,8 +22,10 @@ import (
 //     {used_ratio (0..1), reset_time}. O endpoint real devolve o `usages` JUNTO
 //     com o formato antigo (usage + limits[] repetem a 5h e a semanal de forma
 //     mais grosseira; nem todo plano tem limit_month_total): janelas de
-//     `usages` prevalecem por tipo e o formato antigo preenche só os tipos
-//     ausentes. Se `usages` não render nenhuma janela, usa-se só o antigo.
+//     `usages` prevalecem por tipo, salvo 5h/semanal zeradas recuperadas do
+//     legado positivo da mesma janela temporal (resets a até 2s). O antigo
+//     preenche os tipos ausentes, menos semanal zerada em plano novo. Se
+//     `usages` não render nenhuma janela, usa-se só o antigo, sem filtragem.
 //   - antigo: usage {limit, used, remaining, resetTime} (janela semanal) e
 //     limits[] com window {duration, timeUnit} + detail {limit, used,
 //     remaining, resetTime}.
@@ -92,8 +94,10 @@ var kimiRatioSpecs = []kimiRatioSpec{
 //   - status 401/403 → auth_failed; qualquer outro ≠ 200 → provider_error;
 //   - corpo 200 com {"error": …} → auth_failed (credencial/permissão) ou
 //     provider_error, com a mensagem do provedor sanitizada;
-//   - janelas novas primeiro; o formato antigo (`usage` + `limits[]`) preenche
-//     os tipos ausentes, sem substituir nem duplicar janelas novas;
+//   - janelas novas primeiro; 5h/semanal nova zerada cede ao legado positivo
+//     somente com resets presentes e equivalentes (até 2s); o formato antigo
+//     (`usage` + `limits[]`) preenche os demais tipos ausentes, exceto semanal
+//     legada zerada; sem nenhuma janela nova, o legado é preservado integralmente;
 //   - sem janela com payload vazio ({}, ou usage/limits/usages todos nulos
 //     ou vazios) → no_plan "resposta vazia do provedor";
 //   - sem janela com conteúdo que não se reconhece → malformed_response.
@@ -112,22 +116,7 @@ func parseKimi(status int, body []byte) (*domain.QuotaSnapshot, error) {
 	if qerr := kimiBodyError(root, status); qerr != nil {
 		return nil, qerr
 	}
-	windows := kimiRatioWindows(root["usages"])
-	if len(windows) == 0 {
-		windows = kimiLegacyWindows(root)
-	} else {
-		seen := make(map[domain.QuotaWindowKind]struct{}, len(windows))
-		for _, window := range windows {
-			seen[window.Kind] = struct{}{}
-		}
-		for _, legacy := range kimiLegacyWindows(root) {
-			if _, exists := seen[legacy.Kind]; exists {
-				continue
-			}
-			windows = append(windows, legacy)
-			seen[legacy.Kind] = struct{}{}
-		}
-	}
+	windows := kimiMergedWindows(root)
 	if len(windows) == 0 {
 		if kimiEmptyUsage(root) {
 			return nil, &domain.QuotaError{
@@ -137,6 +126,66 @@ func parseKimi(status int, body []byte) (*domain.QuotaSnapshot, error) {
 		return nil, malformed(sourceKimi, status)
 	}
 	return &domain.QuotaSnapshot{Source: sourceKimi, Windows: windows}, nil
+}
+
+// kimiMergedWindows reconcilia os formatos novo e antigo. Uma resposta sem
+// nenhuma janela nova permanece puramente legada, inclusive com zeros e
+// duplicatas. Havendo janelas novas, elas prevalecem, com duas exceções:
+//   - uma janela nova de 5h ou semanal com 0% é substituída inteira pela
+//     primeira janela legada positiva do mesmo tipo cujo reset esteja a no
+//     máximo 2 segundos do reset novo; resets ausentes ou divergentes não
+//     autorizam a troca;
+//   - o formato antigo preenche tipos ausentes, exceto uma semanal legada com
+//     0%, que é placeholder de plano novo e não vira janela.
+func kimiMergedWindows(root map[string]any) []domain.QuotaWindow {
+	windows := kimiRatioWindows(root["usages"])
+	legacy := kimiLegacyWindows(root)
+	if len(windows) == 0 {
+		return legacy
+	}
+
+	seen := make(map[domain.QuotaWindowKind]struct{}, len(windows)+len(legacy))
+	for i := range windows {
+		windows[i] = kimiReconcileZero(windows[i], legacy)
+		seen[windows[i].Kind] = struct{}{}
+	}
+	for _, candidate := range legacy {
+		if _, exists := seen[candidate.Kind]; exists {
+			continue
+		}
+		if candidate.Kind == domain.QuotaWindowWeekly && candidate.UsedPct != nil && *candidate.UsedPct == 0 {
+			continue
+		}
+		windows = append(windows, candidate)
+		seen[candidate.Kind] = struct{}{}
+	}
+	return windows
+}
+
+// kimiReconcileZero recupera o contador legado quando o formato novo zera uma
+// janela que o formato antigo identifica como a mesma janela com consumo real.
+// A janela legada é usada inteira para não misturar percentual e renovação de
+// origens diferentes. Mensal e outros tipos nunca entram nesta correção.
+func kimiReconcileZero(window domain.QuotaWindow, legacy []domain.QuotaWindow) domain.QuotaWindow {
+	if window.Kind != domain.QuotaWindow5h && window.Kind != domain.QuotaWindowWeekly {
+		return window
+	}
+	if window.UsedPct == nil || *window.UsedPct != 0 || window.ResetAt == nil {
+		return window
+	}
+	for _, candidate := range legacy {
+		if candidate.Kind != window.Kind || candidate.UsedPct == nil || *candidate.UsedPct <= 0 || candidate.ResetAt == nil {
+			continue
+		}
+		delta := window.ResetAt.Sub(*candidate.ResetAt)
+		if delta < 0 {
+			delta = -delta
+		}
+		if delta <= 2*time.Second {
+			return candidate
+		}
+	}
+	return window
 }
 
 // kimiBodyError classifica um objeto de erro entregue dentro de um HTTP 200.
