@@ -5,6 +5,18 @@ Todas as mudanças notáveis deste projeto estão documentadas neste arquivo.
 O formato segue o [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) e o projeto
 adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.0] - 2026-12-23
+
+### Changed
+- **Cotas do painel de chaves organizadas por janela** (#90): colunas próprias
+  para 5h, semanal e mensal mostram somente o percentual utilizado, com verde
+  abaixo de 70%, amarelo de 70% a 84,9%, laranja de 85% a 94,9% e vermelho a
+  partir de 95%. Em cotas esgotadas, a data de renovação aparece abaixo de 100%.
+  A janela MCP Tools deixa de ser exibida. "Ler cota novamente" e os resets
+  bancados da Z.ai migram para o menu "Ações"; refresh e gift atualizam as três
+  colunas, o retorno e o menu por OOB, sem recarregar a página
+- Chart **0.8.0**
+
 ## [0.21.0] - 2026-12-22
 
 ### Changed
