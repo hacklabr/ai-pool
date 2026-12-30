@@ -12,11 +12,22 @@
     {{if .Loading}}
       <span class="c-quota-cell__pct c-quota-cell__pct--loading" role="status" aria-label="Lendo cota {{.Label}}">…</span>
     {{else if and .Window .Window.HasPct}}
-      <span class="c-quota-cell__pct" role="meter" aria-valuemin="0" aria-valuemax="100"
+      {{$tooltipID := printf "key-quota-reset-%d-%s" .KeyID .Kind}}
+      <span class="c-quota-cell__pct{{if .Window.ResetAt}} c-quota-cell__pct--renewable{{end}}" role="meter" aria-valuemin="0" aria-valuemax="100"
             aria-valuenow="{{.Window.BarPct}}" aria-valuetext="{{.Window.UsedText}}%"
-            aria-label="Cota {{.Label}} usada">{{.Window.UsedText}}%</span>
+            aria-label="Cota {{.Label}} usada"{{if .Window.ResetAt}} tabindex="0" aria-describedby="{{$tooltipID}}"{{end}}>{{.Window.UsedText}}%</span>
       {{if and .Window.Exhausted .Window.ResetAt}}
         <time class="c-quota-cell__reset" datetime="{{.Window.ResetAt.UTC.Format "2006-01-02T15:04:05Z"}}">renova {{fmtTime .Window.ResetAt}}</time>
+      {{end}}
+      {{if .Window.ResetAt}}
+        {{$windowName := .Label}}
+        {{if eq .Kind "weekly"}}{{$windowName = "semanal"}}{{else if eq .Kind "monthly"}}{{$windowName = "mensal"}}{{else if eq .Kind "5h"}}{{$windowName = "de 5h"}}{{end}}
+        {{$relative := fmtTimeUntil .Window.ResetAt}}
+        <div class="c-quota-cell__popover" id="{{$tooltipID}}" role="tooltip">
+          <strong class="c-quota-cell__popover-title">Renovação da cota {{$windowName}}</strong>
+          <time class="c-quota-cell__popover-time" datetime="{{.Window.ResetAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{fmtTime .Window.ResetAt}}</time>
+          <span class="c-quota-cell__popover-relative">{{if eq $relative "vencido"}}renovação pendente{{else}}{{$relative}}{{end}}</span>
+        </div>
       {{end}}
     {{else}}
       <span class="c-quota-cell__pct c-quota-cell__pct--none" role="img" aria-label="{{$reason}}">—</span>
