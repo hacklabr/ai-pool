@@ -5,6 +5,16 @@ Todas as mudanças notáveis deste projeto estão documentadas neste arquivo.
 O formato segue o [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) e o projeto
 adere ao [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.23.0] - 2026-12-30
+
+### Added
+- **Popover de renovação nos percentuais de cota** (#90): hover, foco por teclado
+  e toque mostram a janela, data/hora absoluta e tempo relativo até a renovação.
+  O tooltip é associado por `aria-describedby`, atualizado junto com a célula nas
+  respostas OOB e não aparece quando o provedor não informa a data. Cotas
+  esgotadas mantêm a renovação visível abaixo de 100%
+- Chart **0.9.0**
+
 ## [0.22.2] - 2026-12-23
 
 ### Fixed
