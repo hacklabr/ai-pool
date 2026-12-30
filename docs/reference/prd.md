@@ -1,6 +1,6 @@
 # PRD — AI Provider Pool (documento vivo)
 
-> Criado em: 2026-08-13 · Última revisão: 2026-12-23 (round R28 — reconciliação dos contadores Kimi zerados com a mesma janela legada; round R27 — mesclagem das janelas Kimi nova e legada; round R26 — colunas fixas de cota 5h/semanal/mensal e ações OOB; round R25 — tabela compacta de chaves, menu de ações e revelação de indisponíveis; round R24 — hotfix #87: RF-23 grava `baseURL` = `<pool>/api` no configure-opencode; round R20 — script de configuração do cliente a partir de conta existente; requisições simultâneas RF-20 a RF-22 e cota mensal da assinatura Kimi em revisões anteriores)
+> Criado em: 2026-08-13 · Última revisão: 2026-12-30 (round R29 — popover acessível de renovação das cotas; round R28 — reconciliação dos contadores Kimi zerados com a mesma janela legada; round R27 — mesclagem das janelas Kimi nova e legada; round R26 — colunas fixas de cota 5h/semanal/mensal e ações OOB; round R25 — tabela compacta de chaves, menu de ações e revelação de indisponíveis; round R24 — hotfix #87: RF-23 grava `baseURL` = `<pool>/api` no configure-opencode; round R20 — script de configuração do cliente a partir de conta existente; requisições simultâneas RF-20 a RF-22 e cota mensal da assinatura Kimi em revisões anteriores)
 > Regra: doc desatualizado é corrigido ou marcado como obsoleto — nunca deixado apodrecendo em silêncio.
 > Documento vivo de referência: descreve **como o produto é hoje**, derivado do código.
 > Fontes: `README.md`, `DECISIONS.md`, `ROADMAP.md`, `internal/`, `web/`, `migrations/`.
@@ -333,6 +333,12 @@ golang-migrate · Helm chart com PostgreSQL embutido · imagem distroless nonroo
   arredondado a uma casa (`role="meter"`), sem barra, créditos, plano ou horário:
   verde <70%, amarelo ≥70% e <85%, laranja ≥85% e <95%, vermelho ≥95%. A faixa usa
   o número ARREDONDADO. A partir de 100%, a renovação aparece abaixo do percentual.
+  Toda célula com percentual e `ResetAt` também oferece um popover no hover e no
+  foco (inclusive toque móvel), com o nome da janela, data/hora absoluta e tempo
+  relativo (`renovação pendente` quando a data já venceu). O percentual mantém
+  `role="meter"`, entra na ordem de teclado e usa `aria-describedby` para um
+  `role="tooltip"` com ID único por chave/janela; sem `ResetAt`, não há foco extra
+  nem tooltip. A resposta OOB substitui célula e tooltip juntos (R29).
   Ausência de percentual ou de janela mostra `—`, nunca 0%, com motivo em
   `title`/`aria-label`; MCP Tools e janelas `other` não entram no view-model nem no
   HTML. Erros aparecem de forma acessível nas três células e no menu, com tom

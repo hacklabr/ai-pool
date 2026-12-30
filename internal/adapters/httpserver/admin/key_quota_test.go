@@ -109,9 +109,9 @@ func TestKeyQuotaRoute_Sucesso(t *testing.T) {
 	for _, want := range []string{
 		`id="key-quota-7-5h"`, `id="key-quota-7-weekly"`, `id="key-quota-7-monthly"`,
 		`id="key-quota-actions-7"`, `hx-swap-oob="true"`,
-		`c-quota-cell c-quota-cell--normal`, `aria-label="Cota 5h usada">42.5%</span>`,
+		`c-quota-cell c-quota-cell--normal`, `aria-label="Cota 5h usada" tabindex="0" aria-describedby="key-quota-reset-7-5h">42.5%</span>`,
 		`aria-valuenow="42.5"`, `aria-valuetext="42.5%"`,
-		`c-quota-cell c-quota-cell--critical`, `aria-label="Cota Semanal usada">100%</span>`,
+		`c-quota-cell c-quota-cell--critical`, `aria-label="Cota Semanal usada" tabindex="0" aria-describedby="key-quota-reset-7-weekly">100%</span>`,
 		`class="c-quota-cell__reset"`, "renova", "03:00",
 		`aria-label="Cota Mensal usada">7%</span>`,
 		`GLM Coding Lite`, `lido 10:05`, `Ler cota novamente`,
@@ -499,6 +499,97 @@ func TestTemplateRenderer_RenderKeyQuotaPartial(t *testing.T) {
 	if err := r.renderPartial(httptest.NewRecorder(), "partials/nao-existe.html", nil); err == nil {
 		t.Error("partial inexistente deveria dar erro")
 	}
+}
+
+// TestTemplateRenderer_RenderKeyQuotaResetPopover cobre a associação acessível,
+// o conteúdo temporal e a substituição OOB do popover junto com cada célula.
+func TestTemplateRenderer_RenderKeyQuotaResetPopover(t *testing.T) {
+	r, err := NewTemplateRenderer(webassets.TemplatesFS())
+	if err != nil {
+		t.Fatalf("NewTemplateRenderer failed: %v", err)
+	}
+	renderCell := func(cell keyQuotaCellView) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		if err := r.renderPartial(rec, "partials/key_quota_cell.html", cell); err != nil {
+			t.Fatalf("renderPartial: %v", err)
+		}
+		return rec.Body.String()
+	}
+
+	t.Run("futuro acessível", func(t *testing.T) {
+		reset := time.Now().Add(8 * time.Hour)
+		body := renderCell(keyQuotaCellView{
+			KeyID: 42, Kind: domain.QuotaWindowWeekly, Label: "Semanal",
+			Window: &keyQuotaWindowView{HasPct: true, UsedText: "97", BarPct: "97", ResetAt: &reset},
+		})
+		for _, want := range []string{
+			`role="meter"`, `tabindex="0"`, `aria-describedby="key-quota-reset-42-weekly"`,
+			`id="key-quota-reset-42-weekly" role="tooltip"`,
+			`Renovação da cota semanal`, `>` + reset.Local().Format("02/01/2006 15:04") + `</time>`,
+			`datetime="` + reset.UTC().Format("2006-01-02T15:04:05Z") + `"`,
+			`class="c-quota-cell__popover-relative">em `,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("popover sem %q: %s", want, body)
+			}
+		}
+	})
+
+	t.Run("sem reset ou percentual não cria controle", func(t *testing.T) {
+		reset := time.Now().Add(time.Hour)
+		for _, window := range []*keyQuotaWindowView{
+			{HasPct: true, UsedText: "7", BarPct: "7"},
+			{HasPct: false, ResetAt: &reset},
+		} {
+			body := renderCell(keyQuotaCellView{KeyID: 42, Kind: domain.QuotaWindowMonthly, Label: "Mensal", Window: window})
+			for _, forbidden := range []string{`tabindex=`, `aria-describedby=`, `role="tooltip"`, `key-quota-reset-42-monthly`} {
+				if strings.Contains(body, forbidden) {
+					t.Errorf("célula sem popover deveria omitir %q: %s", forbidden, body)
+				}
+			}
+		}
+	})
+
+	t.Run("esgotada vencida mantém data inline", func(t *testing.T) {
+		reset := time.Now().Add(-time.Hour)
+		body := renderCell(keyQuotaCellView{
+			KeyID: 42, Kind: domain.QuotaWindowWeekly, Label: "Semanal",
+			Window: &keyQuotaWindowView{HasPct: true, UsedText: "100", BarPct: "100", Exhausted: true, ResetAt: &reset},
+		})
+		for _, want := range []string{
+			`class="c-quota-cell__reset"`, `renova ` + reset.Local().Format("02/01/2006 15:04"),
+			`role="tooltip"`, `class="c-quota-cell__popover-relative">renovação pendente</span>`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("esgotada sem %q: %s", want, body)
+			}
+		}
+	})
+
+	t.Run("OOB mantém IDs únicos por chave e janela", func(t *testing.T) {
+		vm := newKeyQuotaView(7, sampleSnapshot())
+		prepareKeyQuotaOOB(&vm)
+		rec := httptest.NewRecorder()
+		if err := r.renderPartial(rec, "partials/key_quota.html", vm); err != nil {
+			t.Fatalf("renderPartial: %v", err)
+		}
+		body := rec.Body.String()
+		if got := strings.Count(body, `role="tooltip"`); got != 2 {
+			t.Errorf("tooltips = %d, want 2 (mensal não tem ResetAt)", got)
+		}
+		for _, id := range []string{
+			"key-quota-7-5h", "key-quota-7-weekly", "key-quota-7-monthly",
+			"key-quota-reset-7-5h", "key-quota-reset-7-weekly", "key-quota-actions-7",
+		} {
+			if got := strings.Count(body, `id="`+id+`"`); got != 1 {
+				t.Errorf("id %s apareceu %d vezes, want 1", id, got)
+			}
+		}
+		if strings.Contains(body, `id="key-quota-reset-7-monthly"`) {
+			t.Error("mensal sem ResetAt não deveria ter tooltip")
+		}
+	})
 }
 
 // TestTemplateRenderer_RenderKeys_QuotaHook valida que a página de chaves tem
